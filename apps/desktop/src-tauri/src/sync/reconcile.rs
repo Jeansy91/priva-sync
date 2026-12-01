@@ -19,7 +19,8 @@ use super::retry::{compute_next_retry, with_retry};
 use super::paths::check_server_path;
 use super::failure::{record_failure, materialise_conflict};
 use super::download::stage_download;
-use super::reconcile_decide::{decide_server_change, LocalState, ServerChangeAction};
+use super::reconcile_decide::{decide_server_change, is_own_echo, LocalState, ServerChangeAction};
+use super::transfer_decide::{probe_local, LocalPresence};
 use super::reconcile_incoming_delete::{
     decide_incoming_bulk_delete, flush_incoming_deletes, incoming_wave_looks_suspicious, IncomingBulkDeleteDecision,
 };
@@ -510,6 +511,19 @@ impl SyncEngine {
             && !entry.is_dir
             && local_path.exists()
             && cloud_files::is_dehydrated(&local_path);
+
+        // Echo of our own upload (ADR-0091): the row is already synced at this
+        // exact version and hash and the file on disk is untouched since, so
+        // there is nothing to compare and no reason to read the file again.
+        if !entry.is_deleted && !entry.is_dir {
+            if let Ok(Some(row)) = self.db.get_file(&root.id, &entry.path) {
+                if let LocalPresence::Present { size, mtime } = probe_local(&local_path) {
+                    if is_own_echo(&row, entry, size, mtime) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
 
         let local_hash = if !entry.is_deleted && !entry.is_dir && local_path.exists()
             && !is_placeholder_only

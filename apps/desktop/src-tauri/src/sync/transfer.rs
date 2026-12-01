@@ -25,7 +25,6 @@ use super::{
     delete_reached_server, hash_file, SyncEngine, TransferOp, TransferRecord,
     BULK_DELETE_ABSOLUTE_THRESHOLD, BULK_DELETE_MIN_FILES, BULK_DELETE_THRESHOLD,
     PRIORITY_YIELD_EVERY, TOTAL_REFRESH_INTERVAL, UPLOAD_BATCH_LIMIT, UPLOAD_CONCURRENCY_DEFAULT,
-    UPLOAD_RUN_CHUNK,
 };
 use crate::api::is_auth_failure;
 use crate::cloud_files;
@@ -295,24 +294,16 @@ impl SyncEngine {
             }
         }
 
-        // Send in chunks rather than as one 2000-file run, so the same check
-        // can cut the transfer half short too (ADR-0059). `run_uploads`
-        // carries its progress tally across calls, so a chunked drain shows
-        // the same climbing bar as a single run.
-        let mut result = Ok(());
-        for chunk in to_upload.chunks(UPLOAD_RUN_CHUNK) {
-            result = self.run_uploads(root, chunk.to_vec()).await;
-            if result.is_err() {
-                break;
-            }
-            if self.lane_arrived_since(arrivals_at_start) {
-                debug!(
-                    "upload batch for '{}' cut short — live change waiting in the priority lane",
-                    root.name,
-                );
-                more_waiting = true;
-                break;
-            }
+        // One run for the whole batch. It checks the same arrival mark before
+        // it starts each file, so the transfer half can be cut short too
+        // (ADR-0059) without a barrier every N files (ADR-0091).
+        let result = self.run_uploads(root, to_upload, arrivals_at_start).await;
+        if matches!(result, Ok(true)) {
+            debug!(
+                "upload batch for '{}' cut short — live change waiting in the priority lane",
+                root.name,
+            );
+            more_waiting = true;
         }
 
         // More is waiting: either this batch filled up, or it stopped early
@@ -322,7 +313,7 @@ impl SyncEngine {
         if more_waiting {
             self.sync_now.notify_one();
         }
-        result
+        result.map(|_| ())
     }
 
     /// Whether a row entered the priority lane since `mark` was taken — the
@@ -333,14 +324,23 @@ impl SyncEngine {
     }
 
     /// Inner upload loop — called after the bulk-delete guard has run.
-    /// Runs up to `UPLOAD_CONCURRENCY_DEFAULT` (or configured) transfers in parallel.
+    /// Runs up to `UPLOAD_CONCURRENCY_DEFAULT` (or configured) transfers in
+    /// parallel, fed through a sliding window (ADR-0091): a new file is
+    /// spawned as soon as one finishes, so there is no barrier in which only
+    /// the slowest file of a group is still running.
+    ///
+    /// Before each file is spawned, the priority-lane arrival count is compared
+    /// with `mark` (ADR-0059). Once a live change has arrived, nothing more is
+    /// started, the in-flight tasks are drained, and `Ok(true)` reports the
+    /// preemption. Files never started stay pending in the DB.
     async fn run_uploads(
         &self,
         root: &SyncRootEntry,
         to_upload: Vec<crate::db::LocalFile>,
-    ) -> Result<()> {
+        mark: u64,
+    ) -> Result<bool> {
         if to_upload.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
         // What the progress bar counts against is the root's whole outstanding
@@ -412,7 +412,9 @@ impl SyncEngine {
 
         let mut join_set = tokio::task::JoinSet::new();
 
-        for file in to_upload {
+        // Spawns the transfer task for one file. Tasks are started lazily by
+        // the refill loop below, so everything a task needs is cloned here.
+        let spawn_one = |join_set: &mut tokio::task::JoinSet<()>, file: crate::db::LocalFile| {
             let api = api.clone();
             let db = db.clone();
             let app = app.clone();
@@ -456,11 +458,11 @@ impl SyncEngine {
                 // retry closures below, which run *after* the concurrency
                 // permit is acquired, never here.
                 //
-                // Announcing it at spawn time was wrong twice over. Every task
-                // of the batch is spawned up front and only then queues for a
-                // permit, so the UI's set of in-flight files was the whole
-                // batch: it named a file that had not started, and the counter
-                // it carried was the one captured at spawn — which is why the
+                // Announcing it at spawn time was wrong twice over. Spawned
+                // tasks queue for a permit before transferring anything, so
+                // the UI's set of in-flight files was every spawned task: it
+                // named a file that had not started, and the counter it
+                // carried was the one captured at spawn — which is why the
                 // number sat still while 6 MB/s were going out. The counter
                 // itself advances on completion (further down), so both halves
                 // now describe work that is actually happening.
@@ -627,15 +629,42 @@ impl SyncEngine {
                     "status":         derived,
                 })).ok();
             });
-        }
+        };
 
-        // Wait for all tasks, refreshing the denominator as they finish. The
-        // walk is staging into the same queue while this runs (ADR-0056), so a
-        // total fixed at batch start would be overtaken by the status line's
-        // outstanding count within seconds. Throttled: this is one COUNT, but
-        // it would otherwise run per completed file.
+        // Window of tasks in flight. Tasks wait on the semaphore per network
+        // attempt (and release it while backing off), so the window must be
+        // larger than `concurrency`: with exactly `concurrency` tasks, a task
+        // sleeping in retry backoff would hold a window slot without using a
+        // permit and leave the transfer slot idle. Twice the concurrency keeps
+        // every permit busy while still bounding spawned tasks, and lets a
+        // few files sit in backoff without stalling the rest.
+        let window = concurrency * 2;
+        let mut files = to_upload.into_iter();
+        let mut remaining = files.len();
+        let mut preempted = false;
+
+        // Refill, then wait for one task to finish, until nothing is left. The
+        // denominator is refreshed as tasks finish. The walk is staging into
+        // the same queue while this runs (ADR-0056), so a total fixed at batch
+        // start would be overtaken by the status line's outstanding count
+        // within seconds. Throttled: this is one COUNT, but it would otherwise
+        // run per completed file.
         let mut last_total_refresh = std::time::Instant::now();
-        while let Some(result) = join_set.join_next().await {
+        loop {
+            let budget = spawn_budget(join_set.len(), window, remaining, preempted);
+            for _ in 0..budget {
+                if self.lane_arrived_since(mark) {
+                    preempted = true;
+                    break;
+                }
+                if let Some(file) = files.next() {
+                    remaining -= 1;
+                    spawn_one(&mut join_set, file);
+                }
+            }
+            let Some(result) = join_set.join_next().await else {
+                break;
+            };
             if let Err(e) = result {
                 warn!("upload task panicked: {e}");
             }
@@ -663,8 +692,19 @@ impl SyncEngine {
         // the end of the work, and clearing the UI's progress row between
         // batches made the transfer look finished every 2000 files.
 
-        Ok(())
+        Ok(preempted)
     }
+}
+
+/// How many more upload tasks the sliding window may start right now
+/// (ADR-0091): fill up to `window`, never more than `remaining` files, and
+/// nothing at all once the batch has been preempted. Pure so the refill
+/// decision is testable without a `SyncEngine`.
+fn spawn_budget(in_flight: usize, window: usize, remaining: usize, preempted: bool) -> usize {
+    if preempted {
+        return 0;
+    }
+    window.saturating_sub(in_flight).min(remaining)
 }
 
 /// Pure bulk-delete guard math (see [`BULK_DELETE_THRESHOLD`]): the deleted
@@ -689,6 +729,26 @@ pub(super) fn bulk_delete_should_trigger(delete_count: usize, total_tracked: usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spawn_budget_fills_the_window_up_to_remaining() {
+        assert_eq!(spawn_budget(0, 6, 100, false), 6);
+        assert_eq!(spawn_budget(4, 6, 100, false), 2);
+        assert_eq!(spawn_budget(0, 6, 3, false), 3);
+    }
+
+    #[test]
+    fn spawn_budget_is_zero_when_window_full_or_queue_empty() {
+        assert_eq!(spawn_budget(6, 6, 100, false), 0);
+        assert_eq!(spawn_budget(7, 6, 100, false), 0);
+        assert_eq!(spawn_budget(2, 6, 0, false), 0);
+    }
+
+    #[test]
+    fn spawn_budget_is_zero_once_preempted() {
+        assert_eq!(spawn_budget(0, 6, 100, true), 0);
+        assert_eq!(spawn_budget(3, 6, 100, true), 0);
+    }
 
     // The ratio alone never trips on a huge root: 5000 deletions out of 2M
     // tracked files is 0.25%, nowhere near 30% — exactly the case
