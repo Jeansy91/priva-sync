@@ -60,9 +60,9 @@ FROM alpine:3.24
 # libxml2 is pulled in by libarchive-tools (bsdtar) and must be >= 2.13.9-r5
 # (CVE-2026-11979, -86138, -86139, -86140, ...). The explicit constraint makes
 # the build fail loudly instead of shipping a vulnerable libxml2 from a stale
-# layer or mirror.
+# layer or mirror. Same for OpenSSL >= 3.5.9-r2 (CVE-2026-124709).
 RUN apk upgrade --no-cache && \
-    apk add --no-cache "libxml2>=2.13.9-r5" ca-certificates tzdata wget ffmpeg poppler-utils libheif-tools libarchive-tools
+    apk add --no-cache "libxml2>=2.13.9-r5" "libssl3>=3.5.9-r2" "libcrypto3>=3.5.9-r2" ca-certificates tzdata wget ffmpeg poppler-utils libheif-tools libarchive-tools
 
 COPY --from=server-builder /bin/server /usr/local/bin/server
 COPY --from=web-builder    /repo/apps/web/dist /srv/web
