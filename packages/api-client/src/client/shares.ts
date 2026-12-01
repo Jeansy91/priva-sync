@@ -28,14 +28,28 @@ export function makeSharesApi(http: HttpClient) {
     access: (rootID: string, path: string) =>
       http.request<ShareAccess>('GET', `/sync-roots/${rootID}/access`, { query: { path } }),
 
-    // Generate one public link (read|write) for a path — independent lifecycle.
-    // The optional expiry is part of the link: chosen at creation, gone when
-    // the link is regenerated or deleted.
-    createPublicLink: (rootID: string, path: string, kind: 'read' | 'write', expiresAt: string | null = null) =>
-      http.request<Share>('POST', `/sync-roots/${rootID}/public-links`, { body: { path, kind, expires_at: expiresAt } }),
+    // Create or update THE public link of a path (exactly one live link per
+    // path). `password` omitted = unchanged, null/"" = remove, string = set.
+    // Switching can_write swaps the token (the URL changes); an expiry change
+    // keeps it.
+    upsertPublicLink: (
+      rootID: string,
+      body: { path: string; canWrite: boolean; expiresAt: string | null; password?: string | null },
+    ) => {
+      const payload: Record<string, unknown> = {
+        path: body.path, can_write: body.canWrite, expires_at: body.expiresAt,
+      }
+      if (body.password !== undefined) payload.password = body.password
+      return http.request<Share>('PUT', `/sync-roots/${rootID}/public-link`, { body: payload })
+    },
 
-    deletePublicLink: (rootID: string, path: string, kind: 'read' | 'write') =>
-      http.request<void>('DELETE', `/sync-roots/${rootID}/public-links`, { query: { path, kind } }),
+    removePublicLink: (rootID: string, path: string) =>
+      http.request<void>('DELETE', `/sync-roots/${rootID}/public-link`, { query: { path } }),
+
+    // Anonymous: exchange the share password for a token-scoped HttpOnly
+    // cookie (sent because http.request uses credentials: 'include').
+    unlockPublic: (token: string, password: string) =>
+      http.request<void>('POST', `/public/shares/${token}/unlock`, { body: { password } }),
 
     delete: (shareID: string) =>
       http.request<void>('DELETE', `/shares/${shareID}`),

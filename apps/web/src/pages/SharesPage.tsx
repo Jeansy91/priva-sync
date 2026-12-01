@@ -1,23 +1,20 @@
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import {
-  Share2, Loader2, AlertCircle, X, Eye, Pencil, FilePen, Trash2, Globe, Check, Copy, UserPlus, Search,
+  Share2, Loader2, AlertCircle, X, Eye, FilePen, Trash2, Globe, Lock, Clock, Search,
 } from 'lucide-react'
-import {
-  Button, Input, Select, DateTimePicker, cn,
-  Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
-} from '@privasync/ui'
-import { apiClient, useAuthStore } from '../store/auth'
-import type { PathShareInfo, SyncRoot, UserSummary } from '@privasync/api-client'
+import { Button, Input } from '@privasync/ui'
+import { apiClient } from '../store/auth'
+import type { PathShareInfo, SyncRoot } from '@privasync/api-client'
 import { useTranslation } from '@privasync/i18n'
 import { useScrolled } from '../hooks/useScrolled'
 import { useSSE } from '../hooks/useSSE'
-import { UserPickerField } from '../components/UserPickerField'
+import { ShareDialog } from '../components/share/ShareDialog'
+import { displayPath, linkOf } from '../components/share/shareUtils'
 import { PageHeader } from '../components/PageHeader'
 
-// One manageable share per path: the user-share aggregate (its recipient
-// grants) plus the optional public share with independent read/write links.
-// Configured here — the Files view only links in. See ADR-0015.
+// Overview of all shared paths: the user-share aggregate (its recipient
+// grants) plus the optional public link. Editing happens in ShareDialog.
 type ShareGroup = {
   rootID:      string
   rootName:    string
@@ -30,22 +27,18 @@ type ShareGroup = {
 
 const keyOf = (rootID: string, path: string) => `${rootID} ${path}`
 
-// Human label for a share location. A root share has path "/", which is
-// meaningless on its own — fall back to the sync-root name so a share is never
-// shown as a bare "/".
-const displayPath = (rootName: string, path: string) => `${rootName}${path === '/' ? '' : path}`
-
 export default function SharesPage() {
   const { t, i18n } = useTranslation()
   const localeTag = i18n.language === 'de' ? 'de-DE' : 'en-US'
   const { scrolled, onScroll } = useScrolled()
   const [roots, setRoots]     = useState<SyncRoot[]>([])
   const [groups, setGroups]   = useState<ShareGroup[]>([])
-  const [allUsers, setAllUsers] = useState<UserSummary[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError]     = useState<string | null>(null)
   const [query, setQuery]     = useState('')
-  const currentUserId = useAuthStore((s) => s.user?.id)
+  // Path whose ShareDialog is open (from a card or from /shares?root&path&dir).
+  const [target, setTarget] = useState<{ rootID: string; rootName: string; path: string; isDir: boolean } | null>(null)
+  const [autoOpened, setAutoOpened] = useState(false)
 
   const [searchParams, setSearchParams] = useSearchParams()
   const qRoot = searchParams.get('root')
@@ -61,7 +54,6 @@ export default function SharesPage() {
   const load = useCallback(async () => {
     setError(null)
     try {
-      apiClient.users.search('').then((u) => setAllUsers(u ?? [])).catch(() => {})
       const rs: SyncRoot[] = (await apiClient.files.listSyncRoots()) ?? []
       setRoots(rs)
       const maps = await Promise.all(
@@ -98,6 +90,16 @@ export default function SharesPage() {
     share_revoked: () => { load() },
     share_updated: () => { load() },
   }, load)
+
+  // Old links / the share badge: /shares?root&path&dir opens the dialog for
+  // that path straight away (also when it has no share yet).
+  useEffect(() => {
+    if (autoOpened || !qRoot || !qPath) return
+    const root = roots.find((r) => r.id === qRoot)
+    if (!root) return
+    setAutoOpened(true)
+    setTarget({ rootID: root.id, rootName: root.name, path: qPath, isDir: qDir })
+  }, [autoOpened, qRoot, qPath, qDir, roots])
 
   // A path navigated in from the Files view that has no share yet gets a
   // synthetic, empty group so it can be configured straight away.
@@ -189,70 +191,62 @@ export default function SharesPage() {
           ) : (
             <div className="space-y-3">
               {visible.map((g) => (
-                <GroupCard
+                <ShareCard
                   key={keyOf(g.rootID, g.path)}
                   group={g}
                   localeTag={localeTag}
-                  allUsers={allUsers}
-                  currentUserId={currentUserId}
+                  onManage={() => setTarget({ rootID: g.rootID, rootName: g.rootName, path: g.path, isDir: g.isDir })}
                   onChanged={load}
-                  onError={() => setError(t('shares.loadFailed'))}
+                  onError={() => setError(t('shares.deleteFailed'))}
                 />
               ))}
             </div>
           )}
         </div>
       </div>
+
+      {target && (
+        <ShareDialog
+          {...target}
+          open
+          onClose={() => setTarget(null)}
+          onChanged={load}
+        />
+      )}
     </div>
   )
 }
 
-function GroupCard({
-  group, localeTag, allUsers, currentUserId, onChanged, onError,
+function ShareCard({
+  group, localeTag, onManage, onChanged, onError,
 }: {
-  group:         ShareGroup
-  localeTag:     string
-  allUsers:      UserSummary[]
-  currentUserId: string | undefined
-  onChanged:     () => void
-  onError:       () => void
+  group:     ShareGroup
+  localeTag: string
+  onManage:  () => void
+  onChanged: () => void
+  onError:   () => void
 }) {
   const { t } = useTranslation()
-  const [busy, setBusy]   = useState(false)
-  // null = closed; { edit: null } = add modal; { edit: grant } = edit modal.
-  const [dialog, setDialog] = useState<{ edit: PathShareInfo | null } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const link = linkOf(group.pub)
 
-  // Recipients that may still be added: everyone except the owner and those
-  // already granted. When empty, the add option disappears entirely.
-  const excludeIds = [
-    ...group.users.map((u) => u.target_user_id).filter((id): id is string => !!id),
-    ...(currentUserId ? [currentUserId] : []),
-  ]
-  const hasAddable = allUsers.some((u) => !excludeIds.includes(u.id))
-
-  const run = async (fn: () => Promise<unknown>) => {
+  const deleteGroup = async () => {
     setBusy(true)
-    try { await fn(); onChanged() } catch { onError() } finally { setBusy(false) }
+    try {
+      if (group.aggregateID) await apiClient.shares.delete(group.aggregateID)
+      if (group.pub) await apiClient.shares.delete(group.pub.id)
+      onChanged()
+    } catch { onError() } finally { setBusy(false) }
   }
 
-  const removeUser = (u: PathShareInfo) =>
-    run(() => apiClient.shares.removeGrant(u.share_id, u.target_user_id!))
-
-  const genLink = (kind: 'read' | 'write', expiresIso: string | null) =>
-    run(() => apiClient.shares.createPublicLink(group.rootID, group.path, kind, expiresIso))
-  const delLink = (kind: 'read' | 'write') =>
-    run(() => apiClient.shares.deletePublicLink(group.rootID, group.path, kind))
-
-  const deleteGroup = () => run(async () => {
-    if (group.aggregateID) await apiClient.shares.delete(group.aggregateID)
-    if (group.pub) await apiClient.shares.delete(group.pub.id)
-  })
+  const chip = 'inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground'
 
   return (
-    <div className="rounded-lg border border-border bg-card p-4 space-y-3">
+    <div className="rounded-lg border border-border bg-card p-4 space-y-2">
       <div className="flex items-center gap-2">
         <Share2 className="h-4 w-4 text-muted-foreground" />
         <span className="font-medium truncate flex-1">{displayPath(group.rootName, group.path)}</span>
+        <Button size="sm" variant="outline" onClick={onManage} disabled={busy}>{t('shares.manage')}</Button>
         <button
           type="button"
           disabled={busy}
@@ -265,255 +259,31 @@ function GroupCard({
         </button>
       </div>
 
-      {/* People */}
-      <div className="space-y-1.5">
-        <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{t('files.sharePeopleTitle')}</p>
-        {group.users.length === 0 && (
-          <p className="text-sm text-muted-foreground">{t('files.sharePeopleEmpty')}</p>
-        )}
-        {group.users.map((u) => (
-          <div key={u.id} className="flex items-center gap-2 text-sm">
-            <span className="flex-1 truncate">{u.target_username}</span>
-            {u.expires_at && (
-              <span className="text-xs text-muted-foreground">{t('shares.expires')} {new Date(u.expires_at).toLocaleDateString(localeTag)}</span>
-            )}
-            <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-              {u.can_write ? <FilePen className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-              {u.can_write ? t('files.mountInfoWritable') : t('files.mountInfoReadOnly')}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+        {group.users.length === 0
+          ? <span className="text-muted-foreground">{t('shares.peopleNone')}</span>
+          : group.users.map((u) => (
+            <span key={u.id} className="inline-flex items-center gap-1">
+              {u.can_write
+                ? <FilePen className="h-3.5 w-3.5 text-muted-foreground" aria-label={t('shareDialog.roleEdit')} />
+                : <Eye className="h-3.5 w-3.5 text-muted-foreground" aria-label={t('shareDialog.roleView')} />}
+              {u.target_username}
             </span>
-            <button
-              type="button" disabled={busy} onClick={() => setDialog({ edit: u })}
-              className="text-muted-foreground hover:text-foreground"
-              aria-label={t('common.edit')} title={t('common.edit')}
-            >
-              <Pencil className="h-4 w-4" />
-            </button>
-            <button
-              type="button" disabled={busy} onClick={() => removeUser(u)}
-              className="text-muted-foreground hover:text-destructive"
-              aria-label={t('files.shareRemoveUser')} title={t('files.shareRemoveUser')}
-            >
-              <Trash2 className="h-4 w-4" />
-            </button>
-          </div>
-        ))}
-
-        {hasAddable && (
-          <button
-            type="button"
-            onClick={() => setDialog({ edit: null })}
-            className="inline-flex items-center gap-1.5 text-sm text-primary hover:underline"
-          >
-            <UserPlus className="h-4 w-4" />
-            {t('shares.addPerson')}
-          </button>
-        )}
+          ))}
       </div>
 
-      {/* Public links */}
-      <div className="space-y-2 border-t border-border pt-3">
-        <p className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-          <Globe className="h-3.5 w-3.5" />{t('files.sharePublicTitle')}
-        </p>
-        {/* Legacy shares carry their limit on the aggregate (expires_at);
-            per-link expiry wins when both are present. */}
-        <PublicRow
-          label={t('files.sharePublicReadLink')}
-          pickerId={`pub-expiry-read-${group.rootID}-${group.path}`}
-          token={group.pub?.read_token ?? null}
-          expiresAt={group.pub?.read_expires_at ?? group.pub?.expires_at ?? null}
-          localeTag={localeTag}
-          busy={busy}
-          onGenerate={(iso) => genLink('read', iso)} onDelete={() => delLink('read')}
-        />
-        {group.isDir && (
-          <PublicRow
-            label={t('files.sharePublicWriteLink')}
-            pickerId={`pub-expiry-write-${group.rootID}-${group.path}`}
-            token={group.pub?.write_token ?? null}
-            expiresAt={group.pub?.write_expires_at ?? group.pub?.expires_at ?? null}
-            localeTag={localeTag}
-            busy={busy}
-            onGenerate={(iso) => genLink('write', iso)} onDelete={() => delLink('write')}
-          />
-        )}
-      </div>
-
-      {dialog && (
-        <GrantDialog
-          group={group}
-          localeTag={localeTag}
-          edit={dialog.edit}
-          excludeIds={excludeIds}
-          onClose={() => setDialog(null)}
-          onSaved={onChanged}
-          onError={onError}
-        />
-      )}
-    </div>
-  )
-}
-
-// isoToLocalInput converts a stored ISO timestamp to the local
-// `YYYY-MM-DDTHH:mm` shape the DateTimePicker round-trips.
-function isoToLocalInput(iso: string): string {
-  const d = new Date(iso)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
-}
-
-// Add or edit one recipient grant in a modal. In add mode the user is picked;
-// in edit mode the user is fixed and only the access right + expiry change.
-function GrantDialog({
-  group, localeTag, edit, excludeIds, onClose, onSaved, onError,
-}: {
-  group:      ShareGroup
-  localeTag:  string
-  edit:       PathShareInfo | null
-  excludeIds: string[]
-  onClose:    () => void
-  onSaved:    () => void
-  onError:    () => void
-}) {
-  const { t } = useTranslation()
-  const [picked, setPicked]   = useState<UserSummary | null>(null)
-  const [right, setRight]     = useState<'read' | 'write'>(edit?.can_write ? 'write' : 'read')
-  const [expires, setExpires] = useState(edit?.expires_at ? isoToLocalInput(edit.expires_at) : '')
-  const [busy, setBusy]       = useState(false)
-
-  const save = async () => {
-    if (!edit && !picked) return
-    setBusy(true)
-    try {
-      const expiresIso = expires ? new Date(expires).toISOString() : null
-      const canWrite = group.isDir && right === 'write'
-      if (edit) {
-        await apiClient.shares.updateGrant(edit.share_id, edit.target_user_id!, {
-          can_write: canWrite, expires_at: expiresIso,
-        })
-      } else {
-        await apiClient.shares.create(group.rootID, {
-          path: group.path, share_type: 'user', target_user_id: picked!.id,
-          can_write: canWrite, ...(expiresIso ? { expires_at: expiresIso } : {}),
-        })
-      }
-      onSaved(); onClose()
-    } catch { onError() } finally { setBusy(false) }
-  }
-
-  return (
-    <Dialog open onOpenChange={(o) => { if (!o) onClose() }}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>{edit ? t('shares.editPersonTitle') : t('shares.addPersonTitle')}</DialogTitle>
-          <DialogDescription className="truncate">{displayPath(group.rootName, group.path)}</DialogDescription>
-        </DialogHeader>
-
-        <div className="space-y-3">
-          {edit
-            ? <p className="text-sm font-medium">{edit.target_username}</p>
-            : <UserPickerField selected={picked} onSelect={setPicked} onClear={() => setPicked(null)} exclude={excludeIds} />}
-
-          {group.isDir && (
-            <div className="space-y-1">
-              <label className="block text-xs font-medium text-muted-foreground">{t('shares.accessRight')}</label>
-              <Select
-                value={right}
-                onChange={(v) => setRight(v as 'read' | 'write')}
-                options={[
-                  { value: 'read', label: t('files.mountInfoReadOnly') },
-                  { value: 'write', label: t('files.mountInfoWritable') },
-                ]}
-              />
-            </div>
+      {link && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className={chip}><Globe className="h-3 w-3" />{t('shares.chipPublicLink')}</span>
+          {link.passwordProtected && <span className={chip}><Lock className="h-3 w-3" />{t('shares.chipPassword')}</span>}
+          {link.expiresAt && (
+            <span className={chip}>
+              <Clock className="h-3 w-3" />
+              {t('shares.chipExpires', { when: new Date(link.expiresAt).toLocaleDateString(localeTag) })}
+            </span>
           )}
-          <div className="space-y-1">
-            <label className="block text-xs font-medium text-muted-foreground">{t('files.shareExpiresLabel')}</label>
-            <DateTimePicker value={expires} onChange={setExpires} locale={localeTag} />
-          </div>
-        </div>
-
-        <DialogFooter>
-          <Button variant="outline" onClick={onClose} disabled={busy}>{t('common.cancel')}</Button>
-          <Button onClick={save} disabled={busy || (!edit && !picked)}>
-            {edit ? t('common.save') : t('files.shareAddUser')}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-// One public link row. Without a token: pick an optional expiry, then
-// generate — the limit is part of the link and cannot be changed afterwards
-// (regenerate to change it). With a token: show the link and its expiry.
-function PublicRow({
-  label, pickerId, token, expiresAt, localeTag, busy, onGenerate, onDelete,
-}: {
-  label: string; pickerId: string; token: string | null
-  expiresAt: string | null; localeTag: string; busy: boolean
-  onGenerate: (expiresIso: string | null) => void; onDelete: () => void
-}) {
-  const { t } = useTranslation()
-  const [copied, setCopied] = useState(false)
-  const [expires, setExpires] = useState('')
-
-  const generate = () => {
-    onGenerate(expires ? new Date(expires).toISOString() : null)
-    setExpires('')
-  }
-
-  return (
-    <div className="space-y-1">
-      <div className="flex items-center justify-between">
-        <p className="text-xs text-muted-foreground">{label}</p>
-        {token && (
-          <button type="button" disabled={busy} onClick={onDelete} className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-destructive">
-            <X className="h-3.5 w-3.5" />{t('shares.delete')}
-          </button>
-        )}
-      </div>
-      {token ? (
-        <>
-          <CopyableLink link={`${window.location.origin}/s/${token}`} label={label} copied={copied} setCopied={setCopied} />
-          {expiresAt && (
-            <p className="text-[11px] text-muted-foreground/70">
-              {t('shares.expires')} {new Date(expiresAt).toLocaleString(localeTag, { dateStyle: 'medium', timeStyle: 'short' })}
-            </p>
-          )}
-        </>
-      ) : (
-        <div className="flex items-center gap-2">
-          <label htmlFor={pickerId} className="sr-only">{t('files.shareExpiresLabel')}</label>
-          <DateTimePicker
-            id={pickerId}
-            value={expires}
-            onChange={setExpires}
-            locale={localeTag}
-            placeholder={t('files.shareExpiresLabel')}
-            className="max-w-xs"
-          />
-          <Button size="sm" variant="outline" onClick={generate} disabled={busy}>{t('shares.generate')}</Button>
         </div>
       )}
-    </div>
-  )
-}
-
-function CopyableLink({
-  link, label, copied, setCopied,
-}: { link: string; label: string; copied: boolean; setCopied: (b: boolean) => void }) {
-  const copy = async () => {
-    await navigator.clipboard.writeText(link)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
-  }
-  return (
-    <div className="flex h-9 items-center gap-2 rounded-md border border-input bg-muted px-3">
-      <code className="text-xs flex-1 truncate">{link}</code>
-      <button onClick={copy} className="shrink-0 text-muted-foreground hover:text-foreground" aria-label={label}>
-        {copied ? <Check className="h-4 w-4 text-green-500" /> : <Copy className="h-4 w-4" />}
-      </button>
     </div>
   )
 }

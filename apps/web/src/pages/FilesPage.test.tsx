@@ -926,3 +926,20 @@ describe('FilesPage — Action-Titles', () => {
   })
 })
 
+
+describe('FilesPage — ?share= deep link', () => {
+  it('öffnet den ShareDialog für den Pfad und entfernt die Parameter', async () => {
+    const root: SyncRoot = {
+      id: 'root-1', user_id: 'u', name: 'Photos', path: '/Photos',
+      created_at: new Date().toISOString(),
+    }
+    vi.spyOn(apiClient.files, 'listSyncRoots').mockResolvedValue([root])
+    vi.spyOn(apiClient.files, 'list').mockResolvedValue({ files: [], next_cursor: '' })
+
+    const { findByText } = renderFilesPage({
+      lang: 'de', route: '/files/Photos/2026?share=' + encodeURIComponent('/2026/a.jpg') + '&dir=0',
+    })
+    expect(await findByText('„a.jpg“ teilen')).toBeInTheDocument()
+    expect(await findByText('Photos/2026/a.jpg')).toBeInTheDocument()
+  })
+})

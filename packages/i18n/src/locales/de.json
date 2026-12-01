@@ -709,11 +709,8 @@
     "sharePeopleEmpty": "Noch niemand hat Zugriff.",
     "shareAddUser": "Hinzufügen",
     "shareRemoveUser": "Entfernen",
-    "sharePublicTitle": "Öffentliche Links",
     "sharePublicCreate": "Links erzeugen",
-    "sharePublicRemove": "Entfernen",
-    "sharePublicReadLink": "Lese-Link",
-    "sharePublicWriteLink": "Schreib-Link"
+    "sharePublicRemove": "Entfernen"
   },
   "shares": {
     "title": "Freigaben",
@@ -746,10 +743,6 @@
     "createdAt": "Erstellt",
     "copyLink": "Link kopieren",
     "generate": "Erzeugen",
-    "addPerson": "Person hinzufügen",
-    "addPersonTitle": "Person hinzufügen",
-    "editPersonTitle": "Zugriff bearbeiten",
-    "accessRight": "Zugriffsrecht",
     "delete": "Löschen",
     "fieldPath": "Pfad",
     "fieldExpires": "Ablaufdatum (optional)",
@@ -768,7 +761,17 @@
     "pickerEmpty": "Keine Dateien vorhanden",
     "pickerEmptyFolder": "Leerer Ordner",
     "pickerPlaceholder": "Pfad auswählen…",
-    "submit": "Erstellen"
+    "submit": "Erstellen",
+    "manage": "Verwalten",
+    "chipPublicLink": "Öffentlicher Link",
+    "chipPassword": "Passwort",
+    "chipExpires": "läuft ab {{when}}",
+    "peopleNone": "Keine Personen",
+    "publicPasswordTitle": "Passwortgeschützte Freigabe",
+    "publicPasswordField": "Passwort",
+    "publicPasswordOpen": "Öffnen",
+    "publicPasswordInvalid": "Falsches Passwort.",
+    "publicPasswordRateLimited": "Zu viele Versuche. Bitte warte einen Moment und versuche es erneut."
   },
   "conflicts": {
     "title": "Konflikte",
@@ -988,7 +991,10 @@
     "INVALID_EXPIRES_AT": "Ungültiges Ablaufdatum (RFC3339 erforderlich).",
     "INVALID_SINCE_PARAM": "Ungültiger since-Parameter (RFC3339 erforderlich).",
     "QUOTA_EXCEEDED": "Speicherplatz-Kontingent überschritten.",
-    "INVALID_TARGET": "Ungültiges Ziel."
+    "INVALID_TARGET": "Ungültiges Ziel.",
+    "SHARE_PASSWORD_REQUIRED": "Diese Freigabe ist passwortgeschützt.",
+    "SHARE_PASSWORD_INVALID": "Falsches Passwort.",
+    "SHARE_PASSWORD_LENGTH": "Das Passwort muss zwischen 6 und 256 Zeichen lang sein."
   },
   "desktop": {
     "common": {
@@ -1235,5 +1241,38 @@
       "keepPausedTitle": "Pausiert lassen",
       "keepPausedSubtitle": "Nichts ändern — Ordner bleibt pausiert, später entscheiden."
     }
+  },
+  "shareDialog": {
+    "title": "„{{name}}“ teilen",
+    "failed": "Aktion fehlgeschlagen.",
+    "you": "{{name}} (du)",
+    "owner": "Besitzer",
+    "roleView": "Kann ansehen",
+    "roleEdit": "Kann bearbeiten",
+    "setExpiry": "Ablauf für {{name}} festlegen",
+    "generalAccess": "Allgemeiner Zugriff",
+    "accessInvited": "Nur eingeladene Personen",
+    "accessLink": "Jeder mit dem Link",
+    "disableTitle": "Link deaktivieren?",
+    "disableHint": "Wer den Link hat, verliert den Zugriff.",
+    "disableConfirm": "Link deaktivieren",
+    "roleChangesLink": "Beim Wechsel der Rolle ändert sich die Link-Adresse.",
+    "linkField": "Freigabe-Link",
+    "copyIcon": "Link kopieren",
+    "requirePassword": "Passwort verlangen",
+    "passwordField": "Passwort",
+    "showPassword": "Passwort anzeigen",
+    "hidePassword": "Passwort verbergen",
+    "passwordHint": "Gib das Passwort separat weiter. Es wird nach dem Speichern nicht mehr angezeigt.",
+    "passwordTooShort": "Das Passwort muss mindestens {{min}} Zeichen lang sein.",
+    "passwordProtected": "Passwortgeschützt",
+    "passwordChange": "Ändern",
+    "expiresLabel": "Läuft ab",
+    "expiryNever": "Nie",
+    "expiry1": "1 Tag",
+    "expiry7": "7 Tage",
+    "expiry30": "30 Tage",
+    "expiryCustom": "Datum wählen…",
+    "done": "Fertig"
   }
 }
