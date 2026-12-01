@@ -75,13 +75,17 @@ function Invoke-ElevatedCertificateAction([string] $ElevatedAction) {
     } else {
         Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
     }
-    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Action {1}' `
+    $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Action {1}' `
         -f $elevatedScript, $ElevatedAction
+    # The installer runs this script hidden (nsExec), but the elevated child is
+    # started via ShellExecute and would open its own console window. Keep it
+    # hidden; failures are reported through register-context-menu-elevated.log.
     try {
         $process = Start-Process `
             -FilePath $powerShell `
             -ArgumentList $arguments `
             -Verb RunAs `
+            -WindowStyle Hidden `
             -Wait `
             -PassThru
     } catch {
@@ -119,7 +123,7 @@ function Invoke-ShellRegistration([bool] $Unregister) {
     } else {
         @("/s", "`"$shellDll`"")
     }
-    $process = Start-Process -FilePath $regsvr32 -ArgumentList $arguments -Wait -PassThru
+    $process = Start-Process -FilePath $regsvr32 -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
     if ($process.ExitCode -ne 0) {
         throw "regsvr32 failed with exit code $($process.ExitCode)."
     }
