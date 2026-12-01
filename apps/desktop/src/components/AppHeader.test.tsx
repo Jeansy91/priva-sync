@@ -58,6 +58,20 @@ describe('AppHeader', () => {
     expect(screen.getByText('3')).toBeInTheDocument()
   })
 
+  it('counts a warning group once, not per file', () => {
+    useAppStore.setState({
+      config: loggedInConfig,
+      status: { conflict_count: 1 } as any,
+      pathWarnings: [
+        { path: '/a', code: 'path_too_long' } as any,
+        { path: '/b', code: 'path_too_long' } as any,
+        { path: '/c', code: 'path_too_long' } as any,
+      ],
+    })
+    renderWithI18n(<AppHeader page="sync" onNavigate={vi.fn()} onAfterWipe={vi.fn()} />)
+    expect(screen.getByText('2')).toBeInTheDocument()
+  })
+
   it('logs out after confirming, refreshing config', async () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true)
     renderWithI18n(<AppHeader page="sync" onNavigate={vi.fn()} onAfterWipe={vi.fn()} />)
