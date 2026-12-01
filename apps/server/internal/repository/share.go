@@ -174,6 +174,47 @@ func (r *ShareRepository) SetPublicToken(ctx context.Context, shareID, ownerID u
 	return &s, nil
 }
 
+// PublicLinkParams describes the desired state of a path's single public link.
+type PublicLinkParams struct {
+	Write bool // active kind: write when true, read otherwise
+	// NewToken is stored only when the active kind has no token yet, so the
+	// link stays stable while expiry/password change.
+	NewToken  string
+	ExpiresAt *time.Time
+	// SetPassword selects whether PasswordHash replaces the stored hash (nil
+	// hash removes it). When false the stored hash is kept.
+	SetPassword  bool
+	PasswordHash *string
+}
+
+// UpsertPublicLink brings the public aggregate to the single-link state: the
+// active kind keeps (or receives) its token and takes the new expiry, the other
+// kind's token and expiry are cleared. One atomic statement.
+func (r *ShareRepository) UpsertPublicLink(ctx context.Context, shareID, ownerID uuid.UUID, p PublicLinkParams) (*model.Share, error) {
+	active, other := "read", "write"
+	if p.Write {
+		active, other = "write", "read"
+	}
+	var s model.Share
+	err := scanShare(r.db.QueryRow(ctx, fmt.Sprintf(
+		`UPDATE shares SET %[1]s_token = COALESCE(%[1]s_token, $1), %[1]s_expires_at = $2,
+		        %[2]s_token = NULL, %[2]s_expires_at = NULL,
+		        expires_at = NULL, -- legacy aggregate limit; the link's own expiry is authoritative now
+		        password_hash = CASE WHEN $3 THEN $4 ELSE password_hash END
+		 WHERE id = $5 AND user_id = $6 AND share_type = 'public'
+		 RETURNING %[3]s`, active, other, shareColumns),
+		p.NewToken, p.ExpiresAt, p.SetPassword, p.PasswordHash, shareID, ownerID,
+	), &s)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("upserting public link: %w", err)
+	}
+	r.writeMeta(&s)
+	return &s, nil
+}
+
 // ClearPublicToken nulls one token on a public share. When both tokens are gone
 // the share row is deleted (returns nil, nil) so an empty public share never
 // lingers. See ADR-0015.

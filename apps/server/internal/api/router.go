@@ -78,6 +78,9 @@ func NewRouter(
 
 	// Login-specific rate limit: 5 requests/min per IP.
 	loginRL := middleware.NewRateLimiter(5.0/60.0, 5)
+	// Separate bucket so password guesses on a public link cannot lock a user
+	// out of logging in from the same IP (and vice versa).
+	unlockRL := middleware.NewRateLimiter(5.0/60.0, 5)
 
 	// Update-feed rate limit: 1 req/s, burst 30 per IP.
 	updateRL := middleware.NewRateLimiter(1, 30)
@@ -92,7 +95,7 @@ func NewRouter(
 	fileH := handler.NewFileHandler(files, syncRoots, conflicts, trash, users, shares, audits, stor, mailer, hub, quotaSvc, coord, cfg.Server.BaseURL, cfg.Storage.MaxUploadSizeMB, officeCfg)
 	uploadH := handler.NewUploadHandler(syncRoots, uploads, stor, quotaSvc, assemblyQueue)
 	deltaH := handler.NewDeltaHandler(files, syncRoots, stor, coord)
-	shareH := handler.NewShareHandler(shares, files, syncRoots, users, conflicts, audits, stor, mailer, hub, quotaSvc, coord, cfg.Server.BaseURL, cfg.Storage.MaxUploadSizeMB, officeCfg)
+	shareH := handler.NewShareHandler(shares, files, syncRoots, users, conflicts, audits, stor, mailer, hub, quotaSvc, coord, cfg.Server.BaseURL, cfg.Storage.MaxUploadSizeMB, officeCfg, []byte(cfg.Auth.JWTSecret))
 	adminH := handler.NewAdminHandler(users, audits, mailer, quotaSvc, cfg.Auth, cfg.Server.BaseURL)
 	statsH := handler.NewAdminStatsHandler(users, pool, cfg.Storage.DataPath, cfg.Auth)
 	statsH.DiskUsage = handler.RealDiskUsage
@@ -125,6 +128,7 @@ func NewRouter(
 		r.With(updateRL.Middleware).Get("/client/downloads", updateH.ListDownloads)
 
 		r.Get("/public/shares/{token}", shareH.PublicShare)
+		r.With(unlockRL.Middleware).Post("/public/shares/{token}/unlock", shareH.PublicShareUnlock)
 		r.Get("/public/shares/{token}/entries", shareH.PublicShareEntries)
 		r.Get("/public/shares/{token}/download", shareH.PublicShareDownload)
 
@@ -227,6 +231,8 @@ func NewRouter(
 			r.Get("/sync-roots/{rootID}/access", shareH.ShareAccess)
 			r.Post("/sync-roots/{rootID}/public-links", shareH.CreatePublicLink)
 			r.Delete("/sync-roots/{rootID}/public-links", shareH.DeletePublicLink)
+			r.Put("/sync-roots/{rootID}/public-link", shareH.UpsertPublicLink)
+			r.Delete("/sync-roots/{rootID}/public-link", shareH.DeletePublicLinkAll)
 			r.Patch("/shares/{shareID}/grants/{userID}", shareH.UpdateShareGrant)
 			r.Delete("/shares/{shareID}/grants/{userID}", shareH.DeleteShareGrant)
 			r.Delete("/shares/{shareID}", shareH.DeleteShare)

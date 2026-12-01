@@ -56,6 +56,9 @@ func (h *ShareHandler) PublicShare(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusGone, ErrShareExpired, "share expired")
 		return
 	}
+	if !h.requirePublicUnlock(w, r, share, token) {
+		return
+	}
 
 	resp := toShareResponse(share)
 	resp.CanWrite = publicTokenCanWrite(share, token)
@@ -106,6 +109,9 @@ func (h *ShareHandler) PublicShareEntries(w http.ResponseWriter, r *http.Request
 	}
 	if publicLinkExpired(share, token) {
 		writeError(w, http.StatusGone, ErrShareExpired, "share expired")
+		return
+	}
+	if !h.requirePublicUnlock(w, r, share, token) {
 		return
 	}
 	if share.SyncRootID == nil {
@@ -194,6 +200,9 @@ func (h *ShareHandler) PublicShareDownload(w http.ResponseWriter, r *http.Reques
 	}
 	if publicLinkExpired(share, token) {
 		writeError(w, http.StatusGone, ErrShareExpired, "share expired")
+		return
+	}
+	if !h.requirePublicUnlock(w, r, share, token) {
 		return
 	}
 	if share.SyncRootID == nil {

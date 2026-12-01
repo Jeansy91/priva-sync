@@ -39,6 +39,7 @@ type shareStore interface {
 	EnsureUserShare(ctx context.Context, ownerID, syncRootID uuid.UUID, path string) (*model.Share, error)
 	EnsurePublicShare(ctx context.Context, ownerID, syncRootID uuid.UUID, path string) (*model.Share, error)
 	FindPublicShare(ctx context.Context, ownerID, syncRootID uuid.UUID, path string) (*model.Share, error)
+	UpsertPublicLink(ctx context.Context, shareID, ownerID uuid.UUID, p repository.PublicLinkParams) (*model.Share, error)
 	SetPublicToken(ctx context.Context, shareID, ownerID uuid.UUID, kind, token string, expiresAt *time.Time) (*model.Share, error)
 	ClearPublicToken(ctx context.Context, shareID, ownerID uuid.UUID, kind string) (*model.Share, error)
 	FindMountByGrant(ctx context.Context, grantID, targetUserID uuid.UUID) (*model.Share, error)
@@ -100,6 +101,8 @@ type ShareHandler struct {
 	baseURL        string
 	maxUploadBytes int64
 	officeCfg      officedoc.Config
+	// unlockSecret keys the HMAC of public-share unlock cookies.
+	unlockSecret []byte
 }
 
 func NewShareHandler(
@@ -117,6 +120,7 @@ func NewShareHandler(
 	baseURL string,
 	maxUploadMB int64,
 	officeCfg officedoc.Config,
+	unlockSecret []byte,
 ) *ShareHandler {
 	return &ShareHandler{
 		shares:         shares,
@@ -133,6 +137,7 @@ func NewShareHandler(
 		baseURL:        baseURL,
 		maxUploadBytes: maxUploadMB * 1024 * 1024,
 		officeCfg:      officeCfg,
+		unlockSecret:   unlockSecret,
 	}
 }
 
@@ -152,6 +157,9 @@ type shareResponse struct {
 	WriteExpiresAt *time.Time `json:"write_expires_at,omitempty"`
 	CanWrite       bool       `json:"can_write"`
 	CreatedAt      time.Time  `json:"created_at"`
+	// PasswordProtected reports whether a public link requires a password. The
+	// hash itself is never serialised.
+	PasswordProtected bool `json:"password_protected"`
 }
 
 func toShareResponse(s *model.Share) shareResponse {
@@ -169,6 +177,8 @@ func toShareResponse(s *model.Share) shareResponse {
 		WriteExpiresAt: s.WriteExpiresAt,
 		CanWrite:       s.CanWrite,
 		CreatedAt:      s.CreatedAt,
+
+		PasswordProtected: s.PasswordHash != nil && *s.PasswordHash != "",
 	}
 }
 
@@ -226,6 +236,8 @@ func (h *ShareHandler) ListSharesByRoot(w http.ResponseWriter, r *http.Request) 
 		// Per-link expiry, chosen at link creation (ADR-0015).
 		ReadExpiresAt  *time.Time `json:"read_expires_at,omitempty"`
 		WriteExpiresAt *time.Time `json:"write_expires_at,omitempty"`
+		// True when the public link is password protected (hash never exposed).
+		PasswordProtected bool `json:"password_protected"`
 	}
 	resp := make(map[string][]shareInfo, len(shares))
 	for _, s := range shares {
@@ -241,6 +253,8 @@ func (h *ShareHandler) ListSharesByRoot(w http.ResponseWriter, r *http.Request) 
 			ExpiresAt:      s.ExpiresAt,
 			ReadExpiresAt:  s.ReadExpiresAt,
 			WriteExpiresAt: s.WriteExpiresAt,
+
+			PasswordProtected: s.PasswordHash != nil && *s.PasswordHash != "",
 		})
 	}
 	writeJSON(w, http.StatusOK, resp)

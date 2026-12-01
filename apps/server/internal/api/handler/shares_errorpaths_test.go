@@ -69,6 +69,12 @@ func (f fakeShareStore) FindPublicShare(context.Context, uuid.UUID, uuid.UUID, s
 	}
 	return f.okShare(), nil
 }
+func (f fakeShareStore) UpsertPublicLink(context.Context, uuid.UUID, uuid.UUID, repository.PublicLinkParams) (*model.Share, error) {
+	if e := f.errOn["UpsertPublicLink"]; e != nil {
+		return nil, e
+	}
+	return f.okShare(), nil
+}
 func (f fakeShareStore) SetPublicToken(context.Context, uuid.UUID, uuid.UUID, string, string, *time.Time) (*model.Share, error) {
 	if e := f.errOn["SetPublicToken"]; e != nil {
 		return nil, e

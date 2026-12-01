@@ -137,6 +137,11 @@ const (
 	ErrInvalidShareID   = "INVALID_SHARE_ID"
 	ErrShareNotFound    = "SHARE_NOT_FOUND"
 	ErrShareExpired     = "SHARE_EXPIRED"
+	// Password-protected public links: the anonymous caller has no valid unlock
+	// cookie (required) or sent a wrong password to the unlock endpoint (invalid).
+	ErrSharePasswordRequired = "SHARE_PASSWORD_REQUIRED" //#nosec G101 -- stable error-code string, not a credential
+	ErrSharePasswordInvalid  = "SHARE_PASSWORD_INVALID"  //#nosec G101 -- stable error-code string, not a credential
+	ErrSharePasswordLength   = "SHARE_PASSWORD_LENGTH"   //#nosec G101 -- stable error-code string, not a credential
 	ErrShareSelf        = "SHARE_SELF_FORBIDDEN"
 	ErrShareTypeInvalid = "SHARE_TYPE_INVALID"
 	ErrShareFieldsMiss  = "SHARE_FIELDS_REQUIRED"
