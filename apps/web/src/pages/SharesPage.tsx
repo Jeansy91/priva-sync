@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import {
-  Share2, Loader2, AlertCircle, X, Eye, FilePen, Trash2, Globe, Lock, Clock, Search,
+  Share2, Loader2, AlertCircle, X, Eye, FilePen, Trash2, Globe, Lock, Search, Pencil, Copy, Check,
 } from 'lucide-react'
 import { Button, Input } from '@privasync/ui'
 import { apiClient } from '../store/auth'
@@ -10,7 +10,7 @@ import { useTranslation } from '@privasync/i18n'
 import { useScrolled } from '../hooks/useScrolled'
 import { useSSE } from '../hooks/useSSE'
 import { ShareDialog } from '../components/share/ShareDialog'
-import { displayPath, linkOf } from '../components/share/shareUtils'
+import { displayPath, linkOf, linkURL } from '../components/share/shareUtils'
 import { PageHeader } from '../components/PageHeader'
 
 // Overview of all shared paths: the user-share aggregate (its recipient
@@ -228,6 +228,7 @@ function ShareCard({
 }) {
   const { t } = useTranslation()
   const [busy, setBusy] = useState(false)
+  const [copied, setCopied] = useState(false)
   const link = linkOf(group.pub)
 
   const deleteGroup = async () => {
@@ -239,10 +240,28 @@ function ShareCard({
     } catch { onError() } finally { setBusy(false) }
   }
 
-  const chip = 'inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground'
+  const copy = async () => {
+    if (!link) return
+    try {
+      await navigator.clipboard.writeText(linkURL(link.token))
+      setCopied(true)
+      setTimeout(() => setCopied(false), 2000)
+    } catch { /* clipboard unavailable */ }
+  }
+
+  const sectionTitle = 'text-xs font-semibold uppercase tracking-wide text-muted-foreground'
+  const editBtn = (
+    <button
+      type="button" disabled={busy} onClick={onManage}
+      className="text-muted-foreground hover:text-foreground"
+      aria-label={t('common.edit')} title={t('common.edit')}
+    >
+      <Pencil className="h-3.5 w-3.5" />
+    </button>
+  )
 
   return (
-    <div className="rounded-lg border border-border bg-card p-4 space-y-2">
+    <div className="rounded-lg border border-border bg-card p-4 space-y-3">
       <div className="flex items-center gap-2">
         <Share2 className="h-4 w-4 text-muted-foreground" />
         <span className="font-medium truncate flex-1">{displayPath(group.rootName, group.path)}</span>
@@ -259,31 +278,68 @@ function ShareCard({
         </button>
       </div>
 
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
-        {group.users.length === 0
-          ? <span className="text-muted-foreground">{t('shares.peopleNone')}</span>
-          : group.users.map((u) => (
-            <span key={u.id} className="inline-flex items-center gap-1">
-              {u.can_write
-                ? <FilePen className="h-3.5 w-3.5 text-muted-foreground" aria-label={t('shareDialog.roleEdit')} />
-                : <Eye className="h-3.5 w-3.5 text-muted-foreground" aria-label={t('shareDialog.roleView')} />}
-              {u.target_username}
+      {/* People */}
+      <div className="space-y-1.5">
+        <div className="flex items-center gap-2">
+          <p className={sectionTitle}>{t('files.sharePeopleTitle')}</p>
+          {editBtn}
+        </div>
+        {group.users.length === 0 && (
+          <p className="text-sm text-muted-foreground">{t('files.sharePeopleEmpty')}</p>
+        )}
+        {group.users.map((u) => (
+          <div key={u.id} className="flex items-center gap-2 text-sm">
+            <span className="flex-1 truncate">{u.target_username}</span>
+            {u.expires_at && (
+              <span className="text-xs text-muted-foreground">{t('shares.expires')} {new Date(u.expires_at).toLocaleDateString(localeTag)}</span>
+            )}
+            <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+              {u.can_write ? <FilePen className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              {u.can_write ? t('files.mountInfoWritable') : t('files.mountInfoReadOnly')}
             </span>
-          ))}
+          </div>
+        ))}
       </div>
 
-      {link && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className={chip}><Globe className="h-3 w-3" />{t('shares.chipPublicLink')}</span>
-          {link.passwordProtected && <span className={chip}><Lock className="h-3 w-3" />{t('shares.chipPassword')}</span>}
-          {link.expiresAt && (
-            <span className={chip}>
-              <Clock className="h-3 w-3" />
-              {t('shares.chipExpires', { when: new Date(link.expiresAt).toLocaleDateString(localeTag) })}
-            </span>
-          )}
+      {/* Public link */}
+      <div className="space-y-1.5 border-t border-border pt-3">
+        <div className="flex items-center gap-2">
+          <p className={`inline-flex items-center gap-1.5 ${sectionTitle}`}>
+            <Globe className="h-3.5 w-3.5" />{t('shares.publicLinkTitle')}
+          </p>
+          {editBtn}
         </div>
-      )}
+        {link ? (
+          <>
+            <div className="flex h-9 items-center gap-2 rounded-md border border-input bg-muted px-3">
+              <code className="text-xs flex-1 truncate">{linkURL(link.token)}</code>
+              <button onClick={copy} className="shrink-0 text-muted-foreground hover:text-foreground" aria-label={t('shares.copyLink')}>
+                {copied ? <Check className="h-4 w-4 text-green-500" /> : <Copy className="h-4 w-4" />}
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
+              {group.isDir && (
+                <span className="inline-flex items-center gap-1">
+                  {link.canWrite ? <FilePen className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  {link.canWrite ? t('files.mountInfoWritable') : t('files.mountInfoReadOnly')}
+                </span>
+              )}
+              {link.passwordProtected && (
+                <span className="inline-flex items-center gap-1">
+                  <Lock className="h-3.5 w-3.5" />{t('shareDialog.passwordProtected')}
+                </span>
+              )}
+              {link.expiresAt && (
+                <span>
+                  {t('shares.expires')} {new Date(link.expiresAt).toLocaleString(localeTag, { dateStyle: 'medium', timeStyle: 'short' })}
+                </span>
+              )}
+            </div>
+          </>
+        ) : (
+          <p className="text-sm text-muted-foreground">{t('shares.noLink')}</p>
+        )}
+      </div>
     </div>
   )
 }

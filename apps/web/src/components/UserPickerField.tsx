@@ -12,12 +12,16 @@ export interface UserPickerFieldProps {
   // User ids to hide from the results — e.g. recipients already granted access,
   // so the same person can't be added twice.
   exclude?: string[]
+  // Optional placeholder override and a control rendered inside the field at
+  // its right end (e.g. a compact role dropdown); replaces the chevron.
+  placeholder?: string
+  trailing?: React.ReactNode
 }
 
 // Autocomplete picker for the recipient of a user share. Once the user has
 // typed at least 2 characters, it debounces a request to /users/search; a
 // selection swaps the input view for a "selected" chip with an X to clear.
-export function UserPickerField({ selected, onSelect, onClear, exclude = [] }: UserPickerFieldProps) {
+export function UserPickerField({ selected, onSelect, onClear, exclude = [], placeholder, trailing }: UserPickerFieldProps) {
   const { t } = useTranslation()
   const [query, setQuery]     = useState('')
   const [results, setResults] = useState<UserSummary[]>([])
@@ -83,13 +87,14 @@ export function UserPickerField({ selected, onSelect, onClear, exclude = [] }: U
         onFocus={() => setOpen(true)}
         onClick={() => setOpen(true)}
         autoComplete="off"
-        placeholder={t('shares.targetUserPlaceholder')}
-        className="h-auto rounded-lg px-3 py-2 pr-8 shadow-none"
+        placeholder={placeholder ?? t('shares.targetUserPlaceholder')}
+        className={cn('h-auto rounded-lg px-3 py-2 shadow-none', trailing ? 'pr-36' : 'pr-8')}
       />
-      <ChevronDown className={cn(
+      {trailing && <div className="absolute right-1.5 top-1/2 -translate-y-1/2">{trailing}</div>}
+      {!trailing && <ChevronDown className={cn(
         'pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground transition-transform',
         open && 'rotate-180',
-      )} />
+      )} />}
       {open && (
         <div className="absolute left-0 right-0 top-full mt-1 z-30 max-h-48 overflow-y-auto rounded-lg border border-border bg-popover py-1 shadow-lg">
           {loading ? (

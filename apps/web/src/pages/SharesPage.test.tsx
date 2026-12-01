@@ -50,14 +50,22 @@ describe('SharesPage - overview', () => {
     })
   }
 
-  it('zeigt Pfad, Personen und Link-Chips', async () => {
+  it('zeigt Personen mit Rolle, Link und Metadaten', async () => {
     setup()
     const { findByText, getByText } = renderWithI18n(<SharesPage />, { lang: 'de' })
     expect(await findByText('home/Docs')).toBeInTheDocument()
     expect(getByText('bob')).toBeInTheDocument()
-    expect(getByText('Öffentlicher Link')).toBeInTheDocument()
-    expect(getByText('Passwort')).toBeInTheDocument()
-    expect(getByText(/läuft ab/)).toBeInTheDocument()
+    expect(getByText('Lesen & Schreiben')).toBeInTheDocument()
+    expect(getByText(/\/s\/tokr$/)).toBeInTheDocument()
+    expect(getByText('Passwortgeschützt')).toBeInTheDocument()
+    expect(getByText(/Läuft ab/)).toBeInTheDocument()
+  })
+
+  it('zeigt "Kein öffentlicher Link" ohne Link', async () => {
+    vi.spyOn(apiClient.files, 'listSyncRoots').mockResolvedValue([root])
+    vi.spyOn(apiClient, 'sharesByRoot').mockResolvedValue({ '/Docs': [userGrant()] })
+    const { findByText } = renderWithI18n(<SharesPage />, { lang: 'de' })
+    expect(await findByText('Kein öffentlicher Link')).toBeInTheDocument()
   })
 
   it('öffnet den ShareDialog über "Verwalten"', async () => {

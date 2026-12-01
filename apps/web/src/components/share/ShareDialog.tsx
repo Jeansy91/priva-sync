@@ -1,9 +1,9 @@
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import {
-  Loader2, AlertCircle, Eye, EyeOff, Copy, Check, Clock, X, Link2, Lock, Globe, User as UserIcon,
+  Loader2, AlertCircle, Eye, EyeOff, Copy, Check, Link2, Lock, Globe, Calendar, Dices,
 } from 'lucide-react'
 import {
-  Button, Input, Select, Switch, DateTimePicker,
+  Button, Input, Switch, DateTimePicker, cn,
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
 } from '@privasync/ui'
 import { ApiRequestError, type PathShareInfo, type UserSummary } from '@privasync/api-client'
@@ -11,6 +11,8 @@ import { useTranslation, translateApiError } from '@privasync/i18n'
 import { apiClient, useAuthStore } from '../../store/auth'
 import { useSSE } from '../../hooks/useSSE'
 import { UserPickerField } from '../UserPickerField'
+import { UserAvatar } from '../layout/AppShell'
+import { InlineSelect, type InlineOption } from './InlineSelect'
 import {
   baseName, displayPath, generatePassword, isoToLocalInput, linkOf, linkURL,
 } from './shareUtils'
@@ -27,8 +29,6 @@ export interface ShareDialogProps {
 }
 
 type Role = 'read' | 'write'
-type ExpiryMode = 'never' | '1' | '7' | '30' | 'custom'
-
 const MIN_PASSWORD = 6
 
 const inDays = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString()
@@ -51,14 +51,15 @@ function ShareDialogBody({ rootID, rootName, path, isDir, onClose, onChanged }: 
   const [error, setError]     = useState<string | null>(null)
 
   // add-person form
-  const [picked, setPicked]   = useState<UserSummary | null>(null)
   const [addRole, setAddRole] = useState<Role>('read')
   // grant whose expiry picker is expanded
   const [expiryFor, setExpiryFor] = useState<string | null>(null)
 
   // link UI state
   const [confirmOff, setConfirmOff]   = useState(false)
-  const [expiryMode, setExpiryMode]   = useState<ExpiryMode>('never')
+  const [showPicker, setShowPicker]   = useState(false)
+  // Shown right after the link role was switched (the URL changed).
+  const [roleHint, setRoleHint]       = useState(false)
   const [pwEditing, setPwEditing]     = useState(false)
   const [pwValue, setPwValue]         = useState('')
   const [pwVisible, setPwVisible]     = useState(false)
@@ -91,13 +92,6 @@ function ShareDialogBody({ rootID, rootName, path, isDir, onClose, onChanged }: 
     share_updated: () => { load() },
   }, load)
 
-  // Initialise the expiry selector from the stored link once it is known.
-  const linkExpiry = link?.expiresAt ?? null
-  const hasLink = !!link
-  useEffect(() => {
-    setExpiryMode((m) => (linkExpiry ? (m === 'never' ? 'custom' : m) : (m === 'custom' ? m : 'never')))
-  }, [linkExpiry, hasLink])
-
   const run = async (fn: () => Promise<unknown>): Promise<boolean> => {
     setBusy(true)
     setError(null)
@@ -120,13 +114,11 @@ function ShareDialogBody({ rootID, rootName, path, isDir, onClose, onChanged }: 
     ...(me?.id ? [me.id] : []),
   ]
 
-  const addPerson = async () => {
-    if (!picked) return
-    const ok = await run(() => apiClient.shares.create(rootID, {
-      path, share_type: 'user', target_user_id: picked.id, can_write: isDir && addRole === 'write',
+  // Adding happens as soon as a user is picked from the search results.
+  const addPerson = (u: UserSummary) =>
+    run(() => apiClient.shares.create(rootID, {
+      path, share_type: 'user', target_user_id: u.id, can_write: isDir && addRole === 'write',
     }))
-    if (ok) { setPicked(null); setAddRole('read') }
-  }
 
   const setGrant = (u: PathShareInfo, over: { canWrite?: boolean; expiresAt?: string | null }) =>
     run(() => apiClient.shares.updateGrant(u.share_id, u.target_user_id!, {
@@ -138,18 +130,19 @@ function ShareDialogBody({ rootID, rootName, path, isDir, onClose, onChanged }: 
     run(() => apiClient.shares.removeGrant(u.share_id, u.target_user_id!))
 
   // ── public link ───────────────────────────────────────────────────────────
-  const putLink = (over: { canWrite?: boolean; expiresAt?: string | null; password?: string | null }) =>
-    run(() => apiClient.shares.upsertPublicLink(rootID, {
+  const putLink = (over: { canWrite?: boolean; expiresAt?: string | null; password?: string | null }) => {
+    setRoleHint(over.canWrite !== undefined)
+    return run(() => apiClient.shares.upsertPublicLink(rootID, {
       path,
       canWrite: isDir && (over.canWrite ?? link?.canWrite ?? false),
       expiresAt: over.expiresAt !== undefined ? over.expiresAt : (link?.expiresAt ?? null),
       ...(over.password !== undefined ? { password: over.password } : {}),
     }))
+  }
 
   const onAccessChange = async (v: string) => {
     if (v === 'link' && !link) {
       setConfirmOff(false)
-      setExpiryMode('never')
       await putLink({ canWrite: false, expiresAt: null })
     } else if (v === 'invited' && link) {
       setConfirmOff(true)
@@ -160,19 +153,21 @@ function ShareDialogBody({ rootID, rootName, path, isDir, onClose, onChanged }: 
     const ok = await run(() => apiClient.shares.removePublicLink(rootID, path))
     if (ok) {
       setConfirmOff(false)
+      setShowPicker(false)
       setPwEditing(false); setPwValue(''); setPwVisible(false)
     }
   }
 
   const onExpiryChange = async (v: string) => {
-    const mode = v as ExpiryMode
-    setExpiryMode(mode)
-    if (mode === 'never') await putLink({ expiresAt: null })
-    else if (mode !== 'custom') await putLink({ expiresAt: inDays(Number(mode)) })
+    if (v === 'custom') { setShowPicker(true); return }
+    setShowPicker(false)
+    await putLink({ expiresAt: v === 'never' ? null : inDays(Number(v)) })
   }
 
-  const onCustomExpiry = (value: string) =>
-    putLink({ expiresAt: value ? new Date(value).toISOString() : null })
+  const onCustomExpiry = async (value: string) => {
+    await putLink({ expiresAt: value ? new Date(value).toISOString() : null })
+    if (value) setShowPicker(false)
+  }
 
   const savePassword = async () => {
     if (pwValue.length < MIN_PASSWORD) {
@@ -198,24 +193,34 @@ function ShareDialogBody({ rootID, rootName, path, isDir, onClose, onChanged }: 
     } catch { /* clipboard unavailable */ }
   }
 
-  const roleOptions = [
-    { value: 'read',  label: t('shareDialog.roleView') },
+  const roleOptions: InlineOption[] = [
+    { value: 'read', label: t('shareDialog.roleView') },
     ...(isDir ? [{ value: 'write', label: t('shareDialog.roleEdit') }] : []),
   ]
+  const grantOptions: InlineOption[] = [
+    ...roleOptions,
+    { value: 'expiry', label: t('shareDialog.setExpiryItem'), action: true, separatorBefore: true },
+    { value: 'remove', label: t('shareDialog.removeAccess'), action: true, destructive: true },
+  ]
+  const fmtDate = (iso: string) =>
+    new Date(iso).toLocaleDateString(localeTag, { day: 'numeric', month: 'short', year: 'numeric' })
 
   const passwordOn = pwEditing || !!link?.passwordProtected
 
+  const circle = 'grid h-8 w-8 shrink-0 place-items-center rounded-full'
+  const label = 'text-[11px] font-semibold uppercase tracking-wide text-muted-foreground'
+
   return (
     <Dialog open onOpenChange={(o) => { if (!o) onClose() }}>
-      <DialogContent className="max-w-xl">
-        <DialogHeader>
-          <DialogTitle className="truncate">{t('shareDialog.title', { name: baseName(rootName, path) })}</DialogTitle>
-          <DialogDescription className="truncate">{displayPath(rootName, path)}</DialogDescription>
+      <DialogContent className="max-w-md text-sm">
+        <DialogHeader className="mb-3">
+          <DialogTitle className="truncate text-base">{t('shareDialog.title', { name: baseName(rootName, path) })}</DialogTitle>
+          <DialogDescription className="truncate font-mono text-[13px]">{displayPath(rootName, path)}</DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-5">
+        <div className="space-y-4">
           {error && (
-            <div role="alert" className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+            <div role="alert" className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-[13px] text-destructive">
               <AlertCircle className="h-4 w-4 shrink-0" />
               {error}
             </div>
@@ -228,77 +233,64 @@ function ShareDialogBody({ rootID, rootName, path, isDir, onClose, onChanged }: 
             </div>
           ) : (
             <>
-              {/* Add person */}
-              <div className="flex items-start gap-2">
-                <div className="flex-1 min-w-0">
-                  <UserPickerField
-                    selected={picked}
-                    onSelect={setPicked}
-                    onClear={() => setPicked(null)}
-                    exclude={excludeIds}
+              {/* Add person: search field with the role dropdown inside it */}
+              <UserPickerField
+                selected={null}
+                onSelect={addPerson}
+                onClear={() => {}}
+                exclude={excludeIds}
+                placeholder={t('shareDialog.addPlaceholder')}
+                trailing={
+                  <InlineSelect
+                    value={isDir ? addRole : 'read'}
+                    options={roleOptions}
+                    onChange={(v) => setAddRole(v as Role)}
+                    disabled={busy}
+                    ariaLabel={t('shareDialog.addRole')}
                   />
-                </div>
-                <Select
-                  className="w-40 shrink-0"
-                  value={isDir ? addRole : 'read'}
-                  onChange={(v) => setAddRole(v as Role)}
-                  options={roleOptions}
-                  disabled={busy}
-                />
-                <Button onClick={addPerson} disabled={busy || !picked}>{t('files.shareAddUser')}</Button>
-              </div>
+                }
+              />
 
               {/* People with access */}
-              <section className="space-y-2">
-                <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                  {t('files.sharePeopleTitle')}
-                </p>
-                <div className="flex items-center gap-2 text-sm">
-                  <UserIcon className="h-4 w-4 text-muted-foreground shrink-0" />
-                  <span className="flex-1 truncate">{t('shareDialog.you', { name: me?.username ?? '' })}</span>
-                  <span className="text-xs text-muted-foreground">{t('shareDialog.owner')}</span>
+              <section className="space-y-2.5">
+                <p className={label}>{t('files.sharePeopleTitle')}</p>
+                <div className="flex items-center gap-2.5">
+                  <UserAvatar
+                    user={me ? { id: me.id, username: me.username, avatar_url: me.avatar_url ?? null } : null}
+                    size={30}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate font-medium">{t('shareDialog.you', { name: me?.username ?? '' })}</p>
+                    <p className="text-xs text-muted-foreground">{t('shareDialog.owner')}</p>
+                  </div>
                 </div>
                 {users.map((u) => (
                   <div key={u.id} className="space-y-1.5">
-                    <div className="flex items-center gap-2 text-sm">
-                      <UserIcon className="h-4 w-4 text-muted-foreground shrink-0" />
-                      <span className="flex-1 truncate">{u.target_username}</span>
-                      {u.expires_at && (
-                        <span className="text-xs text-muted-foreground">
-                          {t('shares.expires')} {new Date(u.expires_at).toLocaleDateString(localeTag)}
-                        </span>
-                      )}
-                      <Select
-                        className="w-40 shrink-0"
+                    <div className="flex items-center gap-2.5">
+                      <UserAvatar user={{ id: u.target_user_id ?? u.id, username: u.target_username ?? '?', avatar_url: null }} size={30} />
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate font-medium">{u.target_username}</p>
+                        {u.expires_at && (
+                          <p className="text-xs text-muted-foreground">{t('shareDialog.until', { date: fmtDate(u.expires_at) })}</p>
+                        )}
+                      </div>
+                      <InlineSelect
                         value={u.can_write ? 'write' : 'read'}
-                        onChange={(v) => setGrant(u, { canWrite: v === 'write' })}
-                        options={roleOptions}
+                        options={grantOptions}
                         disabled={busy}
+                        ariaLabel={u.target_username ?? ''}
+                        onChange={(v) => {
+                          if (v === 'remove') removePerson(u)
+                          else if (v === 'expiry') setExpiryFor(u.id)
+                          else setGrant(u, { canWrite: v === 'write' })
+                        }}
                       />
-                      <button
-                        type="button" disabled={busy}
-                        onClick={() => setExpiryFor((cur) => (cur === u.id ? null : u.id))}
-                        className="text-muted-foreground hover:text-foreground"
-                        aria-label={t('shareDialog.setExpiry', { name: u.target_username ?? '' })}
-                        title={t('shareDialog.setExpiry', { name: u.target_username ?? '' })}
-                      >
-                        <Clock className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button" disabled={busy}
-                        onClick={() => removePerson(u)}
-                        className="text-muted-foreground hover:text-destructive"
-                        aria-label={t('files.shareRemoveUser')}
-                        title={t('files.shareRemoveUser')}
-                      >
-                        <X className="h-4 w-4" />
-                      </button>
                     </div>
                     {expiryFor === u.id && (
-                      <div className="pl-6">
+                      <div className="pl-[42px]">
                         <DateTimePicker
                           value={u.expires_at ? isoToLocalInput(u.expires_at) : ''}
-                          onChange={(v) => setGrant(u, { expiresAt: v ? new Date(v).toISOString() : null })}
+                          onChange={(v) => { setGrant(u, { expiresAt: v ? new Date(v).toISOString() : null }); if (v) setExpiryFor(null) }}
                           locale={localeTag}
                           placeholder={t('files.shareExpiresLabel')}
                           disabled={busy}
@@ -313,25 +305,54 @@ function ShareDialogBody({ rootID, rootName, path, isDir, onClose, onChanged }: 
               <hr className="border-border" />
 
               {/* General access */}
-              <section className="space-y-3">
-                <p className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                  <Globe className="h-3.5 w-3.5" />{t('shareDialog.generalAccess')}
-                </p>
-                <Select
-                  value={link ? 'link' : 'invited'}
-                  onChange={onAccessChange}
-                  options={[
-                    { value: 'invited', label: t('shareDialog.accessInvited') },
-                    { value: 'link',    label: t('shareDialog.accessLink') },
-                  ]}
-                  disabled={busy}
-                />
+              <section className="space-y-2.5">
+                <p className={label}>{t('shareDialog.generalAccess')}</p>
 
-                {confirmOff && link && (
-                  <div role="alertdialog" className="rounded-md border border-destructive/50 bg-destructive/10 p-3 space-y-2">
-                    <p className="text-sm font-medium">{t('shareDialog.disableTitle')}</p>
-                    <p className="text-xs text-muted-foreground">{t('shareDialog.disableHint')}</p>
-                    <div className="flex justify-end gap-2">
+                <div className={cn(
+                  'space-y-3 rounded-lg',
+                  link && 'border border-primary/30 bg-primary/5 p-3',
+                )}>
+                  <div className="flex items-center gap-2.5">
+                    <span className={cn(circle, link ? 'bg-primary/15 text-primary' : 'bg-muted text-muted-foreground')}>
+                      {link ? <Globe className="h-4 w-4" /> : <Lock className="h-4 w-4" />}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <InlineSelect
+                        align="start"
+                        value={link ? 'link' : 'invited'}
+                        onChange={onAccessChange}
+                        disabled={busy}
+                        className="-ml-1.5 text-sm"
+                        options={[
+                          { value: 'invited', label: t('shareDialog.accessInvited') },
+                          { value: 'link',    label: t('shareDialog.accessLink') },
+                        ]}
+                      />
+                      <p className="text-xs text-muted-foreground">
+                        {link ? t('shareDialog.linkHint') : t('shareDialog.invitedHint')}
+                      </p>
+                    </div>
+                    {link && isDir && (
+                      <InlineSelect
+                        value={link.canWrite ? 'write' : 'read'}
+                        options={roleOptions}
+                        onChange={(v) => putLink({ canWrite: v === 'write' })}
+                        disabled={busy}
+                        ariaLabel={t('shareDialog.linkRole')}
+                      />
+                    )}
+                  </div>
+
+                  {roleHint && link && isDir && (
+                    <p className="text-xs text-muted-foreground">{t('shareDialog.roleChangesLink')}</p>
+                  )}
+
+                  {confirmOff && link && (
+                    <div role="alertdialog" className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2">
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[13px] font-medium">{t('shareDialog.disableTitle')}</p>
+                        <p className="text-xs text-muted-foreground">{t('shareDialog.disableHint')}</p>
+                      </div>
                       <Button size="sm" variant="outline" onClick={() => setConfirmOff(false)} disabled={busy}>
                         {t('common.cancel')}
                       </Button>
@@ -339,54 +360,45 @@ function ShareDialogBody({ rootID, rootName, path, isDir, onClose, onChanged }: 
                         {t('shareDialog.disableConfirm')}
                       </Button>
                     </div>
-                  </div>
-                )}
+                  )}
 
-                {link && (
-                  <div className="rounded-lg border border-border bg-muted/30 p-3 space-y-3">
-                    {isDir && (
-                      <div className="space-y-1">
-                        <Select
-                          value={link.canWrite ? 'write' : 'read'}
-                          onChange={(v) => putLink({ canWrite: v === 'write' })}
-                          options={roleOptions}
-                          disabled={busy}
+                  {link && (
+                    <>
+                      <div className="flex h-9 items-center gap-2 rounded-md border border-input bg-background px-3">
+                        <input
+                          readOnly
+                          value={linkURL(link.token)}
+                          aria-label={t('shareDialog.linkField')}
+                          onFocus={(e) => e.currentTarget.select()}
+                          className="min-w-0 flex-1 truncate bg-transparent font-mono text-xs outline-none"
                         />
-                        <p className="text-xs text-muted-foreground">{t('shareDialog.roleChangesLink')}</p>
+                        <button
+                          type="button" onClick={copyLink}
+                          className="shrink-0 text-muted-foreground hover:text-foreground"
+                          aria-label={t('shareDialog.copyIcon')}
+                          title={t('shareDialog.copyIcon')}
+                        >
+                          {copied ? <Check className="h-4 w-4 text-green-500" /> : <Copy className="h-4 w-4" />}
+                        </button>
                       </div>
-                    )}
 
-                    <div className="flex h-9 items-center gap-2 rounded-md border border-input bg-muted px-3">
-                      <Link2 className="h-4 w-4 text-muted-foreground shrink-0" />
-                      <input
-                        readOnly
-                        value={linkURL(link.token)}
-                        aria-label={t('shareDialog.linkField')}
-                        onFocus={(e) => e.currentTarget.select()}
-                        className="text-xs flex-1 min-w-0 bg-transparent outline-none truncate"
-                      />
-                      <button
-                        type="button" onClick={copyLink}
-                        className="shrink-0 text-muted-foreground hover:text-foreground"
-                        aria-label={t('shareDialog.copyIcon')}
-                        title={t('shareDialog.copyIcon')}
-                      >
-                        {copied ? <Check className="h-4 w-4 text-green-500" /> : <Copy className="h-4 w-4" />}
-                      </button>
-                    </div>
-
-                    {/* Password */}
-                    <div className="space-y-2">
-                      <Switch
-                        checked={passwordOn}
-                        onChange={onPasswordSwitch}
-                        disabled={busy}
-                        label={t('shareDialog.requirePassword')}
-                      />
-                      {pwEditing ? (
-                        <div className="space-y-1.5">
-                          <div className="flex items-center gap-2">
-                            <div className="relative flex-1">
+                      {/* Password */}
+                      <div className="space-y-2">
+                        <Switch
+                          checked={passwordOn}
+                          onChange={onPasswordSwitch}
+                          disabled={busy}
+                          className="w-full flex-row-reverse justify-between"
+                          label={
+                            <span className="inline-flex items-center gap-2 text-[13px]">
+                              <Lock className="h-4 w-4 text-muted-foreground" />
+                              {t('shareDialog.requirePassword')}
+                            </span>
+                          }
+                        />
+                        {pwEditing ? (
+                          <div className="flex items-center gap-2 pl-6">
+                            <div className="relative min-w-0 flex-1">
                               <Input
                                 type={pwVisible ? 'text' : 'password'}
                                 value={pwValue}
@@ -394,7 +406,7 @@ function ShareDialogBody({ rootID, rootName, path, isDir, onClose, onChanged }: 
                                 autoComplete="new-password"
                                 aria-label={t('shareDialog.passwordField')}
                                 placeholder={t('shareDialog.passwordField')}
-                                className="pr-9"
+                                className="h-8 pr-8 text-[13px]"
                               />
                               <button
                                 type="button"
@@ -407,58 +419,62 @@ function ShareDialogBody({ rootID, rootName, path, isDir, onClose, onChanged }: 
                               </button>
                             </div>
                             <Button
-                              variant="outline" disabled={busy}
+                              size="sm" variant="outline" disabled={busy}
                               onClick={() => { setPwValue(generatePassword()); setPwVisible(true) }}
                             >
+                              <Dices className="h-3.5 w-3.5" />
                               {t('shares.generate')}
                             </Button>
-                            <Button onClick={savePassword} disabled={busy || !pwValue}>{t('common.save')}</Button>
+                            <Button size="sm" onClick={savePassword} disabled={busy || !pwValue}>{t('common.save')}</Button>
                           </div>
-                          <p className="text-xs text-muted-foreground">{t('shareDialog.passwordHint')}</p>
-                        </div>
-                      ) : link.passwordProtected && (
-                        <div className="flex items-center gap-2 text-sm">
-                          <Lock className="h-4 w-4 text-muted-foreground" />
-                          <span className="flex-1">{t('shareDialog.passwordProtected')}</span>
-                          <Button size="sm" variant="outline" disabled={busy} onClick={() => setPwEditing(true)}>
-                            {t('shareDialog.passwordChange')}
-                          </Button>
-                        </div>
-                      )}
-                    </div>
+                        ) : link.passwordProtected && (
+                          <div className="flex items-center gap-2 pl-6 text-[13px]">
+                            <span className="text-muted-foreground">{t('shareDialog.passwordSet')}</span>
+                            <Button size="sm" variant="link" className="h-auto p-0 text-[13px]" disabled={busy} onClick={() => setPwEditing(true)}>
+                              {t('shareDialog.passwordChange')}
+                            </Button>
+                          </div>
+                        )}
+                      </div>
 
-                    {/* Expiry */}
-                    <div className="space-y-1.5">
-                      <label className="block text-xs font-medium text-muted-foreground">{t('shareDialog.expiresLabel')}</label>
-                      <Select
-                        value={expiryMode}
-                        onChange={onExpiryChange}
-                        options={[
-                          { value: 'never',  label: t('shareDialog.expiryNever') },
-                          { value: '1',      label: t('shareDialog.expiry1') },
-                          { value: '7',      label: t('shareDialog.expiry7') },
-                          { value: '30',     label: t('shareDialog.expiry30') },
-                          { value: 'custom', label: t('shareDialog.expiryCustom') },
-                        ]}
-                        disabled={busy}
-                      />
-                      {expiryMode === 'custom' && (
-                        <DateTimePicker
-                          value={link.expiresAt ? isoToLocalInput(link.expiresAt) : ''}
-                          onChange={onCustomExpiry}
-                          locale={localeTag}
-                          placeholder={t('files.shareExpiresLabel')}
-                          disabled={busy}
-                          className="max-w-xs"
-                        />
-                      )}
-                      {link.expiresAt && expiryMode !== 'custom' && (
-                        <p className="text-xs text-muted-foreground">
-                          {t('shares.expires')} {new Date(link.expiresAt).toLocaleString(localeTag, { dateStyle: 'medium', timeStyle: 'short' })}
-                        </p>
-                      )}
-                    </div>
-                  </div>
+                      {/* Expiry */}
+                      <div className="space-y-2">
+                        <div className="flex items-center gap-2 text-[13px]">
+                          <Calendar className="h-4 w-4 text-muted-foreground" />
+                          <span className="flex-1">{t('shareDialog.expiresLabel')}</span>
+                          <InlineSelect
+                            value={link.expiresAt ? '' : 'never'}
+                            label={link.expiresAt ? fmtDate(link.expiresAt) : undefined}
+                            onChange={onExpiryChange}
+                            disabled={busy}
+                            ariaLabel={t('shareDialog.expiresLabel')}
+                            options={[
+                              { value: 'never',  label: t('shareDialog.expiryNever') },
+                              { value: '1',      label: t('shareDialog.expiry1') },
+                              { value: '7',      label: t('shareDialog.expiry7') },
+                              { value: '30',     label: t('shareDialog.expiry30') },
+                              { value: 'custom', label: t('shareDialog.expiryCustom'), action: true, separatorBefore: true },
+                            ]}
+                          />
+                        </div>
+                        {showPicker && (
+                          <div className="pl-6">
+                            <DateTimePicker
+                              value={link.expiresAt ? isoToLocalInput(link.expiresAt) : ''}
+                              onChange={onCustomExpiry}
+                              locale={localeTag}
+                              placeholder={t('files.shareExpiresLabel')}
+                              disabled={busy}
+                              className="max-w-xs"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+                {pwEditing && link && (
+                  <p className="text-xs text-muted-foreground">{t('shareDialog.passwordHint')}</p>
                 )}
               </section>
             </>
@@ -469,7 +485,7 @@ function ShareDialogBody({ rootID, rootName, path, isDir, onClose, onChanged }: 
           <div>
             {link && (
               <Button variant="outline" onClick={copyLink} disabled={busy}>
-                <Copy className="h-4 w-4" />
+                <Link2 className="h-4 w-4" />
                 {t('shares.copyLink')}
               </Button>
             )}

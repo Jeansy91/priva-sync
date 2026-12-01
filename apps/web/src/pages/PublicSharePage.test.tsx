@@ -110,8 +110,10 @@ describe('PublicSharePage', () => {
         .mockResolvedValue(view)
       const unlock = vi.spyOn(apiClient.shares, 'unlockPublic').mockResolvedValue(undefined)
 
-      const { findByText, getByLabelText, getByRole } = renderAt('/s/tok-pw')
+      const { findByText, findByRole, getByLabelText, getByRole } = renderAt('/s/tok-pw')
       expect(await findByText('Passwortgeschützte Freigabe')).toBeInTheDocument()
+      // Normal page chrome stays visible above the card.
+      expect(await findByRole('heading', { level: 1, name: 'Freigabe' })).toBeInTheDocument()
       fireEvent.change(getByLabelText('Passwort'), { target: { value: 'geheim' } })
       await act(async () => { fireEvent.click(getByRole('button', { name: 'Öffnen' })) })
       await waitFor(() => expect(unlock).toHaveBeenCalledWith('tok-pw', 'geheim'))

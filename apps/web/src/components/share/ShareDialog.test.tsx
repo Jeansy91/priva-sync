@@ -32,7 +32,7 @@ function setup(entries: PathShareInfo[], opts: { isDir?: boolean } = {}) {
 // Open a Select by its current label and pick an option.
 async function pick(scope: ReturnType<typeof within>, current: string, option: string) {
   await act(async () => { fireEvent.click(scope.getByRole('button', { name: current })) })
-  await act(async () => { fireEvent.click(scope.getByRole('button', { name: option })) })
+  await act(async () => { fireEvent.click(scope.getByRole('menuitem', { name: option })) })
 }
 
 beforeEach(() => {
@@ -80,7 +80,7 @@ describe('ShareDialog', () => {
   it('entfernt das Passwort beim Ausschalten', async () => {
     const upsert = vi.spyOn(apiClient.shares, 'upsertPublicLink').mockResolvedValue(share)
     const view = setup([pubEntry({ password_protected: true })])
-    await view.findByText('Passwortgeschützt')
+    await view.findByText('Passwort gesetzt')
     await act(async () => { fireEvent.click(view.getByRole('checkbox')) })
     await waitFor(() => expect(upsert).toHaveBeenCalledWith('r-1', {
       path: '/Docs', canWrite: false, expiresAt: null, password: null,
@@ -91,11 +91,7 @@ describe('ShareDialog', () => {
     const upsert = vi.spyOn(apiClient.shares, 'upsertPublicLink').mockResolvedValue(share)
     const view = setup([pubEntry()])
     await view.findByDisplayValue(/\/s\/tokr$/)
-    // Two "Kann ansehen" selects exist (add-person + link); the link one is last.
-    const triggers = view.getAllByRole('button', { name: 'Kann ansehen' })
-    await act(async () => { fireEvent.click(triggers[triggers.length - 1]) })
-    const options = view.getAllByRole('button', { name: 'Kann bearbeiten' })
-    await act(async () => { fireEvent.click(options[options.length - 1]) })
+    await pick(within(view.baseElement), 'Rolle des Links: Kann ansehen', 'Kann bearbeiten')
     await waitFor(() => expect(upsert).toHaveBeenCalledWith('r-1', {
       path: '/Docs', canWrite: true, expiresAt: null,
     }))
@@ -109,9 +105,10 @@ describe('ShareDialog', () => {
   it('bietet für Dateien keine Bearbeiten-Rolle an', async () => {
     const view = setup([pubEntry()], { isDir: false })
     await view.findByDisplayValue(/\/s\/tokr$/)
-    expect(view.queryByRole('button', { name: 'Kann bearbeiten' })).toBeNull()
-    await act(async () => { fireEvent.click(view.getAllByRole('button', { name: 'Kann ansehen' })[0]) })
-    expect(view.queryByRole('button', { name: 'Kann bearbeiten' })).toBeNull()
+    // File shares: no role dropdown for the link and no edit role for new people.
+    expect(view.queryByRole('button', { name: /Rolle des Links/ })).toBeNull()
+    await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Rolle für neue Personen: Kann ansehen' })) })
+    expect(view.queryByRole('menuitem', { name: 'Kann bearbeiten' })).toBeNull()
   })
 
   it('deaktiviert den Link erst nach Bestätigung (DELETE)', async () => {
@@ -129,11 +126,7 @@ describe('ShareDialog', () => {
     const update = vi.spyOn(apiClient.shares, 'updateGrant').mockResolvedValue(share)
     const view = setup([grant()])
     await view.findByText('bob')
-    // First "Kann ansehen" is the add-person select, second is bob's row.
-    const triggers = view.getAllByRole('button', { name: 'Kann ansehen' })
-    await act(async () => { fireEvent.click(triggers[1]) })
-    const options = view.getAllByRole('button', { name: 'Kann bearbeiten' })
-    await act(async () => { fireEvent.click(options[options.length - 1]) })
+    await pick(within(view.baseElement), 'bob: Kann ansehen', 'Kann bearbeiten')
     await waitFor(() => expect(update).toHaveBeenCalledWith('agg-1', 'u-2', { can_write: true, expires_at: null }))
   })
 
@@ -141,8 +134,31 @@ describe('ShareDialog', () => {
     const remove = vi.spyOn(apiClient.shares, 'removeGrant').mockResolvedValue(undefined)
     const view = setup([grant()])
     await view.findByText('bob')
-    await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Entfernen' })) })
+    await pick(within(view.baseElement), 'bob: Kann ansehen', 'Zugriff entfernen')
     await waitFor(() => expect(remove).toHaveBeenCalledWith('agg-1', 'u-2'))
+  })
+
+  it('fügt eine Person direkt beim Auswählen im Suchfeld hinzu', async () => {
+    const create = vi.spyOn(apiClient.shares, 'create').mockResolvedValue(share)
+    const view = setup([])
+    vi.spyOn(apiClient.users, 'search').mockResolvedValue([{ id: 'u-9', username: 'carla' }])
+    await view.findByText('Nur eingeladene Personen')
+    await act(async () => { fireEvent.focus(view.getByPlaceholderText(/Name oder Benutzername/)) })
+    const item = await view.findByText('carla')
+    await act(async () => { fireEvent.click(item) })
+    await waitFor(() => expect(create).toHaveBeenCalledWith('r-1', {
+      path: '/Docs', share_type: 'user', target_user_id: 'u-9', can_write: false,
+    }))
+  })
+
+  it('setzt ein Ablaufdatum des Links über das Dropdown', async () => {
+    const upsert = vi.spyOn(apiClient.shares, 'upsertPublicLink').mockResolvedValue(share)
+    const view = setup([pubEntry()])
+    await view.findByDisplayValue(/\/s\/tokr$/)
+    await pick(within(view.baseElement), 'Läuft ab: Nie', 'in 7 Tagen')
+    await waitFor(() => expect(upsert).toHaveBeenCalledWith('r-1', expect.objectContaining({
+      path: '/Docs', canWrite: false, expiresAt: expect.any(String),
+    })))
   })
 
   it('zeigt Serverfehler übersetzt inline', async () => {

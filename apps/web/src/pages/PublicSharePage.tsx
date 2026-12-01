@@ -91,7 +91,14 @@ export default function PublicSharePage() {
 
   if (locked) {
     return (
-      <div className="flex items-center justify-center h-dvh bg-background px-4">
+      <div className="flex flex-col h-dvh bg-background">
+        <PageHeader
+          title={t('shares.publicTitle')}
+          subtitle={t('shares.publicSubtitle')}
+          scrolled={false}
+          maxWidth="max-w-4xl"
+        />
+        <main className="flex-1 overflow-auto flex items-start justify-center px-4 pt-16">
         <form onSubmit={unlock} className="w-full max-w-sm rounded-lg border border-border bg-card p-6 space-y-4">
           <div className="flex items-center gap-2">
             <Lock className="h-5 w-5 text-muted-foreground" />
@@ -116,6 +123,7 @@ export default function PublicSharePage() {
             {t('shares.publicPasswordOpen')}
           </Button>
         </form>
+        </main>
       </div>
     )
   }

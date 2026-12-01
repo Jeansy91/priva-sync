@@ -763,15 +763,13 @@
     "pickerPlaceholder": "Pfad auswählen…",
     "submit": "Erstellen",
     "manage": "Verwalten",
-    "chipPublicLink": "Öffentlicher Link",
-    "chipPassword": "Passwort",
-    "chipExpires": "läuft ab {{when}}",
-    "peopleNone": "Keine Personen",
     "publicPasswordTitle": "Passwortgeschützte Freigabe",
     "publicPasswordField": "Passwort",
     "publicPasswordOpen": "Öffnen",
     "publicPasswordInvalid": "Falsches Passwort.",
-    "publicPasswordRateLimited": "Zu viele Versuche. Bitte warte einen Moment und versuche es erneut."
+    "publicPasswordRateLimited": "Zu viele Versuche. Bitte warte einen Moment und versuche es erneut.",
+    "publicLinkTitle": "Öffentlicher Link",
+    "noLink": "Kein öffentlicher Link"
   },
   "conflicts": {
     "title": "Konflikte",
@@ -1249,7 +1247,6 @@
     "owner": "Besitzer",
     "roleView": "Kann ansehen",
     "roleEdit": "Kann bearbeiten",
-    "setExpiry": "Ablauf für {{name}} festlegen",
     "generalAccess": "Allgemeiner Zugriff",
     "accessInvited": "Nur eingeladene Personen",
     "accessLink": "Jeder mit dem Link",
@@ -1269,10 +1266,19 @@
     "passwordChange": "Ändern",
     "expiresLabel": "Läuft ab",
     "expiryNever": "Nie",
-    "expiry1": "1 Tag",
-    "expiry7": "7 Tage",
-    "expiry30": "30 Tage",
+    "expiry1": "in 1 Tag",
+    "expiry7": "in 7 Tagen",
+    "expiry30": "in 30 Tagen",
     "expiryCustom": "Datum wählen…",
-    "done": "Fertig"
+    "done": "Fertig",
+    "addPlaceholder": "Name oder Benutzername hinzufügen…",
+    "addRole": "Rolle für neue Personen",
+    "until": "bis {{date}}",
+    "setExpiryItem": "Ablaufdatum festlegen…",
+    "removeAccess": "Zugriff entfernen",
+    "invitedHint": "Nur die Personen oben können öffnen.",
+    "linkHint": "Auch ohne PrivaSync-Konto.",
+    "linkRole": "Rolle des Links",
+    "passwordSet": "Passwort gesetzt"
   }
 }
