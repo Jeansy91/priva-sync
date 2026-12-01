@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest'
-import { useAppStore } from './store'
+import { useAppStore, groupPathWarnings, pathWarningGroupCount } from './store'
 import type { SyncProgressEvent, PathWarning } from './tauri'
 
 const initialState = useAppStore.getState()
@@ -70,6 +70,29 @@ describe('useAppStore', () => {
     useAppStore.getState().addPathWarning({ path: '/b', reason: 'too_long' } as any)
 
     expect(useAppStore.getState().pathWarnings).toHaveLength(2)
+  })
+
+  it('dismissPathWarningsByCode removes the whole group only', () => {
+    const s = useAppStore.getState()
+    s.addPathWarning({ path: '/a', code: 'path_too_long' } as any)
+    s.addPathWarning({ path: '/b', code: 'path_too_long' } as any)
+    s.addPathWarning({ path: '/c', code: 'invalid_chars' } as any)
+
+    useAppStore.getState().dismissPathWarningsByCode('path_too_long')
+
+    expect(useAppStore.getState().pathWarnings.map((w) => w.path)).toEqual(['/c'])
+  })
+
+  it('groupPathWarnings groups by code and pathWarningGroupCount counts groups', () => {
+    const ws = [
+      { path: '/a', code: 'path_too_long' },
+      { path: '/b', code: 'invalid_chars' },
+      { path: '/c', code: 'path_too_long' },
+    ] as any
+    const groups = groupPathWarnings(ws)
+    expect(groups.map((g) => [g.code, g.items.length])).toEqual([['path_too_long', 2], ['invalid_chars', 1]])
+    expect(pathWarningGroupCount(ws)).toBe(2)
+    expect(pathWarningGroupCount([])).toBe(0)
   })
 
   it('dismissPathWarning removes only the matching path', () => {

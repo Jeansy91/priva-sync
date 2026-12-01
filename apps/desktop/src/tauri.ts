@@ -121,6 +121,8 @@ export const cmd = {
   getSyncStatus:       ()                                          => invoke<SyncStatus>("get_sync_status"),
   getConflicts:        ()                                          => invoke<LocalFile[]>("get_conflicts"),
   getConfig:           ()                                          => invoke<ClientConfig>("get_config"),
+  getLongPathsStatus:  ()                                          => invoke<LongPathsStatus>("get_long_paths_status"),
+  enableLongPaths:     ()                                          => invoke<EnableLongPathsOutcome>("enable_long_paths"),
 
   login: (serverUrl: string, username: string, password: string)  => invoke<LoginOutcome>("login", { serverUrl, username, password }),
   verifyTotp: (sessionToken: string, code: string, isBackup: boolean) =>
@@ -245,6 +247,18 @@ export function onSyncProgress(cb: (e: SyncProgressEvent) => void) {
 
 export function onBulkDeleteWarning(cb: (e: BulkDeleteWarning) => void) {
   return listen<BulkDeleteWarning>("sync:bulk_delete_warning", (e) => cb(e.payload));
+}
+
+export interface LongPathsStatus {
+  // true when running on Windows (the only platform with a path limit)
+  supported: boolean;
+  enabled:   boolean;
+}
+
+export interface EnableLongPathsOutcome {
+  // true when the user declined the UAC prompt
+  cancelled: boolean;
+  status:    LongPathsStatus;
 }
 
 export interface PathWarning {

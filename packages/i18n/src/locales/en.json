@@ -1084,12 +1084,39 @@
         "failed": "Could not resolve the conflict.",
         "cancel": "Cancel"
       },
-      "warningSkipped": "This file was skipped. Please rename it on the server.",
-      "warningSyncedAnyway": "The file was synced but may cause problems.",
-      "warningLongPathHint": "Enable the Windows \"Long Path\" option so long paths work reliably.",
+      "warningSkipped_one": "This file was skipped. Please rename it on the server.",
+      "warningSkipped_other": "These files were skipped. Please rename them on the server.",
+      "warningSyncedAnyway_one": "The file was synced but may cause problems.",
+      "warningSyncedAnyway_other": "The files were synced but may cause problems.",
       "warningDismiss": "Dismiss",
+      "group": {
+        "pathTooLong_one": "{{count}} file with a path that is too long",
+        "pathTooLong_other": "{{count}} files with a path that is too long",
+        "invalidChars_one": "{{count}} file with invalid characters",
+        "invalidChars_other": "{{count}} files with invalid characters",
+        "caseCollision_one": "{{count}} file with a case collision",
+        "caseCollision_other": "{{count}} files with a case collision",
+        "unknown_one": "{{count}} file with a warning ({{code}})",
+        "unknown_other": "{{count}} files with a warning ({{code}})",
+        "showFiles": "Show files",
+        "hideFiles": "Hide files",
+        "dismissAll": "Dismiss all",
+        "moreFiles": "… and {{count}} more",
+        "pathLength": "{{len}} characters"
+      },
+      "longPaths": {
+        "enable": "Enable long paths",
+        "adminNote": "Windows will ask for administrator rights.",
+        "enabled": "Long paths are now enabled. Programs that are already running (including Explorer) only pick this up after a restart.",
+        "cancelled": "Activation cancelled.",
+        "manualTitle": "Enable manually",
+        "manualGpoTitle": "Group Policy",
+        "manualGpoSteps": "gpedit.msc → Computer Configuration → Administrative Templates → System → Filesystem → \"Enable Win32 long paths\" → Enabled",
+        "manualPsTitle": "PowerShell as administrator",
+        "manualRestart": "A sign-out/sign-in or a restart may be required afterwards."
+      },
       "warn": {
-        "pathTooLong": "Path is {{len}} characters long and exceeds the {{limit}}-character limit.",
+        "pathTooLong": "The paths exceed the limit of {{limit}} characters.",
         "invalidChars": "Path contains characters that are invalid on Windows and cannot be created.",
         "caseCollision": "Path collides with an existing entry (case-insensitive)."
       },
@@ -1099,7 +1126,7 @@
         "conflictTitle": "Sync conflict:",
         "conflictBody": " Both sides changed. The server version is now active; the local version sits next to it as a <1>.conflict.DATE</1> file. Click \"Resolved\" after manual compare.",
         "warningTitle": "Path warning:",
-        "warningBody": " The server path may cause problems on this device (invalid characters, case-collision, or too long). For invalid characters, rename the file on the server; for long paths, enable the Windows Long Path option."
+        "warningBody": " The server path may cause problems on this device (invalid characters, case-collision, or too long). For invalid characters, rename the file on the server; for long paths, PrivaSync can enable the Windows \"Long Paths\" option for you."
       }
     },
     "syncRoots": {

@@ -457,7 +457,9 @@ impl SyncEngine {
         // entry never reaches the fallible local hash below — see
         // reconcile_decide.rs module docs.
         if !entry.is_deleted {
-            if let Some(issue) = check_server_path(base, &entry.path) {
+            // Read live so a manual registry change is picked up without restart.
+            let long_paths = crate::long_paths::enabled();
+            if let Some(issue) = check_server_path(base, &entry.path, long_paths) {
                 warn!(
                     "path warning '{}': {} (blocking={})",
                     entry.path, issue.code(), issue.blocking(),

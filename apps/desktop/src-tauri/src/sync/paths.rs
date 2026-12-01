@@ -50,7 +50,8 @@ pub(super) enum PathIssue {
     InvalidChars,
     /// A component collides case-insensitively with an existing entry. Blocking.
     CaseCollision,
-    /// The full local path is longer than the warning threshold. Non-blocking.
+    /// The full local path is longer than the applicable limit (255 without
+    /// Long Paths, 32 767 with them). Non-blocking.
     TooLong { len: usize, limit: usize },
 }
 
@@ -85,7 +86,11 @@ impl PathIssue {
 /// (illegal characters, case collision) over the non-blocking length warning:
 /// a path that cannot be created at all should surface the real blocker, not a
 /// length hint. Returns `None` when the path is fine on this platform.
-pub(super) fn check_server_path(base: &Path, server_path: &str) -> Option<PathIssue> {
+///
+/// `long_paths` is whether Windows Long Paths are enabled; the length limit is
+/// then the NTFS ceiling ([`WINDOWS_LONG_PATH_LIMIT`]) instead of
+/// [`WINDOWS_PATH_LIMIT`].
+pub(super) fn check_server_path(base: &Path, server_path: &str, long_paths: bool) -> Option<PathIssue> {
     // Windows-invalid characters — only a problem on Windows. Blocking.
     #[cfg(target_os = "windows")]
     if has_windows_invalid_chars(server_path) {
@@ -106,12 +111,15 @@ pub(super) fn check_server_path(base: &Path, server_path: &str) -> Option<PathIs
 
     // Path length — MAX_PATH is a Windows concern. Non-blocking.
     #[cfg(target_os = "windows")]
-    if let Some(len) = exceeds_path_limit(base, server_path, WINDOWS_PATH_LIMIT) {
-        return Some(PathIssue::TooLong { len, limit: WINDOWS_PATH_LIMIT });
+    {
+        let limit = if long_paths { WINDOWS_LONG_PATH_LIMIT } else { WINDOWS_PATH_LIMIT };
+        if let Some(len) = exceeds_path_limit(base, server_path, limit) {
+            return Some(PathIssue::TooLong { len, limit });
+        }
     }
 
-    // base/server_path unused on non-Windows builds; silence lints.
-    let _ = (base, server_path);
+    // Unused on non-Windows builds; silence lints.
+    let _ = (base, server_path, long_paths);
 
     None
 }
@@ -149,9 +157,13 @@ pub(crate) fn remove_local_entry(local_path: &Path) -> Result<bool> {
 
 /// Threshold (in characters) above which a full local path is flagged as a
 /// path-length warning. Windows' classic `MAX_PATH` is 260 for the whole
-/// absolute path; we warn a little earlier so users have head-room. The Long
-/// Path option (opt-in) raises the real ceiling to 32 767.
+/// absolute path; we warn a little earlier so users have head-room. Only used
+/// when Windows Long Paths are NOT enabled; otherwise
+/// [`WINDOWS_LONG_PATH_LIMIT`] applies.
 pub(super) const WINDOWS_PATH_LIMIT: usize = 255;
+
+/// NTFS/Win32 path ceiling (in UTF-16 units) with Long Paths enabled.
+pub(super) const WINDOWS_LONG_PATH_LIMIT: usize = 32_767;
 
 /// Length of the full local path (`base` + `server_path`) when it exceeds
 /// `limit`, otherwise `None`. Pure and platform-agnostic so the decision is
@@ -268,11 +280,31 @@ mod tests {
     fn too_long_issue_is_non_blocking_with_length_params() {
         let base = Path::new("C:/Users/x/Sync");
         let long = format!("/{}.txt", "a".repeat(300));
-        let issue = check_server_path(base, &long).expect("long path must warn");
+        let issue = check_server_path(base, &long, false).expect("long path must warn");
         assert_eq!(issue.code(), "path_too_long");
         assert!(!issue.blocking(), "path length must not block the sync");
         assert_eq!(issue.params()["limit"], WINDOWS_PATH_LIMIT);
         assert!(issue.params()["len"].as_u64().unwrap() > WINDOWS_PATH_LIMIT as u64);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn long_path_is_not_flagged_when_long_paths_enabled() {
+        let base = Path::new("C:/Users/x/Sync");
+        let long = format!("/{}.txt", "a".repeat(300));
+        assert!(check_server_path(base, &long, true).is_none());
+        let issue = check_server_path(base, &long, false).expect("must warn without long paths");
+        assert_eq!(issue.code(), "path_too_long");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn blocking_issues_still_reported_with_long_paths() {
+        let base = Path::new("C:/Sync");
+        let long_illegal = format!("/{}?.txt", "a".repeat(300));
+        let issue = check_server_path(base, &long_illegal, true).expect("illegal path must warn");
+        assert_eq!(issue.code(), "invalid_chars");
+        assert!(issue.blocking());
     }
 
     #[cfg(target_os = "windows")]
@@ -282,7 +314,7 @@ mod tests {
         // Long *and* illegal (`?`): the blocking issue wins so we never emit a
         // non-blocking warning for a path that also cannot be created at all.
         let long_illegal = format!("/{}?.txt", "a".repeat(300));
-        let issue = check_server_path(base, &long_illegal).expect("illegal path must warn");
+        let issue = check_server_path(base, &long_illegal, false).expect("illegal path must warn");
         assert_eq!(issue.code(), "invalid_chars");
         assert!(issue.blocking());
     }
@@ -290,6 +322,6 @@ mod tests {
     #[test]
     fn short_valid_path_has_no_issue() {
         let base = Path::new("C:/Sync");
-        assert!(check_server_path(base, "/notes.txt").is_none());
+        assert!(check_server_path(base, "/notes.txt", false).is_none());
     }
 }

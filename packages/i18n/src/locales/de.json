@@ -1084,12 +1084,39 @@
         "failed": "Konflikt konnte nicht gelöst werden.",
         "cancel": "Abbrechen"
       },
-      "warningSkipped": "Diese Datei wurde übersprungen. Bitte benenne sie auf dem Server um.",
-      "warningSyncedAnyway": "Die Datei wurde synchronisiert, könnte aber Probleme verursachen.",
-      "warningLongPathHint": "Aktiviere die Windows-Option „Lange Pfade\" (Long Path), damit lange Pfade zuverlässig funktionieren.",
+      "warningSkipped_one": "Diese Datei wurde übersprungen. Bitte benenne sie auf dem Server um.",
+      "warningSkipped_other": "Diese Dateien wurden übersprungen. Bitte benenne sie auf dem Server um.",
+      "warningSyncedAnyway_one": "Die Datei wurde synchronisiert, könnte aber Probleme verursachen.",
+      "warningSyncedAnyway_other": "Die Dateien wurden synchronisiert, könnten aber Probleme verursachen.",
       "warningDismiss": "Schließen",
+      "group": {
+        "pathTooLong_one": "{{count}} Datei mit zu langem Pfad",
+        "pathTooLong_other": "{{count}} Dateien mit zu langem Pfad",
+        "invalidChars_one": "{{count}} Datei mit ungültigen Zeichen",
+        "invalidChars_other": "{{count}} Dateien mit ungültigen Zeichen",
+        "caseCollision_one": "{{count}} Datei mit Groß-/Kleinschreibungs-Kollision",
+        "caseCollision_other": "{{count}} Dateien mit Groß-/Kleinschreibungs-Kollision",
+        "unknown_one": "{{count}} Datei mit Warnung ({{code}})",
+        "unknown_other": "{{count}} Dateien mit Warnung ({{code}})",
+        "showFiles": "Dateien anzeigen",
+        "hideFiles": "Dateien ausblenden",
+        "dismissAll": "Alle ausblenden",
+        "moreFiles": "… und {{count}} weitere",
+        "pathLength": "{{len}} Zeichen"
+      },
+      "longPaths": {
+        "enable": "Lange Pfade aktivieren",
+        "adminNote": "Windows fragt dafür nach Administratorrechten.",
+        "enabled": "Lange Pfade sind jetzt aktiviert. Programme, die schon laufen (auch der Explorer), erkennen das erst nach einem Neustart.",
+        "cancelled": "Aktivierung abgebrochen.",
+        "manualTitle": "Manuell aktivieren",
+        "manualGpoTitle": "Gruppenrichtlinie",
+        "manualGpoSteps": "gpedit.msc → Computerkonfiguration → Administrative Vorlagen → System → Dateisystem → „Lange Win32-Pfade aktivieren“ → Aktiviert",
+        "manualPsTitle": "PowerShell als Administrator",
+        "manualRestart": "Danach kann eine Ab- und Anmeldung oder ein Neustart nötig sein."
+      },
       "warn": {
-        "pathTooLong": "Pfad ist {{len}} Zeichen lang und überschreitet das Limit von {{limit}} Zeichen.",
+        "pathTooLong": "Die Pfade überschreiten das Limit von {{limit}} Zeichen.",
         "invalidChars": "Pfad enthält für Windows ungültige Zeichen und kann nicht angelegt werden.",
         "caseCollision": "Pfad kollidiert mit einem vorhandenen Eintrag (Groß-/Kleinschreibung)."
       },
@@ -1099,7 +1126,7 @@
         "conflictTitle": "Sync-Konflikt:",
         "conflictBody": " Beide Seiten wurden geändert. Die Server-Version ist aktiv; die lokale Version liegt als <1>.conflict.DATUM</1>-Datei neben der Originaldatei. Nach manuellem Vergleich auf \"Gelöst\" klicken.",
         "warningTitle": "Pfad-Warnung:",
-        "warningBody": " Der Server-Pfad kann auf diesem Gerät Probleme verursachen (ungültige Zeichen, Groß-/Kleinschreibungs-Kollision oder zu lang). Bei ungültigen Zeichen die Datei auf dem Server umbenennen; bei langen Pfaden die Windows Long-Path-Option aktivieren."
+        "warningBody": " Der Server-Pfad kann auf diesem Gerät Probleme verursachen (ungültige Zeichen, Groß-/Kleinschreibungs-Kollision oder zu lang). Bei ungültigen Zeichen die Datei auf dem Server umbenennen; bei langen Pfaden kann PrivaSync die Windows-Option „Lange Pfade“ für dich aktivieren."
       }
     },
     "syncRoots": {
