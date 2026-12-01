@@ -443,6 +443,7 @@ function WarningGroupCard({
 // Enable-button plus manual instructions, shown inside the path_too_long group.
 function LongPathsActions({ busy, onEnable }: { busy: boolean; onEnable: () => void }) {
   const { t } = useTranslation();
+  const [manualOpen, setManualOpen] = useState(false);
   return (
     <div className="mt-2 space-y-2">
       <div className="flex flex-wrap items-center gap-2">
@@ -452,11 +453,19 @@ function LongPathsActions({ busy, onEnable }: { busy: boolean; onEnable: () => v
         </Button>
         <span className="text-xs text-muted-foreground">{t("desktop.conflicts.longPaths.adminNote")}</span>
       </div>
-      <details className="text-xs text-muted-foreground">
-        <summary className="cursor-pointer select-none hover:text-foreground">
+      <div className="text-xs text-muted-foreground">
+        {/* Same chevron toggle as the file list below, not the native <details> marker. */}
+        <button
+          type="button"
+          onClick={() => setManualOpen((v) => !v)}
+          aria-expanded={manualOpen}
+          className="inline-flex items-center gap-1 text-muted-foreground hover:text-foreground"
+        >
+          {manualOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
           {t("desktop.conflicts.longPaths.manualTitle")}
-        </summary>
-        <div className="mt-1 space-y-2 pl-4">
+        </button>
+        {manualOpen && (
+        <div className="mt-1 space-y-2 pl-4.5">
           <div>
             <p className="font-medium text-foreground">{t("desktop.conflicts.longPaths.manualGpoTitle")}</p>
             <p>{t("desktop.conflicts.longPaths.manualGpoSteps")}</p>
@@ -467,7 +476,8 @@ function LongPathsActions({ busy, onEnable }: { busy: boolean; onEnable: () => v
           </div>
           <p>{t("desktop.conflicts.longPaths.manualRestart")}</p>
         </div>
-      </details>
+        )}
+      </div>
     </div>
   );
 }
