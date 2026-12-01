@@ -28,15 +28,10 @@ tray:
     autoBody: "Version %{version} is being installed. The app will restart shortly."
 contextmenu:
   openWeb: Open in web
-  shareWithUser: Share with user
-  createPublicLink: Create public link
-  copyPublicLink: Copy link
+  share: Share…
   excludeFromSync: Exclude from sync
   includeInSync: Include in sync again
-  manageShares: Manage shares
   resolveConflict: Resolve conflict
   keepOnDevice: Always keep on this device
   freeUpSpace: Free up space
   synchronize: Synchronize
-  group:
-    share: Share

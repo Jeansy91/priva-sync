@@ -28,15 +28,10 @@ tray:
     autoBody: "Version %{version} wird jetzt installiert. Die App startet gleich neu."
 contextmenu:
   openWeb: Im Web öffnen
-  shareWithUser: Mit Benutzer teilen
-  createPublicLink: Öffentlichen Link erstellen
-  copyPublicLink: Link kopieren
+  share: Teilen…
   excludeFromSync: Von Synchronisation ausschließen
   includeInSync: Wieder synchronisieren
-  manageShares: Freigaben verwalten
   resolveConflict: Konflikt auflösen
   keepOnDevice: Immer auf diesem Gerät behalten
   freeUpSpace: Speicherplatz freigeben
   synchronize: Synchronisieren
-  group:
-    share: Teilen

@@ -56,6 +56,26 @@ pub fn web_files_url(
     url
 }
 
+/// Build the web-UI deep link that opens the share dialog for an entry of an
+/// owned root: the folder view as in [`web_files_url`] (a file's parent, a
+/// directory itself) plus `?share=<entry path>&dir=<1|0>`. The root itself is
+/// `share=%2F`. The query value is percent-encoded as a whole (slashes
+/// included) and always has a leading slash.
+pub fn web_share_url(
+    web_base:      &str,
+    root_name:     &str,
+    relative_path: &str,
+    is_dir:        bool,
+) -> String {
+    let mut url = web_files_url(web_base, root_name, false, relative_path, is_dir);
+    let segs: Vec<&str> = relative_path.split('/').filter(|s| !s.is_empty()).collect();
+    let share_path = format!("/{}", segs.join("/"));
+    url.push_str("?share=");
+    url.push_str(&urlencoding::encode(&share_path));
+    url.push_str(if is_dir { "&dir=1" } else { "&dir=0" });
+    url
+}
+
 /// Result of locating a target path inside the known sync roots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Located {
@@ -117,17 +137,12 @@ pub struct PathMenuState {
     /// Path lives inside an incoming **Shared Mount** (recipient side). Mounts
     /// cannot be re-shared by the recipient (ADR-0012), so sharing is hidden.
     pub is_mount: bool,
-    /// A public share link already exists for this entry. Flips the public-link
-    /// action from "create" (in the submenu) to a quick top-level "copy".
-    pub has_public_link: bool,
     /// This entry is currently matched by an exclusion pattern, so it is
     /// not uploaded. Flips the exclude toggle to "include again".
     pub excluded: bool,
     /// The owning sync root is read-only (a non-writable mount). Read-only roots
     /// never upload, so the exclude toggle has no effect and is hidden.
     pub read_only: bool,
-    /// At least one share grant exists for this entry → offer "manage shares".
-    pub is_shared: bool,
     /// A conflict copy exists for this entry → offer the conflict resolver
     /// (ADR-0016).
     pub in_conflict: bool,
@@ -142,18 +157,12 @@ pub struct PathMenuState {
 pub enum MenuVerb {
     /// Open this entry in the web UI (browser deep-link).
     OpenWeb,
-    /// Open the share dialog to grant access to another user (ADR-0015).
-    ShareWithUser,
-    /// Create a public share link for this entry (ADR-0015 dual-link).
-    CreatePublicLink,
-    /// Copy the existing public share link to the clipboard.
-    CopyPublicLink,
+    /// Open the web share dialog for this entry (owned roots only).
+    Share,
     /// Add a path-anchored exclusion pattern so this entry stops syncing.
     ExcludeFromSync,
     /// Remove the path's exclusion pattern so it syncs again.
     IncludeInSync,
-    /// Open the share-grants management view for this already-shared entry.
-    ManageShares,
     /// Jump to the conflict resolver for this entry (ADR-0016).
     ResolveConflict,
     /// Pin the entry so its content always stays on this device (CF hydrate).
@@ -164,20 +173,12 @@ pub enum MenuVerb {
     Synchronize,
 }
 
-/// A grouping node rendered as an Explorer submenu (via `IEnumSubCommands`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum MenuGroup {
-    /// "Teilen" — collects the share-related verbs.
-    Share,
-}
-
-/// One node of the context menu: either a directly invokable verb or a submenu
-/// grouping further nodes. This is the internal, label-free tree produced by the
+/// One node of the context menu. Currently only directly invokable verbs (the
+/// wire [`MenuNode`] still supports submenus). This is the internal, label-free tree produced by the
 /// pure [`items`]; the daemon turns it into the localized [`MenuNode`] wire tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuItem {
     Action(MenuVerb),
-    Submenu { group: MenuGroup, items: Vec<MenuItem> },
 }
 
 /// A localized menu node as sent to the shell extension: the verb to invoke
@@ -198,25 +199,13 @@ impl MenuVerb {
     pub fn i18n_key(self) -> &'static str {
         match self {
             MenuVerb::OpenWeb          => "contextmenu.openWeb",
-            MenuVerb::ShareWithUser    => "contextmenu.shareWithUser",
-            MenuVerb::CreatePublicLink => "contextmenu.createPublicLink",
-            MenuVerb::CopyPublicLink   => "contextmenu.copyPublicLink",
+            MenuVerb::Share            => "contextmenu.share",
             MenuVerb::ExcludeFromSync  => "contextmenu.excludeFromSync",
             MenuVerb::IncludeInSync    => "contextmenu.includeInSync",
-            MenuVerb::ManageShares     => "contextmenu.manageShares",
             MenuVerb::ResolveConflict  => "contextmenu.resolveConflict",
             MenuVerb::KeepOnDevice     => "contextmenu.keepOnDevice",
             MenuVerb::FreeUpSpace      => "contextmenu.freeUpSpace",
             MenuVerb::Synchronize      => "contextmenu.synchronize",
-        }
-    }
-}
-
-impl MenuGroup {
-    /// rust-i18n key for this submenu's label.
-    pub fn i18n_key(self) -> &'static str {
-        match self {
-            MenuGroup::Share => "contextmenu.group.share",
         }
     }
 }
@@ -232,11 +221,6 @@ pub fn decorate(items: &[MenuItem], t: &dyn Fn(&str) -> String) -> Vec<MenuNode>
                 verb:     Some(*verb),
                 label:    t(verb.i18n_key()),
                 children: Vec::new(),
-            },
-            MenuItem::Submenu { group, items } => MenuNode {
-                verb:     None,
-                label:    t(group.i18n_key()),
-                children: decorate(items, t),
             },
         })
         .collect()
@@ -300,20 +284,10 @@ pub fn items(state: &PathMenuState) -> Vec<MenuItem> {
     out.push(MenuItem::Action(MenuVerb::OpenWeb));
 
     // Sharing is owner-only: the recipient of a Shared Mount cannot re-share
-    // it (ADR-0012), so the whole "Teilen" submenu is hidden for mounts.
+    // it (ADR-0012), so the action is hidden for mounts. It opens the web
+    // share dialog (see [`web_share_url`]).
     if !state.is_mount {
-        let mut share_items = vec![MenuItem::Action(MenuVerb::ShareWithUser)];
-        if state.has_public_link {
-            // A link already exists → surface a quick top-level "copy" and drop
-            // the "create" item from the submenu.
-            out.push(MenuItem::Action(MenuVerb::CopyPublicLink));
-        } else {
-            share_items.push(MenuItem::Action(MenuVerb::CreatePublicLink));
-        }
-        if state.is_shared {
-            share_items.push(MenuItem::Action(MenuVerb::ManageShares));
-        }
-        out.push(MenuItem::Submenu { group: MenuGroup::Share, items: share_items });
+        out.push(MenuItem::Action(MenuVerb::Share));
     }
 
     // Pin/unpin (CF hydration). Excluded entries are force-pinned and have no
@@ -436,32 +410,14 @@ mod tests {
         assert_eq!(got.relative_path, "/a.txt");
     }
 
-    /// Collect every leaf verb in the tree, depth-first, so tests can assert on
-    /// presence without caring about nesting.
+    /// Collect every verb in the tree.
     fn leaf_verbs(items: &[MenuItem]) -> Vec<MenuVerb> {
-        let mut out = Vec::new();
-        for item in items {
-            match item {
-                MenuItem::Action(v) => out.push(*v),
-                MenuItem::Submenu { items, .. } => out.extend(leaf_verbs(items)),
-            }
-        }
-        out
+        items.iter().map(|MenuItem::Action(v)| *v).collect()
     }
 
-    /// Verbs sitting directly at the top level (not nested in any submenu).
+    /// Verbs sitting directly at the top level.
     fn top_level_verbs(items: &[MenuItem]) -> Vec<MenuVerb> {
-        items.iter().filter_map(|i| match i {
-            MenuItem::Action(v) => Some(*v),
-            _ => None,
-        }).collect()
-    }
-
-    fn share_submenu(items: &[MenuItem]) -> Option<&Vec<MenuItem>> {
-        items.iter().find_map(|i| match i {
-            MenuItem::Submenu { group: MenuGroup::Share, items } => Some(items),
-            _ => None,
-        })
+        leaf_verbs(items)
     }
 
     #[test]
@@ -471,30 +427,10 @@ mod tests {
     }
 
     #[test]
-    fn entry_in_sync_root_offers_share_submenu_with_user_and_public_link() {
+    fn owned_entry_offers_single_top_level_share() {
         let state = PathMenuState { in_sync_root: true, ..Default::default() };
-        let menu = items(&state);
-        let share = share_submenu(&menu).expect("Share submenu present");
-        let verbs = leaf_verbs(share);
-        assert!(verbs.contains(&MenuVerb::ShareWithUser));
-        assert!(verbs.contains(&MenuVerb::CreatePublicLink));
-    }
-
-    #[test]
-    fn without_public_link_submenu_offers_create_and_no_top_level_copy() {
-        let state = PathMenuState { in_sync_root: true, ..Default::default() };
-        let menu = items(&state);
-        let share = share_submenu(&menu).expect("Share submenu present");
-        assert!(leaf_verbs(share).contains(&MenuVerb::CreatePublicLink));
-        assert!(!top_level_verbs(&menu).contains(&MenuVerb::CopyPublicLink));
-    }
-
-    #[test]
-    fn with_public_link_offers_top_level_copy_and_no_create() {
-        let state = PathMenuState { in_sync_root: true, has_public_link: true, ..Default::default() };
-        let menu = items(&state);
-        assert!(top_level_verbs(&menu).contains(&MenuVerb::CopyPublicLink));
-        assert!(!leaf_verbs(&menu).contains(&MenuVerb::CreatePublicLink));
+        let verbs = top_level_verbs(&items(&state));
+        assert_eq!(verbs.iter().filter(|v| **v == MenuVerb::Share).count(), 1);
     }
 
     #[test]
@@ -519,20 +455,6 @@ mod tests {
         let verbs = top_level_verbs(&items(&state));
         assert!(!verbs.contains(&MenuVerb::ExcludeFromSync));
         assert!(!verbs.contains(&MenuVerb::IncludeInSync));
-    }
-
-    #[test]
-    fn shared_entry_offers_manage_shares() {
-        let state = PathMenuState { in_sync_root: true, is_shared: true, ..Default::default() };
-        let menu = items(&state);
-        let share = share_submenu(&menu).expect("Share submenu present");
-        assert!(leaf_verbs(share).contains(&MenuVerb::ManageShares));
-    }
-
-    #[test]
-    fn unshared_entry_hides_manage_shares() {
-        let state = PathMenuState { in_sync_root: true, ..Default::default() };
-        assert!(!leaf_verbs(&items(&state)).contains(&MenuVerb::ManageShares));
     }
 
     #[test]
@@ -604,10 +526,8 @@ mod tests {
         // First node is the OpenWeb action, localized.
         assert_eq!(nodes[0].verb, Some(MenuVerb::OpenWeb));
         assert_eq!(nodes[0].label, "<contextmenu.openWeb>");
-        // The share submenu is a container (no verb) with localized label + kids.
-        let share = nodes.iter().find(|n| n.verb.is_none()).expect("submenu");
-        assert_eq!(share.label, "<contextmenu.group.share>");
-        assert!(share.children.iter().any(|c| c.verb == Some(MenuVerb::ShareWithUser)));
+        let share = nodes.iter().find(|n| n.verb == Some(MenuVerb::Share)).expect("share");
+        assert_eq!(share.label, "<contextmenu.share>");
     }
 
     #[test]
@@ -644,9 +564,35 @@ mod tests {
     }
 
     #[test]
-    fn mount_entry_hides_share_submenu() {
+    fn mount_entry_hides_share() {
         let state = PathMenuState { in_sync_root: true, is_mount: true, ..Default::default() };
-        let menu = items(&state);
-        assert!(share_submenu(&menu).is_none());
+        assert!(!leaf_verbs(&items(&state)).contains(&MenuVerb::Share));
+    }
+
+    #[test]
+    fn share_url_for_directory_shows_itself() {
+        let u = web_share_url("https://w/", "My Root", "/docs/sub", true);
+        assert_eq!(u, "https://w/files/My%20Root/docs/sub?share=%2Fdocs%2Fsub&dir=1");
+    }
+
+    #[test]
+    fn share_url_for_file_shows_parent_and_shares_file() {
+        let u = web_share_url("https://w", "Root", "/docs/report.pdf", false);
+        assert_eq!(u, "https://w/files/Root/docs?share=%2Fdocs%2Freport.pdf&dir=0");
+    }
+
+    #[test]
+    fn share_url_encodes_spaces_and_umlauts() {
+        let u = web_share_url("https://w", "Root", "/Über uns/Größe & Co.txt", false);
+        assert_eq!(
+            u,
+            "https://w/files/Root/%C3%9Cber%20uns?share=%2F%C3%9Cber%20uns%2FGr%C3%B6%C3%9Fe%20%26%20Co.txt&dir=0"
+        );
+    }
+
+    #[test]
+    fn share_url_for_root_itself_is_slash() {
+        let u = web_share_url("https://w", "Root", "", true);
+        assert_eq!(u, "https://w/files/Root?share=%2F&dir=1");
     }
 }
