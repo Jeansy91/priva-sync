@@ -118,4 +118,5 @@ Positive + negative Folgen, Aufwand, was später anders gemacht werden müsste.
 - [ADR-0086 — GitHub-Releases als Release-Quelle](0086-github-releases-als-release-quelle.md) *(superseded von ADR-0088)*
 - [ADR-0087 — App-Identifier, Herausgeber und Update-Endpunkt aus der Server-URL](0087-app-identifier-und-update-endpunkt.md)
 - [ADR-0088 — Client-Updates direkt von GitHub, immer passend zur Server-Version](0088-client-updates-direkt-von-github-passend-zur-server-version.md)
+- [ADR-0089 — Lange Pfade unter Windows](0089-lange-pfade-unter-windows.md)
 - [ADR-0090 — Ein öffentlicher Link pro Pfad, mit umschaltbarer Rolle und Passwort](0090-ein-oeffentlicher-link-mit-passwort.md)

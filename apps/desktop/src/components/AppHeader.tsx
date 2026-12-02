@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, FolderSync, LogOut, Settings, Trash2, User } from "lucide-react";
 import { useTranslation } from "@privasync/i18n";
 import { cmd } from "../tauri";
-import { useAppStore } from "../store";
+import { useAppStore, pathWarningGroupCount } from "../store";
 
 type Page = "sync" | "conflicts" | "settings";
 
@@ -114,7 +114,7 @@ export default function AppHeader({ page, onNavigate, onAfterWipe }: Props) {
     }
   }
 
-  const issueCount = (status?.conflict_count ?? 0) + pathWarnings.length;
+  const issueCount = (status?.conflict_count ?? 0) + pathWarningGroupCount(pathWarnings);
   const serverLabel = config?.server_url ? formatServerUrl(config.server_url) : "";
 
   const actions: { id: Page; label: string; icon: React.ReactNode; badge?: number }[] = [

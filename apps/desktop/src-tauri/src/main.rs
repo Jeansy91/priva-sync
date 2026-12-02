@@ -12,6 +12,7 @@ mod deeplink;
 mod identity;
 mod instance_check;
 mod logging;
+mod long_paths;
 mod public_url;
 mod sse;
 mod state;
@@ -34,6 +35,25 @@ use db::LocalDb;
 use sync::SyncEngine;
 
 rust_i18n::i18n!("locales", fallback = "en");
+
+/// Long Path (> MAX_PATH) support state, read live from the registry.
+#[tauri::command]
+fn get_long_paths_status() -> long_paths::LongPathsStatus {
+    long_paths::status()
+}
+
+/// Enables Windows Long Paths via an elevated `reg.exe` (UAC prompt).
+#[tauri::command]
+async fn enable_long_paths() -> Result<long_paths::EnableOutcome, String> {
+    let res = tauri::async_runtime::spawn_blocking(long_paths::enable)
+        .await
+        .map_err(|e| format!("enable task failed: {e}"))?;
+    match &res {
+        Ok(o) => tracing::info!("enable_long_paths: cancelled={} enabled={}", o.cancelled, o.status.enabled),
+        Err(e) => tracing::warn!("enable_long_paths failed: {e}"),
+    }
+    res
+}
 
 fn main() {
     logging::init();
@@ -469,6 +489,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             // Status
+            get_long_paths_status,
+            enable_long_paths,
             state::get_sync_status,
             state::get_conflicts,
             state::resolve_conflict,
