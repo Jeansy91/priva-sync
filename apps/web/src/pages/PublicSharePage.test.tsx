@@ -25,6 +25,7 @@ describe('PublicSharePage', () => {
     vi.spyOn(apiClient.shares, 'publicEntries').mockResolvedValue({
       share_type: 'public',
       path: '/folder',
+      name: 'folder',
       is_file: false,
       can_write: false,
       entries: [
@@ -42,6 +43,7 @@ describe('PublicSharePage', () => {
     vi.spyOn(apiClient.shares, 'publicEntries').mockResolvedValue({
       share_type: 'public',
       path: '/folder',
+      name: 'folder',
       is_file: false,
       can_write: false,
       entries: [
@@ -53,8 +55,8 @@ describe('PublicSharePage', () => {
     })
 
     const { findAllByRole } = renderAt('/s/tok-sort')
-    const items = await findAllByRole('listitem')
-    const names = items.map((li) => li.textContent ?? '')
+    const rows = await findAllByRole('row')
+    const names = rows.slice(1).map((r) => r.textContent ?? '') // skip header row
     expect(names[0]).toContain('Alpha')
     expect(names[1]).toContain('zeta')
     expect(names[2]).toContain('a.txt')
@@ -65,6 +67,7 @@ describe('PublicSharePage', () => {
     vi.spyOn(apiClient.shares, 'publicEntries').mockResolvedValue({
       share_type: 'public',
       path: '/folder',
+      name: 'folder',
       is_file: false,
       can_write: false,
       entries: [
@@ -85,6 +88,7 @@ describe('PublicSharePage', () => {
     vi.spyOn(apiClient.shares, 'publicEntries').mockResolvedValue({
       share_type: 'public',
       path: '/doc.txt',
+      name: 'doc.txt',
       is_file: true,
       can_write: false,
       entries: [
@@ -98,9 +102,65 @@ describe('PublicSharePage', () => {
     expect(link.getAttribute('href')).toContain('/api/v1/public/shares/tok-2/download')
   })
 
+  it('nutzt den Namen als Titel und zeigt Anzahl und Ablauf-Badge', async () => {
+    vi.spyOn(apiClient.shares, 'publicEntries').mockResolvedValue({
+      share_type: 'public',
+      path: '/home/owner/Urlaub',
+      name: 'Urlaub',
+      expires_at: '2030-03-15T12:00:00Z',
+      is_file: false,
+      can_write: false,
+      entries: [
+        { name: 'a.txt', path: '/home/owner/Urlaub/a.txt', is_dir: false, size: 5, mtime: new Date().toISOString() },
+        { name: 'b.txt', path: '/home/owner/Urlaub/b.txt', is_dir: false, size: 5, mtime: new Date().toISOString() },
+      ],
+    })
+
+    const { findByRole, findByText } = renderAt('/s/tok-title')
+    expect(await findByRole('heading', { level: 1, name: 'Urlaub' })).toBeInTheDocument()
+    expect(await findByText('2 Elemente')).toBeInTheDocument()
+    expect(await findByText(/Läuft ab am .*2030/)).toBeInTheDocument()
+  })
+
+  it('zeigt den abgelaufen/ungültig-Zustand bei 404', async () => {
+    vi.spyOn(apiClient.shares, 'publicEntries')
+      .mockRejectedValue(new ApiRequestError(404, { error: 'not found' }))
+
+    const { findByRole, queryByRole } = renderAt('/s/tok-gone')
+    expect(await findByRole('heading', { level: 1, name: 'Link abgelaufen oder ungültig' })).toBeInTheDocument()
+    expect(queryByRole('button', { name: /erneut/i })).toBeNull()
+  })
+
+  it('Breadcrumb nutzt den relativen Pfad und zeigt nie den internen Pfad', async () => {
+    const mk = (path: string, entries: { name: string, is_dir: boolean }[]) => ({
+      share_type: 'public' as const,
+      path,
+      name: 'Urlaub',
+      is_file: false,
+      can_write: false,
+      entries: entries.map((e) => ({ ...e, path: `${path}/${e.name}`, size: 0, mtime: new Date().toISOString() })),
+    })
+    const spy = vi.spyOn(apiClient.shares, 'publicEntries').mockImplementation(async (_t, sub) => {
+      if (sub === 'Fotos') return mk('/secret/owner/Urlaub/Fotos', [{ name: 'x.jpg', is_dir: false }])
+      return mk('/secret/owner/Urlaub', [{ name: 'Fotos', is_dir: true }])
+    })
+
+    const { findByRole, container, getByRole } = renderAt('/s/tok-bc')
+    fireEvent.click(await findByRole('button', { name: 'Fotos' }))
+    await waitFor(() => expect(spy).toHaveBeenCalledWith('tok-bc', 'Fotos'))
+    expect(await findByRole('heading', { level: 1, name: 'Fotos' })).toBeInTheDocument()
+    const nav = getByRole('navigation', { name: 'Pfad' })
+    expect(nav.textContent).toContain('Fotos')
+    expect(container.textContent).not.toContain('secret')
+    expect(container.textContent).not.toContain('owner')
+
+    fireEvent.click(getByRole('button', { name: 'Freigabe-Stamm' }))
+    await waitFor(() => expect(spy).toHaveBeenLastCalledWith('tok-bc', undefined))
+  })
+
   describe('Passwortschutz', () => {
     const view = {
-      share_type: 'public' as const, path: '/folder', is_file: false, can_write: false,
+      share_type: 'public' as const, path: '/folder', name: 'folder', is_file: false, can_write: false,
       entries: [{ name: 'a.txt', path: '/folder/a.txt', is_dir: false, size: 5, mtime: new Date().toISOString() }],
     }
 
@@ -111,9 +171,8 @@ describe('PublicSharePage', () => {
       const unlock = vi.spyOn(apiClient.shares, 'unlockPublic').mockResolvedValue(undefined)
 
       const { findByText, findByRole, getByLabelText, getByRole } = renderAt('/s/tok-pw')
-      expect(await findByText('Passwortgeschützte Freigabe')).toBeInTheDocument()
-      // Normal page chrome stays visible above the card.
-      expect(await findByRole('heading', { level: 1, name: 'Freigabe' })).toBeInTheDocument()
+      expect(await findByRole('heading', { level: 1, name: 'Geschützte Freigabe' })).toBeInTheDocument()
+      expect(await findByText('Gib das Passwort ein, um die Inhalte zu sehen.')).toBeInTheDocument()
       fireEvent.change(getByLabelText('Passwort'), { target: { value: 'geheim' } })
       await act(async () => { fireEvent.click(getByRole('button', { name: 'Öffnen' })) })
       await waitFor(() => expect(unlock).toHaveBeenCalledWith('tok-pw', 'geheim'))
