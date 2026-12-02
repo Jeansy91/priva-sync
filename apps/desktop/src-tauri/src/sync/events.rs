@@ -304,6 +304,22 @@ pub(super) fn stage_upload(db: &LocalDb, root: &SyncRootEntry, path: &Path) -> R
             // batch preempt itself on every write event.
             return Ok(Some(rel));
         }
+        // Queued with exactly these bytes: the row already describes the file,
+        // so this event is no content change. It is typically our own doing --
+        // `upload_one` converts the file to a placeholder and marks it syncing
+        // right before uploading, which the watcher reports as a change. Going
+        // on would re-read the whole file, re-upsert the row and raise the
+        // lane, so every upload would preempt its own batch (ADR-0091).
+        // Limited to `pending`: failed/deferred rows keep their old handling.
+        // Caveat: mtime has whole-second resolution, so a same-size edit within
+        // the same second as staging is not seen here; it only loses the lane
+        // boost, because the upload pre-pass in `process_uploads` re-hashes
+        // before sending.
+        if known.sync_status == "pending"
+            && upload_is_settled(known.size, known.mtime, size, mtime)
+        {
+            return Ok(None);
+        }
     }
 
     let hash = hash_file(path)?;
@@ -409,6 +425,30 @@ mod tests {
 
         let denied = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         assert!(!vanished_before_staging(&denied), "only a vanished file is benign");
+    }
+
+    // An attribute/placeholder event on a file that is already queued with the
+    // same size and mtime must not re-stage it or raise the lane (ADR-0091);
+    // a real change must still go through.
+    #[test]
+    fn an_unchanged_queued_file_is_not_restaged() {
+        let tmp = TempDir::new();
+        let db = crate::db::LocalDb::open(tmp.0.join("db.sqlite")).unwrap();
+        let root = test_root(&tmp.0);
+        let file = tmp.0.join("queued.dat");
+        std::fs::write(&file, b"one").unwrap();
+
+        assert!(stage_upload(&db, &root, &file).unwrap().is_some(), "first sight stages");
+        assert!(
+            stage_upload(&db, &root, &file).unwrap().is_none(),
+            "same bytes, still queued: nothing to do",
+        );
+
+        std::fs::write(&file, b"longer content").unwrap();
+        assert!(
+            stage_upload(&db, &root, &file).unwrap().is_some(),
+            "a size change is a live change again",
+        );
     }
 
     fn test_root(local_path: &Path) -> SyncRootEntry {

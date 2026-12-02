@@ -97,15 +97,9 @@ pub(super) const UPLOAD_BATCH_LIMIT: usize = 2_000;
 /// the lane first only helps at batch boundaries; on a first sync a batch of
 /// `UPLOAD_BATCH_LIMIT` files can run for minutes, and a change made in that
 /// window would wait it out. This is the granularity at which a batch cuts
-/// itself short instead.
+/// itself short instead. The transfer half applies the same check before each
+/// file it starts, inside a sliding window (ADR-0091).
 pub(super) const PRIORITY_YIELD_EVERY: usize = 100;
-/// How many files one `run_uploads` call takes on, so that the same check can
-/// also cut the *transfer* half of a batch short (ADR-0059). The pre-pass
-/// hashes, the transfer sends; a batch spends real time in both, and a
-/// preemption that only worked in the pre-pass would leave a live change
-/// waiting behind up to `UPLOAD_BATCH_LIMIT` uploads. `run_uploads` is built
-/// for repeated calls — it carries the progress tally across them.
-pub(super) const UPLOAD_RUN_CHUNK: usize = 200;
 /// Wie oft der Nenner der Fortschrittsanzeige waehrend eines Upload-Batches
 /// neu bestimmt wird. Der entkoppelte Walk staged in dieselbe Warteschlange,
 /// also waechst sie waehrend des Uploads — ein beim Batch-Start eingefrorener

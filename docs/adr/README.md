@@ -120,3 +120,4 @@ Positive + negative Folgen, Aufwand, was später anders gemacht werden müsste.
 - [ADR-0088 — Client-Updates direkt von GitHub, immer passend zur Server-Version](0088-client-updates-direkt-von-github-passend-zur-server-version.md)
 - [ADR-0089 — Lange Pfade unter Windows](0089-lange-pfade-unter-windows.md)
 - [ADR-0090 — Ein öffentlicher Link pro Pfad, mit umschaltbarer Rolle und Passwort](0090-ein-oeffentlicher-link-mit-passwort.md)
+- [ADR-0091 — Uploads ohne Selbstunterbrechung und Barrieren](0091-uploads-ohne-selbstunterbrechung.md)

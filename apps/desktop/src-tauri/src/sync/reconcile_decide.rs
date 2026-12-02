@@ -105,9 +105,89 @@ pub(crate) fn decide_server_change(entry: &ServerFileEntry, local: &LocalState) 
     }
 }
 
+/// Whether a server feed entry is just the echo of what this client already
+/// holds (ADR-0091): the row is `synced` at the entry's version and hash, and
+/// the file on disk still has the row's size and mtime. Our own uploads come
+/// back through the feed this way; deciding it from metadata spares re-reading
+/// every uploaded file (videos included) only to land in "already in sync".
+pub(crate) fn is_own_echo(
+    row: &crate::db::LocalFile,
+    entry: &ServerFileEntry,
+    size: i64,
+    mtime: i64,
+) -> bool {
+    if entry.is_deleted || entry.is_dir || row.is_dir || row.sync_status != "synced" {
+        return false;
+    }
+    let (Some(entry_version), Some(entry_hash), Some(row_hash)) =
+        (entry.server_version, entry.content_hash.as_deref(), row.server_hash.as_deref())
+    else {
+        return false;
+    };
+    row.server_version == entry_version
+        && hex::encode(row_hash) == entry_hash
+        && row.size == size
+        && row.mtime == mtime
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn synced_row() -> crate::db::LocalFile {
+        crate::db::LocalFile {
+            sync_root_id: "r".into(),
+            path: "/a.txt".into(),
+            size: 3,
+            mtime: 10,
+            content_hash: vec![1],
+            sync_status: "synced".into(),
+            server_hash: Some(vec![0xab, 0xc0]),
+            server_version: 1,
+            attempt_count: 0,
+            last_error: None,
+            next_retry_at: None,
+            is_dir: false,
+            file_identity: None,
+            disappeared_seen: false,
+        }
+    }
+
+    fn echo_entry() -> ServerFileEntry {
+        let mut e = entry(false, false);
+        e.content_hash = Some("abc0".to_string());
+        e
+    }
+
+    #[test]
+    fn own_echo_is_recognised_from_metadata() {
+        assert!(is_own_echo(&synced_row(), &echo_entry(), 3, 10));
+    }
+
+    #[test]
+    fn echo_requires_matching_version_hash_and_file_metadata() {
+        let mut e = echo_entry();
+        e.server_version = Some(2);
+        assert!(!is_own_echo(&synced_row(), &e, 3, 10), "newer server version");
+        let mut e = echo_entry();
+        e.content_hash = Some("ffff".to_string());
+        assert!(!is_own_echo(&synced_row(), &e, 3, 10), "different hash");
+        assert!(!is_own_echo(&synced_row(), &echo_entry(), 4, 10), "size changed");
+        assert!(!is_own_echo(&synced_row(), &echo_entry(), 3, 11), "mtime changed");
+    }
+
+    #[test]
+    fn echo_is_never_assumed_for_unsettled_rows_or_tombstones() {
+        let mut row = synced_row();
+        row.sync_status = "pending".into();
+        assert!(!is_own_echo(&row, &echo_entry(), 3, 10));
+        let mut e = echo_entry();
+        e.is_deleted = true;
+        assert!(!is_own_echo(&synced_row(), &e, 3, 10));
+        let mut e = echo_entry();
+        e.server_version = None;
+        assert!(!is_own_echo(&synced_row(), &e, 3, 10));
+    }
 
     fn entry(is_deleted: bool, is_dir: bool) -> ServerFileEntry {
         ServerFileEntry {
