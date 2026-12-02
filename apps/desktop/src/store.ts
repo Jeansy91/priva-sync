@@ -21,6 +21,7 @@ interface AppState {
   setRootProgress:    (e: SyncProgressEvent) => void;
   addPathWarning:     (w: PathWarning)       => void;
   dismissPathWarning: (path: string)         => void;
+  dismissPathWarningsByCode: (code: string)  => void;
 }
 
 export const useAppStore = create<AppState>((set) => ({
@@ -66,4 +67,29 @@ export const useAppStore = create<AppState>((set) => ({
   dismissPathWarning: (path) => set((state) => ({
     pathWarnings: state.pathWarnings.filter((w) => w.path !== path),
   })),
+
+  dismissPathWarningsByCode: (code) => set((state) => ({
+    pathWarnings: state.pathWarnings.filter((w) => w.code !== code),
+  })),
 }));
+
+export interface PathWarningGroup {
+  code:  string;
+  items: PathWarning[];
+}
+
+/** Groups path warnings by code, preserving first-seen order. */
+export function groupPathWarnings(warnings: PathWarning[]): PathWarningGroup[] {
+  const groups = new Map<string, PathWarning[]>();
+  for (const w of warnings) {
+    const list = groups.get(w.code);
+    if (list) list.push(w);
+    else groups.set(w.code, [w]);
+  }
+  return Array.from(groups, ([code, items]) => ({ code, items }));
+}
+
+/** Number of distinct warning groups (each group counts once, not per file). */
+export function pathWarningGroupCount(warnings: PathWarning[]): number {
+  return new Set(warnings.map((w) => w.code)).size;
+}
