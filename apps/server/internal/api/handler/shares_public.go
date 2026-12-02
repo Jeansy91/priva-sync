@@ -33,8 +33,10 @@ type publicEntry struct {
 type publicShareView struct {
 	ShareType string        `json:"share_type"`
 	Path      string        `json:"path"`
+	Name      string        `json:"name"`
 	IsFile    bool          `json:"is_file"`
 	CanWrite  bool          `json:"can_write"`
+	ExpiresAt *time.Time    `json:"expires_at,omitempty"`
 	Entries   []publicEntry `json:"entries"`
 }
 
@@ -79,15 +81,35 @@ func publicTokenCanWrite(share *model.Share, token string) bool {
 // Each link carries its own expiry, chosen at link creation; the
 // aggregate-level expires_at (legacy share creation) still covers both.
 func publicLinkExpired(share *model.Share, token string) bool {
-	now := time.Now()
-	if share.ExpiresAt != nil && now.After(*share.ExpiresAt) {
-		return true
-	}
-	exp := share.ReadExpiresAt
+	exp := publicLinkExpiry(share, token)
+	return exp != nil && time.Now().After(*exp)
+}
+
+// publicLinkExpiry returns the effective expiry of the presented link: the
+// earliest non-nil of the aggregate expires_at and the per-link expiry
+// (write or read, depending on the token). Nil means the link never expires.
+func publicLinkExpiry(share *model.Share, token string) *time.Time {
+	perLink := share.ReadExpiresAt
 	if publicTokenCanWrite(share, token) {
-		exp = share.WriteExpiresAt
+		perLink = share.WriteExpiresAt
 	}
-	return exp != nil && now.After(*exp)
+	switch {
+	case share.ExpiresAt == nil:
+		return perLink
+	case perLink == nil || share.ExpiresAt.Before(*perLink):
+		return share.ExpiresAt
+	default:
+		return perLink
+	}
+}
+
+// publicShareName returns the display name of the shared item (basename of
+// the share path), or "" for the root so the client can use a generic title.
+func publicShareName(p string) string {
+	if p == "" || p == "/" {
+		return ""
+	}
+	return path.Base(p)
 }
 
 // GET /api/v1/public/shares/{token}/entries[?sub=<rel>]
@@ -127,6 +149,8 @@ func (h *ShareHandler) PublicShareEntries(w http.ResponseWriter, r *http.Request
 	view := publicShareView{
 		ShareType: string(share.ShareType),
 		Path:      share.Path,
+		Name:      publicShareName(share.Path),
+		ExpiresAt: publicLinkExpiry(share, token),
 		CanWrite:  publicTokenCanWrite(share, token),
 		IsFile:    isFile,
 		Entries:   []publicEntry{},

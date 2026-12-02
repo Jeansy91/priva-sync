@@ -391,8 +391,12 @@ export interface PublicShareEntry {
 export interface PublicShareView {
   share_type: 'public' | 'user'
   path:       string
+  /** Basename of the shared item; empty for the root (use a generic title). */
+  name:       string
   is_file:    boolean
   can_write:  boolean
+  /** Effective expiry of the presented link; absent/null when it never expires. */
+  expires_at?: string | null
   entries:    PublicShareEntry[]
 }
 
