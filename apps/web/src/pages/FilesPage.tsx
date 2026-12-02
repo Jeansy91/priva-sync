@@ -43,6 +43,7 @@ import { useCopy } from './files/useCopy'
 import { useSyncRootRename } from './files/useSyncRootRename'
 import { RenameDialog } from './files/RenameDialog'
 import { CopyDialog } from './files/CopyDialog'
+import { ShareDialog } from '../components/share/ShareDialog'
 import { useRootShares } from './files/hooks/useRootShares'
 import { useMountActions } from './files/hooks/useMountActions'
 import {
@@ -58,7 +59,7 @@ import { useFilesDetail } from './files/useFilesDetail'
 import { useFilesEntries } from './files/useFilesEntries'
 import { useMountFileStats } from './files/hooks/useMountFileStats'
 import { useFilesUpload } from './files/useFilesUpload'
-import { useFilesNavigation, type PendingAction } from './files/useFilesNavigation'
+import { useFilesNavigation, type PendingAction, type ShareTarget } from './files/useFilesNavigation'
 import { useFilesLasso } from './files/useFilesLasso'
 import { useFilesRootActions } from './files/useFilesRootActions'
 import { useFilesEntryActions } from './files/useFilesEntryActions'
@@ -128,6 +129,8 @@ export default function FilesPage() {
   // "Neuer Ordner"/"Hochladen" from a non-current target: enter the target
   // first, then fire the action once the path has settled.
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null)
+  // Path whose ShareDialog is open (opened in place, never via navigation).
+  const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null)
   const urlQuery = urlParams.get('q') ?? ''
   const searchQuery = urlQuery
   const { detailsVisible, setDetailsVisible, viewMode, setViewMode } = useFilesViewPrefs()
@@ -294,13 +297,30 @@ export default function FilesPage() {
     },
   })
 
+  // Deep link from the desktop app: ?share=<path>&dir=1|0 opens the share
+  // dialog once the root is resolved, then the params are dropped.
+  const shareParam = urlParams.get('share')
+  useEffect(() => {
+    if (shareParam === null || !selectedRoot || mountMode) return
+    setShareTarget({
+      rootID: selectedRoot.id,
+      path:   shareParam.startsWith('/') ? shareParam : '/' + shareParam,
+      isDir:  shareParam === '/' || urlParams.get('dir') === '1',
+    })
+    setUrlParams((prev) => {
+      const next = new URLSearchParams(prev)
+      next.delete('share'); next.delete('dir')
+      return next
+    }, { replace: true })
+  }, [shareParam, selectedRoot, mountMode, urlParams, setUrlParams])
+
   // ─── Navigation ────────────────────────────────────────────────────────────
 
-  const { navigateToRoot, goShare, navigate, enterSyncRoot, triggerNewFolder, triggerUpload } =
+  const { navigateToRoot, openShare, navigate, enterSyncRoot, triggerNewFolder, triggerUpload } =
     useFilesNavigation({
       go, selectedRoot, currentPath, mountMode,
       createFolderOpenFor: createFolder.openFor,
-      uploadBtnRef, setPendingAction,
+      uploadBtnRef, setPendingAction, setShareTarget,
     })
 
   const syncRootRename = useSyncRootRename({
@@ -333,7 +353,7 @@ export default function FilesPage() {
     onDelete:   setDeleteTarget,
     onDownload: handleDownload,
     onPreview:  openPreview,
-    onShare:    (e) => goShare(root.id, e.kind === 'file' ? e.file.path : e.path, e.kind !== 'file'),
+    onShare:    (e) => openShare(root.id, e.kind === 'file' ? e.file.path : e.path, e.kind !== 'file'),
     onMove:     (e) => {
       // Single-entry move via menu: stage the row as the selection so the
       // bulk-move pipeline applies. handleMove clears it again on success.
@@ -360,7 +380,7 @@ export default function FilesPage() {
     onDelete:   () => setDeleteRootTarget(root),
     onDownload: () => { void downloadRoot(root) },
     onPreview:  () => {},
-    onShare:    () => goShare(root.id, '/', true),
+    onShare:    () => openShare(root.id, '/', true),
     onRename:   () => syncRootRename.openFor(root),
     onRevealLocal: () => revealLocally(root.id, '/'),
     onOpen:     () => enterSyncRoot(root),
@@ -438,7 +458,7 @@ export default function FilesPage() {
     // targets the whole multi-selection through the existing bulk pipeline.
     onDownload: () => { void bulk.download() },
     onPreview:  () => {},
-    onShare:    (e) => goShare(root.id, e.kind === 'file' ? e.file.path : e.path, e.kind !== 'file'),
+    onShare:    (e) => openShare(root.id, e.kind === 'file' ? e.file.path : e.path, e.kind !== 'file'),
     onMove:     () => bulk.move.openDialog(),
     onDelete:   () => bulk.delete.openDialog(),
   })
@@ -474,7 +494,7 @@ export default function FilesPage() {
       },
       onShare: (e) => {
         const r = rootFor(e)
-        if (r) goShare(r.id, '/', true)
+        if (r) openShare(r.id, '/', true)
       },
       onRevealLocal: (e) => {
         // Mounts sync under their share id (desktop server_root_id), own
@@ -827,7 +847,7 @@ export default function FilesPage() {
             onShare={() => {
               // Teilen is gated to non-mount entries in the panel itself.
               if (!detailRoot || effectiveSelection.mount) return
-              goShare(
+              openShare(
                 detailRoot.id,
                 effectiveSelection.kind === 'file' ? effectiveSelection.file.path : effectiveSelection.path,
                 effectiveSelection.kind !== 'file',
@@ -939,13 +959,27 @@ export default function FilesPage() {
         />
       )}
 
+      {shareTarget && (() => {
+        const shareRoot = syncRoots.find((r) => r.id === shareTarget.rootID)
+        return shareRoot ? (
+          <ShareDialog
+            rootID={shareRoot.id}
+            rootName={shareRoot.name}
+            path={shareTarget.path}
+            isDir={shareTarget.isDir}
+            open
+            onClose={() => setShareTarget(null)}
+          />
+        ) : null
+      })()}
+
       {/* Self-guards on previews.source — also covers root-list file-mounts. */}
       <FilePreviewLayer
         state={previews}
         actions={previews}
         onEditorShare={
           previews.editor && previews.source?.kind === 'root'
-            ? () => goShare((previews.source as { kind: 'root'; rootID: string }).rootID, previews.editor!.path, false)
+            ? () => openShare((previews.source as { kind: 'root'; rootID: string }).rootID, previews.editor!.path, false)
             : undefined
         }
       />

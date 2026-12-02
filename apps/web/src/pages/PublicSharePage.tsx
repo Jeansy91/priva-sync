@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useParams, Link as RouterLink } from 'react-router-dom'
-import { AlertCircle, Folder, Download, Loader2, ChevronRight, Home } from 'lucide-react'
+import { AlertCircle, Folder, Download, Loader2, ChevronRight, Home, Lock } from 'lucide-react'
 import { FileIcon } from '@privasync/ui'
-import { Button, cn } from '@privasync/ui'
+import { Button, Input, cn } from '@privasync/ui'
 import { useTranslation } from '@privasync/i18n'
 import { apiClient } from '../store/auth'
-import type { PublicShareView } from '@privasync/api-client'
+import { ApiRequestError, type PublicShareView } from '@privasync/api-client'
 import { useScrolled } from '../hooks/useScrolled'
 import { PageHeader } from '../components/PageHeader'
 
@@ -24,16 +24,46 @@ export default function PublicSharePage() {
   const [view, setView]   = useState<PublicShareView | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  // Password-protected share: show the unlock form until the cookie is set.
+  const [locked, setLocked] = useState(false)
+  const [reloadKey, setReloadKey] = useState(0)
+  const [password, setPassword] = useState('')
+  const [unlocking, setUnlocking] = useState(false)
+  const [unlockError, setUnlockError] = useState<string | null>(null)
 
   useEffect(() => {
     if (!token) return
     setLoading(true)
     setError(null)
     apiClient.shares.publicEntries(token, sub || undefined)
-      .then(setView)
-      .catch(() => setError(t('shares.publicLoadFailed')))
+      .then((v) => { setView(v); setLocked(false) })
+      .catch((e) => {
+        if (e instanceof ApiRequestError && e.status === 401 && e.body.code === 'SHARE_PASSWORD_REQUIRED') {
+          setLocked(true)
+        } else {
+          setError(t('shares.publicLoadFailed'))
+        }
+      })
       .finally(() => setLoading(false))
-  }, [token, sub, t])
+  }, [token, sub, t, reloadKey])
+
+  const unlock = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!token || !password) return
+    setUnlocking(true)
+    setUnlockError(null)
+    try {
+      await apiClient.shares.unlockPublic(token, password)
+      setPassword('')
+      setReloadKey((n) => n + 1)
+    } catch (err) {
+      if (err instanceof ApiRequestError && err.status === 429) setUnlockError(t('shares.publicPasswordRateLimited'))
+      else if (err instanceof ApiRequestError && err.body.code === 'SHARE_PASSWORD_INVALID') setUnlockError(t('shares.publicPasswordInvalid'))
+      else setUnlockError(t('shares.publicLoadFailed'))
+    } finally {
+      setUnlocking(false)
+    }
+  }
 
   // Directories first, each block sorted by name — same order as the
   // authenticated file browser.
@@ -55,6 +85,45 @@ export default function PublicSharePage() {
     return (
       <div className="flex items-center justify-center h-dvh bg-background">
         <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+      </div>
+    )
+  }
+
+  if (locked) {
+    return (
+      <div className="flex flex-col h-dvh bg-background">
+        <PageHeader
+          title={t('shares.publicTitle')}
+          subtitle={t('shares.publicSubtitle')}
+          scrolled={false}
+          maxWidth="max-w-4xl"
+        />
+        <main className="flex-1 overflow-auto flex items-start justify-center px-4 pt-16">
+        <form onSubmit={unlock} className="w-full max-w-sm rounded-lg border border-border bg-card p-6 space-y-4">
+          <div className="flex items-center gap-2">
+            <Lock className="h-5 w-5 text-muted-foreground" />
+            <h1 className="text-lg font-semibold">{t('shares.publicPasswordTitle')}</h1>
+          </div>
+          <Input
+            type="password"
+            autoFocus
+            autoComplete="off"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            aria-label={t('shares.publicPasswordField')}
+            placeholder={t('shares.publicPasswordField')}
+          />
+          {unlockError && (
+            <p role="alert" className="flex items-center gap-2 text-sm text-destructive">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              {unlockError}
+            </p>
+          )}
+          <Button type="submit" className="w-full" disabled={unlocking || !password}>
+            {t('shares.publicPasswordOpen')}
+          </Button>
+        </form>
+        </main>
       </div>
     )
   }

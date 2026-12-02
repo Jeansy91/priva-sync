@@ -4,6 +4,12 @@ import type { SyncRoot } from '@privasync/api-client'
 import { toFilesUrl, toMountUrl } from './helpers'
 import type { UploadSplitButtonHandle } from './UploadSplitButton'
 
+export interface ShareTarget {
+  rootID: string
+  path:   string
+  isDir:  boolean
+}
+
 export interface PendingAction {
   kind:   'newFolder' | 'upload'
   rootID: string
@@ -18,11 +24,12 @@ interface UseFilesNavigationInput {
   createFolderOpenFor: (path: string) => void
   uploadBtnRef:    React.RefObject<UploadSplitButtonHandle | null>
   setPendingAction: (action: PendingAction | null) => void
+  setShareTarget:  (target: ShareTarget | null) => void
 }
 
 /**
- * Route-changing callbacks: entering/leaving a sync root, jumping to the
- * Shares page for a path, and the two "act here, or navigate there first"
+ * Route-changing callbacks: entering/leaving a sync root, opening the
+ * share dialog in place for a path, and the two "act here, or navigate there first"
  * triggers for empty-area context menus (new folder / upload targeting a
  * sibling directory that isn't the current one).
  *
@@ -32,17 +39,14 @@ interface UseFilesNavigationInput {
  * pendingAction effect in FilesPage).
  */
 export function useFilesNavigation({
-  go, selectedRoot, currentPath, mountMode, createFolderOpenFor, uploadBtnRef, setPendingAction,
+  go, selectedRoot, currentPath, mountMode, createFolderOpenFor, uploadBtnRef, setPendingAction, setShareTarget,
 }: UseFilesNavigationInput) {
   const navigateToRoot = useCallback(() => { go('/files') }, [go])
 
-  // Sharing is configured on the Shares page, not in a modal: navigate there
-  // with the path preselected so the (possibly new) share opens in edit mode.
-  const goShare = useCallback((rootID: string, path: string, isDir: boolean) => {
-    const q = new URLSearchParams({ root: rootID, path })
-    if (isDir) q.set('dir', '1')
-    go(`/shares?${q.toString()}`)
-  }, [go])
+  // Sharing opens the share dialog in place (no route change).
+  const openShare = useCallback((rootID: string, path: string, isDir: boolean) => {
+    setShareTarget({ rootID, path, isDir })
+  }, [setShareTarget])
 
   const navigate = useCallback((path: string) => {
     if (!selectedRoot) return
@@ -74,5 +78,5 @@ export function useFilesNavigation({
     go(toFilesUrl(root.name, path))
   }, [selectedRoot, currentPath, uploadBtnRef, setPendingAction, go])
 
-  return { navigateToRoot, goShare, navigate, enterSyncRoot, triggerNewFolder, triggerUpload }
+  return { navigateToRoot, openShare, navigate, enterSyncRoot, triggerNewFolder, triggerUpload }
 }

@@ -44,7 +44,7 @@ Positive + negative Folgen, Aufwand, was später anders gemacht werden müsste.
 - [ADR-0012 — Vereinheitlichte Listing-View und Mount-Decoration](0012-unified-listing-view-and-mount-decoration.md)
 - [ADR-0013 — Letzter Bearbeiter pro Datei (zieht ADR-0009 Stufe-2 vor)](0013-last-modifier-tracking.md)
 - [ADR-0014 — Share-Permission-Wechsel ohne Widerruf (superseded by ADR-0015)](0014-share-permission-update.md)
-- [ADR-0015 — Eine User-Freigabe pro Pfad (Grants) + Public-Dual-Link](0015-share-grants-and-public-dual-link.md)
+- [ADR-0015 — Eine User-Freigabe pro Pfad (Grants) + Public-Dual-Link](0015-share-grants-and-public-dual-link.md) *(Dual-Link-Teil superseded von ADR-0090)*
 - [ADR-0016 — Konflikt-Auflösung mit Strategien (keep_current / keep_conflict / keep_both)](0016-conflict-resolution-strategies.md)
 - [ADR-0017 — File-Mutation-Handler-Dedup via MutationContext, Coordinator bleibt tief](0017-file-mutation-handler-dedup.md)
 - [ADR-0018 — WebDAV als FileSystem-Adapter über dem Sync Coordinator](0018-webdav-over-coordinator.md)
@@ -119,3 +119,4 @@ Positive + negative Folgen, Aufwand, was später anders gemacht werden müsste.
 - [ADR-0087 — App-Identifier, Herausgeber und Update-Endpunkt aus der Server-URL](0087-app-identifier-und-update-endpunkt.md)
 - [ADR-0088 — Client-Updates direkt von GitHub, immer passend zur Server-Version](0088-client-updates-direkt-von-github-passend-zur-server-version.md)
 - [ADR-0089 — Lange Pfade unter Windows](0089-lange-pfade-unter-windows.md)
+- [ADR-0090 — Ein öffentlicher Link pro Pfad, mit umschaltbarer Rolle und Passwort](0090-ein-oeffentlicher-link-mit-passwort.md)

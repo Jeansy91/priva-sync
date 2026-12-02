@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { act } from 'react'
+import { fireEvent, waitFor } from '@testing-library/react'
 import { Route, Routes } from 'react-router-dom'
+import { ApiRequestError } from '@privasync/api-client'
 import { renderWithI18n } from '../test/renderWithI18n'
 import PublicSharePage from './PublicSharePage'
 import { apiClient } from '../store/auth'
@@ -93,5 +96,52 @@ describe('PublicSharePage', () => {
     const link = await findByRole('link', { name: /Herunterladen/i })
     expect(link).toBeInTheDocument()
     expect(link.getAttribute('href')).toContain('/api/v1/public/shares/tok-2/download')
+  })
+
+  describe('Passwortschutz', () => {
+    const view = {
+      share_type: 'public' as const, path: '/folder', is_file: false, can_write: false,
+      entries: [{ name: 'a.txt', path: '/folder/a.txt', is_dir: false, size: 5, mtime: new Date().toISOString() }],
+    }
+
+    it('zeigt das Passwortformular, entsperrt und lädt neu', async () => {
+      vi.spyOn(apiClient.shares, 'publicEntries')
+        .mockRejectedValueOnce(new ApiRequestError(401, { error: 'locked', code: 'SHARE_PASSWORD_REQUIRED' }))
+        .mockResolvedValue(view)
+      const unlock = vi.spyOn(apiClient.shares, 'unlockPublic').mockResolvedValue(undefined)
+
+      const { findByText, findByRole, getByLabelText, getByRole } = renderAt('/s/tok-pw')
+      expect(await findByText('Passwortgeschützte Freigabe')).toBeInTheDocument()
+      // Normal page chrome stays visible above the card.
+      expect(await findByRole('heading', { level: 1, name: 'Freigabe' })).toBeInTheDocument()
+      fireEvent.change(getByLabelText('Passwort'), { target: { value: 'geheim' } })
+      await act(async () => { fireEvent.click(getByRole('button', { name: 'Öffnen' })) })
+      await waitFor(() => expect(unlock).toHaveBeenCalledWith('tok-pw', 'geheim'))
+      expect(await findByText('a.txt')).toBeInTheDocument()
+    })
+
+    it('zeigt "Falsches Passwort."', async () => {
+      vi.spyOn(apiClient.shares, 'publicEntries')
+        .mockRejectedValue(new ApiRequestError(401, { error: 'locked', code: 'SHARE_PASSWORD_REQUIRED' }))
+      vi.spyOn(apiClient.shares, 'unlockPublic')
+        .mockRejectedValue(new ApiRequestError(401, { error: 'bad', code: 'SHARE_PASSWORD_INVALID' }))
+
+      const { findByLabelText, findByText, getByRole } = renderAt('/s/tok-pw')
+      fireEvent.change(await findByLabelText('Passwort'), { target: { value: 'x' } })
+      await act(async () => { fireEvent.click(getByRole('button', { name: 'Öffnen' })) })
+      expect(await findByText('Falsches Passwort.')).toBeInTheDocument()
+    })
+
+    it('zeigt bei 429 eine Warte-Meldung', async () => {
+      vi.spyOn(apiClient.shares, 'publicEntries')
+        .mockRejectedValue(new ApiRequestError(401, { error: 'locked', code: 'SHARE_PASSWORD_REQUIRED' }))
+      vi.spyOn(apiClient.shares, 'unlockPublic')
+        .mockRejectedValue(new ApiRequestError(429, { error: 'slow down' }))
+
+      const { findByLabelText, findByText, getByRole } = renderAt('/s/tok-pw')
+      fireEvent.change(await findByLabelText('Passwort'), { target: { value: 'x' } })
+      await act(async () => { fireEvent.click(getByRole('button', { name: 'Öffnen' })) })
+      expect(await findByText(/Zu viele Versuche/)).toBeInTheDocument()
+    })
   })
 })

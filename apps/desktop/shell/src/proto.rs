@@ -19,12 +19,9 @@ pub enum Request {
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MenuVerb {
     OpenWeb,
-    ShareWithUser,
-    CreatePublicLink,
-    CopyPublicLink,
+    Share,
     ExcludeFromSync,
     IncludeInSync,
-    ManageShares,
     ResolveConflict,
     KeepOnDevice,
     FreeUpSpace,

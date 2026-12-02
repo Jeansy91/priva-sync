@@ -16,6 +16,7 @@ function harness(overrides: Partial<Parameters<typeof useFilesNavigation>[0]> = 
   const go = vi.fn()
   const createFolderOpenFor = vi.fn()
   const setPendingAction = vi.fn()
+  const setShareTarget = vi.fn()
   const openFilePicker = vi.fn()
   const uploadBtnRef = { current: { openFilePicker } as unknown as UploadSplitButtonHandle }
 
@@ -27,10 +28,11 @@ function harness(overrides: Partial<Parameters<typeof useFilesNavigation>[0]> = 
     createFolderOpenFor,
     uploadBtnRef,
     setPendingAction,
+    setShareTarget,
     ...overrides,
   }))
 
-  return { result, go, createFolderOpenFor, setPendingAction, openFilePicker }
+  return { result, go, createFolderOpenFor, setPendingAction, setShareTarget, openFilePicker }
 }
 
 describe('useFilesNavigation', () => {
@@ -40,13 +42,11 @@ describe('useFilesNavigation', () => {
     expect(go).toHaveBeenCalledWith('/files')
   })
 
-  it('goShare haengt root+path an, dir=1 nur bei Verzeichnissen', () => {
-    const { result, go } = harness()
-    result.current.goShare('r-1', '/docs', true)
-    expect(go).toHaveBeenCalledWith('/shares?root=r-1&path=%2Fdocs&dir=1')
-
-    result.current.goShare('r-1', '/a.txt', false)
-    expect(go).toHaveBeenCalledWith('/shares?root=r-1&path=%2Fa.txt')
+  it('openShare setzt das Share-Ziel, ohne zu navigieren', () => {
+    const { result, go, setShareTarget } = harness()
+    result.current.openShare('r-1', '/docs', true)
+    expect(setShareTarget).toHaveBeenCalledWith({ rootID: 'r-1', path: '/docs', isDir: true })
+    expect(go).not.toHaveBeenCalled()
   })
 
   it('navigate ist ein No-op ohne selectedRoot', () => {

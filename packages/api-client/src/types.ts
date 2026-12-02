@@ -121,6 +121,7 @@ export interface PathShareInfo {
   // Per-link expiry, chosen at link creation (ADR-0015).
   read_expires_at?:  string | null
   write_expires_at?: string | null
+  password_protected?: boolean
 }
 
 // Recipient-side projection of a user-share. See ADR-0010.
@@ -356,6 +357,7 @@ export interface Share {
   // Per-link expiry, chosen at link creation (ADR-0015).
   read_expires_at?:  string | null
   write_expires_at?: string | null
+  password_protected?: boolean
   can_write:        boolean
   created_at:       string
 }

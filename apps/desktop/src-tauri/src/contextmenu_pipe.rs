@@ -5,25 +5,19 @@
 //! On Windows [`spawn_pipe_server`] hosts it behind the named pipe the shell
 //! extension talks to; the pure protocol + verb logic lives in [`contextmenu`].
 
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
-use crate::api::{shares::RootShares, ApiClient, AuthedApi};
 use crate::contextmenu::{self, Located, MenuBackend, MenuNode, MenuVerb, PathMenuState, RootRef};
 use crate::db::LocalDb;
 
 /// Named pipe the shell extension connects to (per-user, ACL-scoped by Windows).
 #[cfg(target_os = "windows")]
 const PIPE_NAME: &str = r"\\.\pipe\privasync";
-
-/// How often the background task refreshes each owned root's share snapshot.
-const SHARE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Snapshot the local DB's sync roots in the locator's shape — the one
 /// DB↔[`RootRef`] bridge, shared by the pipe backend and the deep-link
@@ -48,69 +42,14 @@ pub fn db_root_refs(db: &LocalDb) -> Vec<RootRef> {
 
 /// Daemon-side implementation of the menu contract.
 pub struct DaemonBackend {
-    db:          Arc<LocalDb>,
-    app:         AppHandle,
-    sync_now:    Arc<Notify>,
-    api:         AuthedApi,
-    /// Per-root share snapshot (server_root_id → shares), refreshed off the hot
-    /// path by [`spawn_share_refresher`]. Right-clicks only ever read it, so the
-    /// Explorer menu never blocks on the network.
-    share_cache: Mutex<HashMap<String, RootShares>>,
+    db:       Arc<LocalDb>,
+    app:      AppHandle,
+    sync_now: Arc<Notify>,
 }
 
 impl DaemonBackend {
-    pub fn new(
-        db:       Arc<LocalDb>,
-        app:      AppHandle,
-        sync_now: Arc<Notify>,
-        api:      Arc<tokio::sync::RwLock<ApiClient>>,
-    ) -> Self {
-        let api = {
-            let app = app.clone();
-            AuthedApi::new(api, db.clone(), move || { app.emit("session_expired", ()).ok(); })
-        };
-        Self { db, app, sync_now, api, share_cache: Mutex::new(HashMap::new()) }
-    }
-
-    /// Share flags (`is_shared`, `has_public_link`) for an entry — a pure read
-    /// of the background-refreshed cache. Unknown roots (not fetched yet, or the
-    /// server was unreachable) degrade to "not shared" so the menu still works.
-    fn share_flags(&self, server_root_id: &str, rel_path: &str) -> (bool, bool) {
-        match self.share_cache.lock() {
-            Ok(cache) => match cache.get(server_root_id) {
-                Some(shares) => crate::api::shares::share_flags(shares, rel_path),
-                None => (false, false),
-            },
-            Err(_) => (false, false),
-        }
-    }
-
-    /// Fetch every owned root's shares once and update the cache. Per-root
-    /// failures keep the previous snapshot rather than clearing it.
-    async fn refresh_shares(&self) {
-        // Logged out: nothing to ask, and nothing worth a warning per root.
-        if !self.api.is_authenticated().await {
-            return;
-        }
-        for root in self.root_refs() {
-            if root.is_mount {
-                continue;
-            }
-            let listed = self.api
-                .call_client(|c| {
-                    let id = &root.server_root_id;
-                    async move { c.read().await.list_root_shares(id).await }
-                })
-                .await;
-            match listed {
-                Ok(shares) => {
-                    if let Ok(mut cache) = self.share_cache.lock() {
-                        cache.insert(root.server_root_id.clone(), shares);
-                    }
-                }
-                Err(e) => warn!("share refresh for root {} failed: {e}", root.server_root_id),
-            }
-        }
+    pub fn new(db: Arc<LocalDb>, app: AppHandle, sync_now: Arc<Notify>) -> Self {
+        Self { db, app, sync_now }
     }
 
     /// Snapshot the sync roots in the locator's shape.
@@ -144,14 +83,6 @@ impl DaemonBackend {
                 .flatten()
                 .is_some();
 
-        // Share state: server-side, owner-only. Skip for mounts (recipients
-        // cannot re-share, ADR-0012); cached + graceful on error.
-        let (is_shared, has_public_link) = if root.is_mount {
-            (false, false)
-        } else {
-            self.share_flags(&root.server_root_id, &loc.relative_path)
-        };
-
         PathMenuState {
             in_sync_root: true,
             is_mount:     root.is_mount,
@@ -161,10 +92,6 @@ impl DaemonBackend {
             // "pinned" here means "fully resident": a non-dehydrated entry can
             // be freed up, a dehydrated one can be kept on device.
             pinned:       !crate::cloud_files::is_dehydrated(path),
-            // Share state is server-side. Mounts cannot be re-shared (ADR-0012)
-            // so we skip the lookup for them; owned roots get a cached probe.
-            is_shared,
-            has_public_link,
         }
     }
 
@@ -198,9 +125,7 @@ impl DaemonBackend {
         Ok(raw.trim_end_matches('/').to_string())
     }
 
-    /// Build the web-UI deep link for the share-family verbs. Sharing lives in
-    /// the web app, so these verbs route there instead of duplicating share
-    /// logic in the desktop client.
+    /// Build the web-UI deep link for opening an entry in the browser.
     fn web_url(&self, roots: &[RootRef], loc: &Option<Located>, is_dir: bool) -> Result<String, String> {
         let base = self.server_url()?;
         let Some(loc) = loc else { return Ok(format!("{}/files", base.trim_end_matches('/'))) };
@@ -208,6 +133,18 @@ impl DaemonBackend {
         // Own roots are addressed by name, mounts by share id (= server_root_id).
         let label = if root.is_mount { &root.server_root_id } else { &root.name };
         Ok(contextmenu::web_files_url(&base, label, root.is_mount, &loc.relative_path, is_dir))
+    }
+
+    /// Build the web-UI deep link that opens the share dialog for an entry.
+    /// Sharing lives in the web app; mounts cannot be re-shared (ADR-0012).
+    fn share_url(&self, roots: &[RootRef], loc: &Option<Located>, is_dir: bool) -> Result<String, String> {
+        let loc = loc.as_ref().ok_or("path is not in a sync root")?;
+        let root = &roots[loc.root_index];
+        if root.is_mount {
+            return Err("shared mounts cannot be re-shared".into());
+        }
+        let base = self.server_url()?;
+        Ok(contextmenu::web_share_url(&base, &root.name, &loc.relative_path, is_dir))
     }
 
     /// Append a path-anchored exclusion pattern to the global exclusion list.
@@ -299,12 +236,12 @@ impl MenuBackend for DaemonBackend {
         let loc = contextmenu::locate(&roots, path);
         let is_dir = path.is_dir();
         match verb {
-            MenuVerb::OpenWeb
-            | MenuVerb::ShareWithUser
-            | MenuVerb::CreatePublicLink
-            | MenuVerb::CopyPublicLink
-            | MenuVerb::ManageShares => {
+            MenuVerb::OpenWeb => {
                 let url = self.web_url(&roots, &loc, is_dir)?;
+                self.open_url(&url)
+            }
+            MenuVerb::Share => {
+                let url = self.share_url(&roots, &loc, is_dir)?;
                 self.open_url(&url)
             }
             MenuVerb::ExcludeFromSync => self.add_exclusion(&loc, is_dir),
@@ -315,18 +252,6 @@ impl MenuBackend for DaemonBackend {
             MenuVerb::Synchronize     => self.start_add_root(path),
         }
     }
-}
-
-/// Start the background loop that keeps each owned root's share snapshot fresh,
-/// so [`DaemonBackend::share_flags`] can answer right-clicks from memory. Runs
-/// an immediate pass on startup, then every [`SHARE_REFRESH_INTERVAL`].
-pub fn spawn_share_refresher(backend: Arc<DaemonBackend>) {
-    tauri::async_runtime::spawn(async move {
-        loop {
-            backend.refresh_shares().await;
-            tokio::time::sleep(SHARE_REFRESH_INTERVAL).await;
-        }
-    });
 }
 
 // ─── Named-pipe transport (Windows only) ───────────────────────────────────────

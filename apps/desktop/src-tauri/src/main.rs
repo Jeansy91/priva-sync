@@ -273,9 +273,7 @@ fn main() {
                     db.clone(),
                     app.handle().clone(),
                     sync_notify.clone(),
-                    api.clone(),
                 ));
-                contextmenu_pipe::spawn_share_refresher(backend.clone());
                 contextmenu_pipe::spawn_pipe_server(backend);
             }
 

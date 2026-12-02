@@ -106,7 +106,9 @@ export class HttpClient {
       // On 401: try a token refresh once, then give up and notify the caller.
       // Skip recovery for /auth/refresh itself — otherwise a failing refresh
       // would invoke refreshFn() recursively and burn the call stack.
-      if (res.status === 401 && !isRetry && path !== '/auth/refresh') {
+      // Anonymous /public/* endpoints answer 401 for password-locked shares;
+      // that is not a session problem, so never refresh or log out for it.
+      if (res.status === 401 && !isRetry && path !== '/auth/refresh' && !path.startsWith('/public/')) {
         if (await this.recoverFrom401(sentWith)) {
           return this.request<T>(method, path, options, true)
         }

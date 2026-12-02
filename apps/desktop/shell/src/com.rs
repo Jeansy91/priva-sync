@@ -149,9 +149,7 @@ impl MenuCommand {
         match self.verb {
             None => "root",
             Some(MenuVerb::OpenWeb) => "open-web",
-            Some(MenuVerb::ShareWithUser) => "share-user",
-            Some(MenuVerb::ManageShares) => "manage-shares",
-            Some(MenuVerb::CreatePublicLink | MenuVerb::CopyPublicLink) => "link",
+            Some(MenuVerb::Share) => "share-user",
             Some(MenuVerb::ExcludeFromSync) => "exclude",
             Some(MenuVerb::IncludeInSync) => "include",
             Some(MenuVerb::ResolveConflict) => "conflict",

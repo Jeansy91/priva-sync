@@ -14,7 +14,6 @@ mod shared_mounts;
 mod files;
 mod chunked;
 pub(crate) mod delta;
-pub(crate) mod shares;
 
 pub use authed::AuthedApi;
 pub(crate) use chunked::{await_assembly, UploadSessionGone, ASSEMBLY_POLL_WAIT};

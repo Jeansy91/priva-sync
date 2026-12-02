@@ -182,7 +182,7 @@ func newTestEnv(t *testing.T, officeCfg ...officedoc.Config) *testEnv {
 	worker.PollInterval = time.Hour // tests drain by hand
 	coord := syncpkg.NewCoordinator(pool, files, syncRoots, conflicts, trash, outRep, worker, q, domainBus, stor)
 	h := NewFileHandler(files, syncRoots, conflicts, trash, users, shares, audits, stor, nil, hub, q, coord, "http://test", 100, cfg)
-	sh := NewShareHandler(shares, files, syncRoots, users, conflicts, audits, stor, nil, hub, q, coord, "http://test", 100, cfg)
+	sh := NewShareHandler(shares, files, syncRoots, users, conflicts, audits, stor, nil, hub, q, coord, "http://test", 100, cfg, []byte("test-unlock-secret"))
 	dh := NewDeltaHandler(files, syncRoots, stor, coord)
 	uploads := repository.NewUploadRepository(pool)
 	uh := NewUploadHandler(syncRoots, uploads, stor, q, inlineQueue{

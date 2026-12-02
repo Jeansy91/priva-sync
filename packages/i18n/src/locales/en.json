@@ -709,11 +709,8 @@
     "sharePeopleEmpty": "No one has access yet.",
     "shareAddUser": "Add",
     "shareRemoveUser": "Remove",
-    "sharePublicTitle": "Public links",
     "sharePublicCreate": "Generate links",
-    "sharePublicRemove": "Remove",
-    "sharePublicReadLink": "Read link",
-    "sharePublicWriteLink": "Write link"
+    "sharePublicRemove": "Remove"
   },
   "shares": {
     "title": "Shares",
@@ -746,10 +743,6 @@
     "createdAt": "Created",
     "copyLink": "Copy link",
     "generate": "Generate",
-    "addPerson": "Add person",
-    "addPersonTitle": "Add person",
-    "editPersonTitle": "Edit access",
-    "accessRight": "Access right",
     "delete": "Delete",
     "fieldPath": "Path",
     "fieldExpires": "Expiration (optional)",
@@ -768,7 +761,15 @@
     "pickerEmpty": "No files",
     "pickerEmptyFolder": "Empty folder",
     "pickerPlaceholder": "Select path…",
-    "submit": "Create"
+    "submit": "Create",
+    "manage": "Manage",
+    "publicPasswordTitle": "Password-protected share",
+    "publicPasswordField": "Password",
+    "publicPasswordOpen": "Open",
+    "publicPasswordInvalid": "Wrong password.",
+    "publicPasswordRateLimited": "Too many attempts. Please wait a moment and try again.",
+    "publicLinkTitle": "Public link",
+    "noLink": "No public link"
   },
   "conflicts": {
     "title": "Conflicts",
@@ -988,7 +989,10 @@
     "INVALID_EXPIRES_AT": "Invalid expires_at format (RFC3339 required).",
     "INVALID_SINCE_PARAM": "Invalid since parameter (RFC3339 required).",
     "QUOTA_EXCEEDED": "Storage quota exceeded.",
-    "INVALID_TARGET": "Invalid target."
+    "INVALID_TARGET": "Invalid target.",
+    "SHARE_PASSWORD_REQUIRED": "This share is password protected.",
+    "SHARE_PASSWORD_INVALID": "Wrong password.",
+    "SHARE_PASSWORD_LENGTH": "The password must be between 6 and 256 characters long."
   },
   "desktop": {
     "common": {
@@ -1262,5 +1266,46 @@
       "keepPausedTitle": "Keep paused",
       "keepPausedSubtitle": "Change nothing — folder stays paused, decide later."
     }
+  },
+  "shareDialog": {
+    "title": "Share “{{name}}”",
+    "failed": "Action failed.",
+    "you": "{{name}} (you)",
+    "owner": "Owner",
+    "roleView": "Can view",
+    "roleEdit": "Can edit",
+    "generalAccess": "General access",
+    "accessInvited": "Only invited people",
+    "accessLink": "Anyone with the link",
+    "disableTitle": "Disable link?",
+    "disableHint": "Anyone who has the link will lose access.",
+    "disableConfirm": "Disable link",
+    "roleChangesLink": "Changing the role changes the link address.",
+    "linkField": "Share link",
+    "copyIcon": "Copy link",
+    "requirePassword": "Require password",
+    "passwordField": "Password",
+    "showPassword": "Show password",
+    "hidePassword": "Hide password",
+    "passwordHint": "Share the password separately. It will not be shown again after saving.",
+    "passwordTooShort": "The password must be at least {{min}} characters long.",
+    "passwordProtected": "Password protected",
+    "passwordChange": "Change",
+    "expiresLabel": "Expires",
+    "expiryNever": "Never",
+    "expiry1": "in 1 day",
+    "expiry7": "in 7 days",
+    "expiry30": "in 30 days",
+    "expiryCustom": "Pick a date…",
+    "done": "Done",
+    "addPlaceholder": "Add a name or username…",
+    "addRole": "Role for new people",
+    "until": "until {{date}}",
+    "setExpiryItem": "Set expiry date…",
+    "removeAccess": "Remove access",
+    "invitedHint": "Only the people above can open it.",
+    "linkHint": "Works without a PrivaSync account.",
+    "linkRole": "Link role",
+    "passwordSet": "Password set"
   }
 }
