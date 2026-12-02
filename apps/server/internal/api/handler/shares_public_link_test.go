@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"privasync/server/internal/model"
 )
 
 type singleLinkResp struct {
@@ -296,5 +298,71 @@ func TestPublicLinkPassword_ListingFlagAndDelete(t *testing.T) {
 	}
 	if c := deletePublicLinkAll(t, env, alice, root, "/dir"); c != 204 {
 		t.Fatalf("idempotent delete: %d", c)
+	}
+}
+
+func publicEntriesBody(t *testing.T, env *testEnv, token string) map[string]any {
+	t.Helper()
+	w := anonGet(env, env.shareH.PublicShareEntries, "/entries", token)
+	if w.Code != 200 {
+		t.Fatalf("entries: %d %s", w.Code, w.Body.String())
+	}
+	var m map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestPublicShareEntries_NameAndExpiry(t *testing.T) {
+	env, alice, root := singleLinkSetup(t)
+
+	_, dir, _ := putPublicLink(t, env, alice, root, map[string]any{"path": "/dir", "can_write": false})
+	m := publicEntriesBody(t, env, dir.ReadToken)
+	if m["name"] != "dir" {
+		t.Fatalf("dir name: %v", m["name"])
+	}
+	if v, ok := m["expires_at"]; ok && v != nil {
+		t.Fatalf("expires_at must be empty without expiry: %v", v)
+	}
+	if _, leaked := m["user_id"]; leaked {
+		t.Fatal("owner data must not be exposed")
+	}
+
+	_, file, _ := putPublicLink(t, env, alice, root, map[string]any{"path": "/dir/a.txt", "can_write": false})
+	if m := publicEntriesBody(t, env, file.ReadToken); m["name"] != "a.txt" {
+		t.Fatalf("file name: %v", m["name"])
+	}
+
+	want := time.Now().Add(48 * time.Hour).UTC().Truncate(time.Second)
+	putPublicLink(t, env, alice, root, map[string]any{"path": "/dir", "can_write": false, "expires_at": want.Format(time.RFC3339)})
+	m = publicEntriesBody(t, env, dir.ReadToken)
+	s, _ := m["expires_at"].(string)
+	got, err := time.Parse(time.RFC3339, s)
+	if err != nil || !got.Equal(want) {
+		t.Fatalf("expires_at = %q, want %v", s, want)
+	}
+}
+
+func TestPublicLinkExpiry_AggregateWinsWhenEarlier(t *testing.T) {
+	early := time.Now().Add(time.Hour)
+	late := early.Add(24 * time.Hour)
+	wt := "w-token"
+	share := &model.Share{ExpiresAt: &early, ReadExpiresAt: &late, WriteExpiresAt: &late, WriteToken: &wt}
+	for _, tok := range []string{"r-token", wt} {
+		if got := publicLinkExpiry(share, tok); got == nil || !got.Equal(early) {
+			t.Fatalf("token %s: aggregate should win, got %v", tok, got)
+		}
+	}
+	share.ExpiresAt = &late
+	share.ReadExpiresAt = &early
+	if got := publicLinkExpiry(share, "r-token"); got == nil || !got.Equal(early) {
+		t.Fatalf("per-link should win, got %v", got)
+	}
+	if got := publicLinkExpiry(share, wt); got == nil || !got.Equal(late) {
+		t.Fatalf("write token uses write expiry/aggregate, got %v", got)
+	}
+	if publicLinkExpiry(&model.Share{}, "x") != nil {
+		t.Fatal("no expiry expected")
 	}
 }
