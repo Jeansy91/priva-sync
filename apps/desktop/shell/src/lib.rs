@@ -27,6 +27,7 @@ pub(crate) fn release_com_object() {
 mod com;
 #[cfg(target_os = "windows")]
 mod namespace;
+mod pipe_name;
 mod proto;
 
 #[cfg(target_os = "windows")]
