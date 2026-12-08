@@ -300,6 +300,52 @@ func TestRefresh_WithinGraceIssuesAccessTokenWithoutRotating(t *testing.T) {
 	}
 }
 
+// Presenting a retired token after its grace window ends the whole session
+// family, including the token that replaced it.
+func TestRefresh_ReuseAfterGraceRevokesNewToken(t *testing.T) {
+	h, env := newSessionEnv(t)
+	u := seedUserWithPassword(t, env, "pw")
+	old := "refresh-" + uniqueSuffix()
+	if err := env.users.CreateRefreshToken(context.Background(), u.ID, old, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("create refresh token: %v", err)
+	}
+
+	r := httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
+	r.AddCookie(&http.Cookie{Name: "refresh_token", Value: old})
+	w := httptest.NewRecorder()
+	h.Refresh(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("rotate: status = %d; body=%s", w.Code, w.Body.String())
+	}
+	var fresh *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if c.Name == "refresh_token" {
+			fresh = c
+		}
+	}
+	if fresh == nil {
+		t.Fatal("rotation set no refresh cookie")
+	}
+
+	// Simulate an elapsed grace window.
+	if _, err := env.pool.Exec(context.Background(),
+		`UPDATE refresh_tokens SET rotated_at = NOW() - INTERVAL '1 hour' WHERE user_id = $1 AND rotated_at IS NOT NULL`,
+		u.ID); err != nil {
+		t.Fatalf("age rotated_at: %v", err)
+	}
+
+	// Order matters: the old token must be presented first.
+	for _, c := range []struct{ name, tok string }{{"old", old}, {"new", fresh.Value}} {
+		r := httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
+		r.AddCookie(&http.Cookie{Name: "refresh_token", Value: c.tok})
+		w := httptest.NewRecorder()
+		h.Refresh(w, r)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("%s token: status = %d, want 401; body=%s", c.name, w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestRefresh_RejectsRotatedTokenAfterGrace(t *testing.T) {
 	h, env := newSessionEnv(t)
 	h.cfg.RefreshRotationGrace = 0

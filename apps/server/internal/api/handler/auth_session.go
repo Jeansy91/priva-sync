@@ -228,7 +228,8 @@ func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if tokenRecord.RotatedAt != nil && time.Since(*tokenRecord.RotatedAt) > h.cfg.RefreshRotationGrace {
-		_ = h.users.DeleteRefreshToken(r.Context(), cookie.Value)
+		// Reuse of a retired token past grace: end all of the user's sessions.
+		_ = h.users.DeleteAllRefreshTokens(r.Context(), tokenRecord.UserID)
 		writeError(w, http.StatusUnauthorized, ErrInvalidRefreshToken, "invalid refresh token")
 		return
 	}
