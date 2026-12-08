@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"net/http"
 
 	"privasync/server/internal/api/middleware"
@@ -21,5 +22,12 @@ func NewSSEHandler(hub *sse.Hub) *SSEHandler {
 // (browser EventSource).
 func (h *SSEHandler) Stream(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
+	// End the stream when the token that opened it expires; the client then
+	// reconnects with a fresh credential.
+	if claims.ExpiresAt != nil {
+		ctx, cancel := context.WithDeadline(r.Context(), claims.ExpiresAt.Time)
+		defer cancel()
+		r = r.WithContext(ctx)
+	}
 	h.hub.Subscribe(w, r, claims.UserID)
 }
