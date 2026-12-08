@@ -31,7 +31,7 @@ func TestCreateAppPassword_ReturnsSecretOnceAndNeverAgain(t *testing.T) {
 
 	w := httptest.NewRecorder()
 	h.CreateAppPassword(w, reqWithClaims(http.MethodPost, "/auth/app-passwords",
-		strings.NewReader(`{"name":"Laptop"}`), claims))
+		strings.NewReader(`{"name":"Laptop","current_password":"`+testPassword+`"}`), claims))
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
 	}
@@ -96,7 +96,7 @@ func TestDeleteAppPassword_ScopedToCaller(t *testing.T) {
 
 	w := httptest.NewRecorder()
 	h.CreateAppPassword(w, reqWithClaims(http.MethodPost, "/auth/app-passwords",
-		strings.NewReader(`{"name":"Laptop"}`), owner))
+		strings.NewReader(`{"name":"Laptop","current_password":"`+testPassword+`"}`), owner))
 	var created struct {
 		ID string `json:"id"`
 	}

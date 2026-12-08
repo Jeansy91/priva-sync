@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 
@@ -79,9 +80,19 @@ func (h *AuthHandler) userCredentials(ctx context.Context, userID uuid.UUID) ([]
 // POST /api/v1/auth/passkey/register/begin (protected)
 func (h *AuthHandler) RegisterPasskeyBegin(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, ErrInvalidBody, "invalid request body")
+		return
+	}
 	user, err := h.users.FindByID(r.Context(), claims.UserID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, ErrUserNotFound, "user not found")
+		return
+	}
+	if !requireCurrentPassword(w, user, req.CurrentPassword) {
 		return
 	}
 

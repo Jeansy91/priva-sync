@@ -11,12 +11,24 @@ import (
 	"privasync/server/internal/audit"
 	"privasync/server/internal/auth"
 	"privasync/server/internal/mail"
+	"privasync/server/internal/model"
 	"privasync/server/internal/repository"
 )
 
 // passwordResetTokenTTL bounds how long a reset link remains valid. Kept
 // short so a leaked mail is not a long-lived credential.
 const passwordResetTokenTTL = 1 * time.Hour
+
+// requireCurrentPassword re-authenticates the caller for sensitive account
+// actions. It writes a 401 and returns false when the password is missing or
+// wrong, so callers just return.
+func requireCurrentPassword(w http.ResponseWriter, user *model.User, password string) bool {
+	if password == "" || auth.VerifyPassword(password, user.PasswordHash) != nil {
+		writeError(w, http.StatusUnauthorized, ErrCurrentPasswordWrong, "current password is incorrect")
+		return false
+	}
+	return true
+}
 
 // PUT /api/v1/auth/password
 func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {

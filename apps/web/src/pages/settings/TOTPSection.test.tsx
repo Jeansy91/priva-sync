@@ -1,9 +1,10 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
-import { fireEvent, screen } from '@testing-library/react'
+import { fireEvent, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { renderWithI18n } from '../../test/renderWithI18n'
 import { apiClient, useAuthStore } from '../../store/auth'
 import { TOTPSection } from './TOTPSection'
+import { confirmReauth } from '../../test/reauth'
 
 function setUser(over: Record<string, unknown> = {}) {
   useAuthStore.setState({
@@ -38,6 +39,8 @@ describe('TOTPSection — inactive state', () => {
     const { getByRole, findByText, container } = renderWithI18n(<TOTPSection />)
 
     await u.click(getByRole('button', { name: /einrichten/i }))
+    await confirmReauth(u)
+    expect(apiClient.auth.setupTOTP).toHaveBeenCalledWith('secret-pw')
     expect(await findByText('ABCD1234')).toBeInTheDocument()
 
     await u.click(getByRole('button', { name: /Weiter|next/i }))
@@ -58,8 +61,36 @@ describe('TOTPSection — inactive state', () => {
     const { getByRole, findByText } = renderWithI18n(<TOTPSection />)
 
     await u.click(getByRole('button', { name: /einrichten/i }))
+    await confirmReauth(u)
 
     expect(await findByText('server down')).toBeInTheDocument()
+  })
+})
+
+describe('TOTPSection — re-auth', () => {
+  it('does not call the API when the password prompt is cancelled', async () => {
+    const setup = vi.spyOn(apiClient.auth, 'setupTOTP')
+    const u = userEvent.setup()
+    const { getByRole } = renderWithI18n(<TOTPSection />)
+
+    await u.click(getByRole('button', { name: /einrichten/i }))
+    const dialog = await screen.findByRole('dialog')
+    await u.click(within(dialog).getByRole('button', { name: 'Abbrechen' }))
+
+    expect(setup).not.toHaveBeenCalled()
+  })
+
+  it('shows a localized message when the password is wrong', async () => {
+    vi.spyOn(apiClient.auth, 'setupTOTP').mockRejectedValue({
+      body: { code: 'CURRENT_PASSWORD_WRONG', error: 'current password is incorrect' },
+    })
+    const u = userEvent.setup()
+    const { getByRole, findByText } = renderWithI18n(<TOTPSection />)
+
+    await u.click(getByRole('button', { name: /einrichten/i }))
+    await confirmReauth(u)
+
+    expect(await findByText('Aktuelles Passwort ist falsch.')).toBeInTheDocument()
   })
 })
 
@@ -80,8 +111,9 @@ describe('TOTPSection — active state', () => {
     renderWithI18n(<TOTPSection />)
 
     await u.click(await screen.findByRole('button', { name: /deaktivieren/i }))
+    await confirmReauth(u)
 
-    await vi.waitFor(() => expect(apiClient.auth.disableTOTP).toHaveBeenCalled())
+    await vi.waitFor(() => expect(apiClient.auth.disableTOTP).toHaveBeenCalledWith('secret-pw'))
     expect(useAuthStore.getState().user?.totp_enabled).toBe(false)
   })
 
@@ -93,6 +125,7 @@ describe('TOTPSection — active state', () => {
     const u = userEvent.setup()
 
     await u.click(await findByRole('button', { name: /deaktivieren/i }))
+    await confirmReauth(u)
 
     expect(await findByText('nope')).toBeInTheDocument()
   })
@@ -108,7 +141,9 @@ describe('TOTPSection — active state', () => {
     const { findByRole, findByText } = renderWithI18n(<TOTPSection />)
 
     await u.click(await findByRole('button', { name: /erzeugen/i }))
+    await confirmReauth(u)
 
+    expect(apiClient.auth.regenerateBackupCodes).toHaveBeenCalledWith('secret-pw')
     expect(await findByText('new-code-1')).toBeInTheDocument()
   })
 
@@ -136,6 +171,7 @@ describe('TOTPSection — active state', () => {
     const { findByRole, findByText } = renderWithI18n(<TOTPSection />)
 
     await u.click(await findByRole('button', { name: /erzeugen/i }))
+    await confirmReauth(u)
     await u.click(await findByRole('button', { name: /gesichert/i }))
 
     expect(await findByText(/gespeichert|saved/i)).toBeInTheDocument()

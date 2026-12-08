@@ -28,11 +28,12 @@ const (
 	ErrSetupAlreadyComplete = "SETUP_ALREADY_COMPLETE"
 
 	// 2FA
-	ErrTotpNotEnabled    = "TOTP_NOT_ENABLED"
-	ErrTotpNotSetUp      = "TOTP_NOT_SET_UP"
-	ErrInvalidTotpCode   = "INVALID_TOTP_CODE"
-	ErrInvalidBackupCode = "INVALID_BACKUP_CODE"
-	ErrTotpCodeRequired  = "TOTP_OR_BACKUP_REQUIRED"
+	ErrTotpNotEnabled     = "TOTP_NOT_ENABLED"
+	ErrTotpAlreadyEnabled = "TOTP_ALREADY_ENABLED"
+	ErrTotpNotSetUp       = "TOTP_NOT_SET_UP"
+	ErrInvalidTotpCode    = "INVALID_TOTP_CODE"
+	ErrInvalidBackupCode  = "INVALID_BACKUP_CODE"
+	ErrTotpCodeRequired   = "TOTP_OR_BACKUP_REQUIRED"
 
 	// App passwords (WebDAV credentials)
 	ErrInvalidAppPasswordName = "APP_PASSWORD_NAME_INVALID" //#nosec G101 -- stable error-code string, not a credential
@@ -134,21 +135,21 @@ const (
 	ErrInvalidVersion = "INVALID_VERSION"
 
 	// Shares
-	ErrInvalidShareID   = "INVALID_SHARE_ID"
-	ErrShareNotFound    = "SHARE_NOT_FOUND"
-	ErrShareExpired     = "SHARE_EXPIRED"
+	ErrInvalidShareID = "INVALID_SHARE_ID"
+	ErrShareNotFound  = "SHARE_NOT_FOUND"
+	ErrShareExpired   = "SHARE_EXPIRED"
 	// Password-protected public links: the anonymous caller has no valid unlock
 	// cookie (required) or sent a wrong password to the unlock endpoint (invalid).
 	ErrSharePasswordRequired = "SHARE_PASSWORD_REQUIRED" //#nosec G101 -- stable error-code string, not a credential
 	ErrSharePasswordInvalid  = "SHARE_PASSWORD_INVALID"  //#nosec G101 -- stable error-code string, not a credential
 	ErrSharePasswordLength   = "SHARE_PASSWORD_LENGTH"   //#nosec G101 -- stable error-code string, not a credential
-	ErrShareSelf        = "SHARE_SELF_FORBIDDEN"
-	ErrShareTypeInvalid = "SHARE_TYPE_INVALID"
-	ErrShareFieldsMiss  = "SHARE_FIELDS_REQUIRED"
-	ErrShareUserMissing = "SHARE_TARGET_USER_REQUIRED"
-	ErrInvalidExpiresAt = "INVALID_EXPIRES_AT"
-	ErrInvalidSince     = "INVALID_SINCE_PARAM"
-	ErrMountReadOnly    = "MOUNT_READ_ONLY"
+	ErrShareSelf             = "SHARE_SELF_FORBIDDEN"
+	ErrShareTypeInvalid      = "SHARE_TYPE_INVALID"
+	ErrShareFieldsMiss       = "SHARE_FIELDS_REQUIRED"
+	ErrShareUserMissing      = "SHARE_TARGET_USER_REQUIRED"
+	ErrInvalidExpiresAt      = "INVALID_EXPIRES_AT"
+	ErrInvalidSince          = "INVALID_SINCE_PARAM"
+	ErrMountReadOnly         = "MOUNT_READ_ONLY"
 	// ErrFeedVersionRequired: the changes feed now merges files rows with
 	// move_events (ADR-0065) -- a client that never sends feed_version=2
 	// would see a directory move as silently missing data instead of a loud

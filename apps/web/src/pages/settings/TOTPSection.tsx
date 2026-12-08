@@ -12,6 +12,7 @@ import { apiClient, useAuthStore } from '../../store/auth'
 import type { TOTPSetupResponse } from '@privasync/api-client'
 import { Alert, SectionCard } from './SettingsPrimitives'
 import { BackupCodesDisplay } from './BackupCodes'
+import { usePasswordPrompt, reauthErrorMessage } from './PasswordPrompt'
 
 function makeTotpConfirmSchema(t: (k: string) => string) {
   return z.object({
@@ -32,6 +33,7 @@ type TOTPConfirmForm = { code: string }
 export function TOTPSection() {
   const { t } = useTranslation()
   const { user, setUser } = useAuthStore()
+  const { ask: askPassword, dialog: passwordDialog } = usePasswordPrompt()
   const [step, setStep] = useState<'idle' | 'setup' | 'confirm' | 'codes'>('idle')
   const [setupData, setSetupData] = useState<TOTPSetupResponse | null>(null)
   const [status, setStatus] = useState<{ type: 'success' | 'error'; msg: string } | null>(null)
@@ -64,13 +66,14 @@ export function TOTPSection() {
 
   const handleSetup = async () => {
     setStatus(null)
+    const password = await askPassword()
+    if (password === null) return
     try {
-      const data = await apiClient.auth.setupTOTP()
+      const data = await apiClient.auth.setupTOTP(password)
       setSetupData(data)
       setStep('setup')
     } catch (err: unknown) {
-      const msg = (err as { body?: { error?: string } } | null)?.body?.error
-      setStatus({ type: 'error', msg: msg ?? t('settings.totp.setupError') })
+      setStatus({ type: 'error', msg: reauthErrorMessage(err, t, t('settings.totp.setupError')) })
     }
   }
 
@@ -89,17 +92,18 @@ export function TOTPSection() {
   }
 
   const handleDisable = async () => {
-    setDisableLoading(true)
     setStatus(null)
+    const password = await askPassword()
+    if (password === null) return
+    setDisableLoading(true)
     try {
-      await apiClient.auth.disableTOTP()
+      await apiClient.auth.disableTOTP(password)
       if (user) setUser({ ...user, totp_enabled: false })
       setUnused(null)
       setTotal(null)
       setStatus({ type: 'success', msg: t('settings.totp.deactivated') })
     } catch (err: unknown) {
-      const msg = (err as { body?: { error?: string } } | null)?.body?.error
-      setStatus({ type: 'error', msg: msg ?? t('settings.totp.deactivateError') })
+      setStatus({ type: 'error', msg: reauthErrorMessage(err, t, t('settings.totp.deactivateError')) })
     } finally {
       setDisableLoading(false)
     }
@@ -107,15 +111,16 @@ export function TOTPSection() {
 
   const handleRegenerate = async () => {
     if (!confirm(t('settings.totp.regenerateConfirm'))) return
-    setRegenLoading(true)
     setStatus(null)
+    const password = await askPassword()
+    if (password === null) return
+    setRegenLoading(true)
     try {
-      const r = await apiClient.auth.regenerateBackupCodes()
+      const r = await apiClient.auth.regenerateBackupCodes(password)
       setNewCodes(r.backup_codes)
       setStep('codes')
     } catch (err: unknown) {
-      const msg = (err as { body?: { error?: string } } | null)?.body?.error
-      setStatus({ type: 'error', msg: msg ?? t('settings.totp.regenerateError') })
+      setStatus({ type: 'error', msg: reauthErrorMessage(err, t, t('settings.totp.regenerateError')) })
     } finally {
       setRegenLoading(false)
     }
@@ -141,6 +146,7 @@ export function TOTPSection() {
           : <Shield className="h-4 w-4 text-muted-foreground" />
       }
     >
+      {passwordDialog}
       {status && <Alert type={status.type} message={status.msg} />}
 
       {/* Active state */}

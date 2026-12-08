@@ -26,7 +26,8 @@ const appPasswordNameMaxLen = 64
 func (h *AuthHandler) CreateAppPassword(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
 	var req struct {
-		Name string `json:"name"`
+		Name            string `json:"name"`
+		CurrentPassword string `json:"current_password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, ErrInvalidBody, "invalid request body")
@@ -35,6 +36,15 @@ func (h *AuthHandler) CreateAppPassword(w http.ResponseWriter, r *http.Request) 
 	name := strings.TrimSpace(req.Name)
 	if name == "" || len([]rune(name)) > appPasswordNameMaxLen {
 		writeError(w, http.StatusBadRequest, ErrInvalidAppPasswordName, "name required")
+		return
+	}
+
+	user, err := h.users.FindByID(r.Context(), claims.UserID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, ErrUserNotFound, "user not found")
+		return
+	}
+	if !requireCurrentPassword(w, user, req.CurrentPassword) {
 		return
 	}
 

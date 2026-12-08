@@ -39,7 +39,8 @@ func looksLikeEmail(s string) bool {
 func (h *AuthHandler) RequestEmailChange(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
 	var req struct {
-		NewEmail string `json:"new_email"`
+		NewEmail        string `json:"new_email"`
+		CurrentPassword string `json:"current_password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, ErrInvalidBody, "invalid request body")
@@ -51,18 +52,21 @@ func (h *AuthHandler) RequestEmailChange(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	user, err := h.users.FindByID(r.Context(), claims.UserID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, ErrUserNotFound, "user not found")
+		return
+	}
+	if !requireCurrentPassword(w, user, req.CurrentPassword) {
+		return
+	}
+
 	// Konflikt-Check: existierender Nutzer mit dieser Mail (case-insensitive).
 	if existing, err := h.users.FindByEmail(r.Context(), newEmail); err == nil && existing != nil {
 		writeError(w, http.StatusConflict, ErrEmailTaken, "email already in use")
 		return
 	} else if err != nil && !errors.Is(err, repository.ErrNotFound) {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
-		return
-	}
-
-	user, err := h.users.FindByID(r.Context(), claims.UserID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, ErrUserNotFound, "user not found")
 		return
 	}
 
