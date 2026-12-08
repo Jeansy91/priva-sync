@@ -16,6 +16,10 @@ import (
 	"privasync/server/internal/repository"
 )
 
+// dummyPasswordHash gives accounts without a usable hash the same verify cost
+// as a real one.
+const dummyPasswordHash = "$argon2id$v=19$m=65536,t=2,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
 // POST /api/v1/auth/login
 func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -42,7 +46,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, repository.ErrNotFound) {
 		// Constant-cost dummy verify so a missing user cannot be told apart from
 		// a wrong password by response timing.
-		_ = auth.VerifyPassword(req.Password, "$argon2id$v=19$m=65536,t=2,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+		_ = auth.VerifyPassword(req.Password, dummyPasswordHash)
 		if !h.recordFailedAttempt(w, r, req.Username, ip, nil, "unknown_user") {
 			return
 		}
@@ -54,16 +58,21 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !user.IsActive {
-		writeError(w, http.StatusForbidden, ErrAccountDisabled, "account disabled")
-		return
+	hash := user.PasswordHash
+	if hash == "" {
+		hash = dummyPasswordHash
 	}
-
-	if err := auth.VerifyPassword(req.Password, user.PasswordHash); err != nil {
+	if err := auth.VerifyPassword(req.Password, hash); err != nil {
 		if !h.recordFailedAttempt(w, r, req.Username, ip, &user.ID, "wrong_password") {
 			return
 		}
 		writeError(w, http.StatusUnauthorized, ErrInvalidCredentials, "invalid credentials")
+		return
+	}
+
+	// Only a caller who proved the password learns the account is disabled.
+	if !user.IsActive {
+		writeError(w, http.StatusForbidden, ErrAccountDisabled, "account disabled")
 		return
 	}
 
@@ -228,7 +237,8 @@ func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if tokenRecord.RotatedAt != nil && time.Since(*tokenRecord.RotatedAt) > h.cfg.RefreshRotationGrace {
-		_ = h.users.DeleteRefreshToken(r.Context(), cookie.Value)
+		// Reuse of a retired token past grace: end all of the user's sessions.
+		_ = h.users.DeleteAllRefreshTokens(r.Context(), tokenRecord.UserID)
 		writeError(w, http.StatusUnauthorized, ErrInvalidRefreshToken, "invalid refresh token")
 		return
 	}

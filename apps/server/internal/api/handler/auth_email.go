@@ -102,7 +102,7 @@ func (h *AuthHandler) ConfirmEmailChange(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	tok, err := h.users.ConsumeEmailChangeToken(r.Context(), req.Token)
+	tok, err := h.users.ConsumeEmailChangeToken(r.Context(), claims.UserID, req.Token)
 	if errors.Is(err, repository.ErrNotFound) {
 		writeError(w, http.StatusBadRequest, ErrTokenInvalid, "invalid or expired token")
 		return

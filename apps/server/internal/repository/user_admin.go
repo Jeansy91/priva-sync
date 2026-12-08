@@ -20,6 +20,10 @@ func (r *UserRepository) SetActive(ctx context.Context, userID uuid.UUID, active
 		return err
 	}
 	r.writeMeta(&u)
+	if !active {
+		// Drop sessions so reactivation does not revive old refresh tokens.
+		return r.DeleteAllRefreshTokens(ctx, userID)
+	}
 	return nil
 }
 
@@ -35,7 +39,8 @@ func (r *UserRepository) SetRole(ctx context.Context, userID uuid.UUID, role mod
 		return err
 	}
 	r.writeMeta(&u)
-	return nil
+	// Force re-login so sessions pick up the new role.
+	return r.DeleteAllRefreshTokens(ctx, userID)
 }
 
 func (r *UserRepository) SetQuota(ctx context.Context, userID uuid.UUID, quotaBytes int64) error {
