@@ -880,6 +880,21 @@ func TestAuth_Rejections(t *testing.T) {
 	}
 }
 
+func TestPropfind_InfiniteDepthRejected(t *testing.T) {
+	r := newRig(t)
+	u := r.makeUser(t)
+
+	for _, depth := range []string{"", "infinity"} {
+		rec := r.do(t, u, "PROPFIND", "/", nil, depth)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("PROPFIND depth %q = %d, want 403", depth, rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), "propfind-finite-depth") {
+			t.Errorf("depth %q: body missing propfind-finite-depth: %s", depth, rec.Body.String())
+		}
+	}
+}
+
 func TestAuth_BearerTokenAccepted(t *testing.T) {
 	r := newRig(t)
 	u := r.makeUser(t)
