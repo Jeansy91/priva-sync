@@ -43,9 +43,9 @@ func decodeHEIC(s storageReader, userID uuid.UUID, rootID, filePath string) (ima
 	_ = outFile.Close()
 	defer os.Remove(outPath)
 
-	//#nosec G702 -- args are server-generated os.CreateTemp paths, never user input
 	ctx, cancel := context.WithTimeout(context.Background(), thumbExecTimeout)
 	defer cancel()
+	//#nosec G702 -- args are server-generated os.CreateTemp paths, never user input
 	cmd := exec.CommandContext(ctx, bin, "-q", "85", srcTmp.Name(), outPath)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -121,9 +121,9 @@ func firstRarImage(path string) (image.Image, error) {
 	}
 	// List contents, pick the natural-first image. `-tf` prints one entry per
 	// line; non-image lines fail isComicImage.
-	//#nosec G702 -- `path` is a server-generated os.CreateTemp name, not user input
 	ctx, cancel := context.WithTimeout(context.Background(), thumbExecTimeout)
 	defer cancel()
+	//#nosec G702 -- `path` is a server-generated os.CreateTemp name, not user input
 	list := exec.CommandContext(ctx, bin, "-tf", path)
 	var listOut bytes.Buffer
 	list.Stdout = &listOut
