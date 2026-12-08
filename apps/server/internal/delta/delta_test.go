@@ -76,7 +76,7 @@ func TestReconstruct_AllCopyReproducesOriginal(t *testing.T) {
 	var out bytes.Buffer
 	written, hash, err := Reconstruct(bytes.NewReader(old), []Op{
 		Copy{SrcOffset: 0, Length: int64(len(old))},
-	}, &out)
+	}, &out, 1<<20)
 	if err != nil {
 		t.Fatalf("Reconstruct: %v", err)
 	}
@@ -98,7 +98,7 @@ func TestReconstruct_DataOpSplicesLiteralBytes(t *testing.T) {
 		Copy{SrcOffset: 0, Length: 4},   // "AAAA"
 		Data{Bytes: []byte("xx")},       // inserted
 		Copy{SrcOffset: 8, Length: 4},   // "CCCC" (skips old "BBBB")
-	}, &out)
+	}, &out, 1<<20)
 	if err != nil {
 		t.Fatalf("Reconstruct: %v", err)
 	}
@@ -114,7 +114,7 @@ func TestReconstruct_CopyOutOfBoundsFails(t *testing.T) {
 	var out bytes.Buffer
 	_, _, err := Reconstruct(bytes.NewReader(old), []Op{
 		Copy{SrcOffset: 8, Length: 100}, // wants 100, only 4 left
-	}, &out)
+	}, &out, 1<<20)
 	if err == nil {
 		t.Fatal("expected out-of-bounds copy to error")
 	}
