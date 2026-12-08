@@ -367,3 +367,39 @@ func TestRefresh_DropsRotatedTokensPastTheGraceWindow(t *testing.T) {
 		t.Errorf("stale rotated token survived the sweep")
 	}
 }
+
+// Deactivating an account must end its sessions for good: reactivation may
+// not make an old refresh cookie valid again.
+func TestRefresh_DeactivateReactivateRevokesOldSession(t *testing.T) {
+	h, env := newSessionEnv(t)
+	u := seedUserWithPassword(t, env, "correct-password")
+	w := postJSON(h.Login, "/auth/login", `{"username":"`+u.Username+`","password":"correct-password"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("login: status = %d; body=%s", w.Code, w.Body.String())
+	}
+	var cookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if c.Name == "refresh_token" {
+			cookie = c
+		}
+	}
+	if cookie == nil {
+		t.Fatal("login set no refresh cookie")
+	}
+
+	ctx := context.Background()
+	if err := env.users.SetActive(ctx, u.ID, false); err != nil {
+		t.Fatalf("deactivate: %v", err)
+	}
+	if err := env.users.SetActive(ctx, u.ID, true); err != nil {
+		t.Fatalf("reactivate: %v", err)
+	}
+
+	r := httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
+	r.AddCookie(cookie)
+	rw := httptest.NewRecorder()
+	h.Refresh(rw, r)
+	if rw.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401; body=%s", rw.Code, rw.Body.String())
+	}
+}
