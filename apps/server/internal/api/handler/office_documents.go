@@ -88,6 +88,9 @@ func (h *FileHandler) ServeOfficeDocument(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusNotFound, ErrTokenInvalid, "token invalid or expired")
 		return
 	}
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if err := h.storage.ServeFile(grant.OwnerID, grant.RootID.String(), grant.Path, w); err != nil {
 		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
 	}
