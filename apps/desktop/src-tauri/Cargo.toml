@@ -54,6 +54,22 @@ tempfile = "3"
 # does not affect the release binary's feature set.
 tokio = { version = "1", features = ["test-util"] }
 
+# OS credential store for the auth tokens (see src/secret_store.rs).
+[target.'cfg(target_os = "windows")'.dependencies.keyring]
+version = "3"
+default-features = false
+features = ["windows-native"]
+
+[target.'cfg(target_os = "macos")'.dependencies.keyring]
+version = "3"
+default-features = false
+features = ["apple-native"]
+
+[target.'cfg(target_os = "linux")'.dependencies.keyring]
+version = "3"
+default-features = false
+features = ["sync-secret-service", "crypto-rust"]
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Storage_CloudFilters",

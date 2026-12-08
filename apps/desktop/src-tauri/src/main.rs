@@ -14,6 +14,7 @@ mod instance_check;
 mod logging;
 mod long_paths;
 mod public_url;
+mod secret_store;
 mod sse;
 mod state;
 mod sync;
@@ -102,10 +103,13 @@ fn main() {
         })
         .setup(|app| {
             // --- Persistent state ---------------------------------------------
+            let db_path = app.path().app_data_dir()?.join("privasync.db");
             let db = Arc::new(
-                LocalDb::open(app.path().app_data_dir()?.join("privasync.db"))
-                    .expect("failed to open local database"),
+                LocalDb::open(&db_path).expect("failed to open local database"),
             );
+            // Move stored tokens into the OS credential store (or, if it is
+            // unavailable, restrict the DB file) before anything reads them.
+            secret_store::init(&db, &db_path, Arc::new(secret_store::OsStore::default()));
             let retained_snapshot_ids = match db.chunked_upload_snapshot_ids() {
                 Ok(ids) => Some(ids),
                 Err(error) => {
