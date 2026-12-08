@@ -427,6 +427,23 @@ func TestPut_NewFile_IsFirstClassMutation(t *testing.T) {
 	}
 }
 
+func TestLocks_AreScopedPerUser(t *testing.T) {
+	r := newRig(t)
+	a := r.makeUser(t)
+	b := r.makeUser(t)
+	r.makeRoot(t, a.ID, "Docs")
+	r.makeRoot(t, b.ID, "Docs")
+
+	lockBody := `<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner>a</D:owner></D:lockinfo>`
+	if rec := r.do(t, a, "LOCK", "/Docs", strings.NewReader(lockBody), "infinity"); rec.Code != http.StatusOK {
+		t.Fatalf("LOCK by owner: %d %s", rec.Code, rec.Body.String())
+	}
+	rec := r.do(t, b, "PUT", "/Docs/f.txt", strings.NewReader("x"), "")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("PUT by other user = %d, want 201\nbody: %s", rec.Code, rec.Body.String())
+	}
+}
+
 // ─── Slice 5: PUT over an existing file overwrites, no loser copy ─────────────
 
 func TestPut_Overwrite_NoConflictCopy(t *testing.T) {
