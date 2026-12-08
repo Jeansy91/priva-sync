@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 
+	"privasync/server/internal/model"
 	"privasync/server/internal/repository"
 	syncpkg "privasync/server/internal/sync"
 )
@@ -35,6 +36,11 @@ func (h *ShareHandler) MoveMountFile(w http.ResponseWriter, r *http.Request) {
 	// rename can't reach adjacent giver directories.
 	op, fromPath, toPath, ok := decodeMoveRequest(w, r, basePath)
 	if !ok {
+		return
+	}
+	// A folder share root belongs to the giver; recipients only change its contents.
+	if fromPath == basePath && !isFileShare(r.Context(), h.files, &model.Share{SyncRootID: &mc.RootID, Path: basePath}) {
+		writeError(w, http.StatusForbidden, ErrMountRootLocked, "share root cannot be modified")
 		return
 	}
 	if op != "move" {
@@ -82,6 +88,10 @@ func (h *ShareHandler) DeleteMountFile(w http.ResponseWriter, r *http.Request) {
 	}
 	cleanPath, ok := resolveMutationPath(w, r, basePath)
 	if !ok {
+		return
+	}
+	if cleanPath == basePath && !isFileShare(r.Context(), h.files, &model.Share{SyncRootID: &mc.RootID, Path: basePath}) {
+		writeError(w, http.StatusForbidden, ErrMountRootLocked, "share root cannot be modified")
 		return
 	}
 	// mc.Actor is the recipient — last_modifier_user_id records the actual

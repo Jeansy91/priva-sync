@@ -148,8 +148,9 @@ func (Data) isOp() {}
 // the number of bytes written and the hash so the caller can verify against the
 // client-declared content hash before committing. A Copy that runs past the end
 // of old is an error — the whole delta fails rather than producing a truncated
-// file (ADR-0002: all-or-nothing reconstruction).
-func Reconstruct(old io.ReaderAt, ops []Op, w io.Writer) (written int64, hash []byte, err error) {
+// file (ADR-0002: all-or-nothing reconstruction). The rebuilt output may not
+// exceed maxOut bytes; the plan is rejected as soon as it would.
+func Reconstruct(old io.ReaderAt, ops []Op, w io.Writer, maxOut int64) (written int64, hash []byte, err error) {
 	hasher := blake3.New(32, nil)
 	sink := io.MultiWriter(w, hasher)
 	for i, op := range ops {
@@ -157,6 +158,9 @@ func Reconstruct(old io.ReaderAt, ops []Op, w io.Writer) (written int64, hash []
 		case Copy:
 			if o.Length < 0 || o.SrcOffset < 0 {
 				return 0, nil, fmt.Errorf("op %d: negative copy range", i)
+			}
+			if o.Length > maxOut-written {
+				return 0, nil, fmt.Errorf("op %d: output exceeds limit", i)
 			}
 			n, copyErr := io.Copy(sink, io.NewSectionReader(old, o.SrcOffset, o.Length))
 			if copyErr != nil {
@@ -167,6 +171,9 @@ func Reconstruct(old io.ReaderAt, ops []Op, w io.Writer) (written int64, hash []
 			}
 			written += n
 		case Data:
+			if int64(len(o.Bytes)) > maxOut-written {
+				return 0, nil, fmt.Errorf("op %d: output exceeds limit", i)
+			}
 			n, writeErr := sink.Write(o.Bytes)
 			if writeErr != nil {
 				return 0, nil, fmt.Errorf("op %d: data write: %w", i, writeErr)

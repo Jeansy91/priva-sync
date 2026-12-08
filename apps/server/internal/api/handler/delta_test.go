@@ -479,6 +479,36 @@ func TestDeltaApply_CopyOutOfBoundsRejected(t *testing.T) {
 	}
 }
 
+func TestDeltaApply_OutputOverLimitRejected(t *testing.T) {
+	env := newTestEnv(t)
+	claims := createTestUser(t, env)
+	root := createTestSyncRoot(t, env, claims.UserID, "root1")
+	old, base := seedBigFile(t, env, claims, root, "/big.bin")
+	env.deltaH.maxBytes = int64(len(old)) + 1024
+
+	// Two full copies rebuild to twice the file size, over the limit.
+	one := `{"copy":{"offset":0,"length":` + strconv.Itoa(len(old)) + `}}`
+	wantHash := blake3.Sum256(old) // irrelevant; the limit trips first
+	body := applyBody("/big.bin", hex.EncodeToString(wantHash[:]), `[`+one+`,`+one+`]`)
+
+	r := reqWithClaims("POST", "/sync-roots/"+root.ID.String()+"/files/delta/apply", bytes.NewReader([]byte(body)), claims)
+	r = withURLParams(r, "rootID", root.ID.String())
+	r.Header.Set("If-Match", strconv.FormatInt(base.ServerVersion, 10))
+	w := httptest.NewRecorder()
+	env.deltaH.DeltaApply(w, r)
+
+	if w.Code != 422 {
+		t.Fatalf("status: got %d want 422, body=%s", w.Code, w.Body.String())
+	}
+	got, err := env.files.FindByPath(context.Background(), root.ID, "/big.bin")
+	if err != nil {
+		t.Fatalf("find after: %v", err)
+	}
+	if got.ServerVersion != base.ServerVersion {
+		t.Fatalf("version changed: %d -> %d", base.ServerVersion, got.ServerVersion)
+	}
+}
+
 // The chunked path now derives the block signatures from the
 // same read that hashes the file, and its chunks land at their offsets in one
 // staging file. Uploading in reverse order and comparing against a separate

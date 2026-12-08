@@ -343,7 +343,7 @@ func (h *FileHandler) GetChanges(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, buildChangesResponse(files, moves, limit, nil))
+	writeJSON(w, http.StatusOK, buildChangesResponse(files, moves, limit, nil, nil))
 }
 
 // filesStatMaxPaths caps a single stat request -- the desktop retry sweep

@@ -70,7 +70,8 @@ func (h *ShareHandler) MountChanges(w http.ResponseWriter, r *http.Request) {
 	// Same wire shape as FileHandler.GetChanges so the desktop reuses its
 	// decoder unchanged — only the paths are mount-relative.
 	relativize := func(p string) string { return relativizeToMount(p, share.Path) }
-	writeJSON(w, http.StatusOK, buildChangesResponse(files, moves, limit, relativize))
+	writeJSON(w, http.StatusOK, buildChangesResponse(files, moves, limit, relativize,
+		func(p string) bool { return isUnderShareRoot(p, share.Path) }))
 }
 // relativizeToMount strips the mount's giver-side base path so the client
 // only ever sees mount-relative paths. The share-root row itself maps to

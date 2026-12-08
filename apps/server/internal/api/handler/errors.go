@@ -149,6 +149,7 @@ const (
 	ErrInvalidExpiresAt = "INVALID_EXPIRES_AT"
 	ErrInvalidSince     = "INVALID_SINCE_PARAM"
 	ErrMountReadOnly    = "MOUNT_READ_ONLY"
+	ErrMountRootLocked  = "MOUNT_ROOT_LOCKED"
 	// ErrFeedVersionRequired: the changes feed now merges files rows with
 	// move_events (ADR-0065) -- a client that never sends feed_version=2
 	// would see a directory move as silently missing data instead of a loud

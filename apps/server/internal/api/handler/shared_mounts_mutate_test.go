@@ -105,6 +105,25 @@ func TestDeleteMountFile_Succeeds(t *testing.T) {
 	}
 }
 
+func TestDeleteMountFile_RejectsShareRoot(t *testing.T) {
+	env := newTestEnv(t)
+	shareID, rootID, _, bob := writableMountWithFile(t, env, "/a.txt")
+
+	r := reqWithClaims(http.MethodDelete, "/shared-mounts/"+shareID.String()+"/files?path=/", nil, bob.Claims)
+	r = withURLParams(r, "shareID", shareID.String())
+	w := httptest.NewRecorder()
+	env.shareH.DeleteMountFile(w, r)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403; body=%s", w.Code, w.Body.String())
+	}
+	assertCode(t, w, ErrMountRootLocked)
+	env.drainOutbox(t)
+	a, err := env.files.FindByPath(context.Background(), rootID, "/2024/a.txt")
+	if err != nil || a.IsDeleted {
+		t.Errorf("content under share root was affected: %v", err)
+	}
+}
+
 func TestDeleteMountFile_RejectsUnknownPath(t *testing.T) {
 	env := newTestEnv(t)
 	shareID, _, _, bob := writableMountWithFile(t, env, "/a.txt")
