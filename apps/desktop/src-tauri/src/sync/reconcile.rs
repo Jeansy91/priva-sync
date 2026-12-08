@@ -16,7 +16,7 @@ use super::{LocalChange, SyncEngine, adopt_server_files, apply_server_dir_entry,
 use super::engine_placeholders::record_dirty_dirs;
 use super::predicates::{detect_renames, merge_prefix_moves, RenamePlan};
 use super::retry::{compute_next_retry, with_retry};
-use super::paths::check_server_path;
+use super::paths::{check_server_path, is_safe_server_path};
 use super::failure::{record_failure, materialise_conflict};
 use super::download::stage_download;
 use super::reconcile_decide::{decide_server_change, is_own_echo, LocalState, ServerChangeAction};
@@ -330,6 +330,10 @@ impl SyncEngine {
     fn apply_renames(&self, root: &SyncRootEntry, plan: &RenamePlan) {
         let base = Path::new(&root.local_path);
         for (old, new) in &plan.renames {
+            if !is_safe_server_path(old) || !is_safe_server_path(new) {
+                warn!("rename skipped: unsafe path");
+                continue;
+            }
             let old_abs = base.join(old.trim_start_matches('/'));
             let new_abs = base.join(new.trim_start_matches('/'));
 
@@ -457,6 +461,11 @@ impl SyncEngine {
         // in the executor (not part of `decide_server_change`) so a blocked
         // entry never reaches the fallible local hash below — see
         // reconcile_decide.rs module docs.
+        // Unsafe paths are skipped for tombstones too.
+        if entry.is_deleted && !is_safe_server_path(&entry.path) {
+            warn!("skipping change with unsafe path");
+            return Ok(());
+        }
         if !entry.is_deleted {
             // Read live so a manual registry change is picked up without restart.
             let long_paths = crate::long_paths::enabled();
