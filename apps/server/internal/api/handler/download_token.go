@@ -26,6 +26,7 @@ type downloadGrant struct {
 	RootID    uuid.UUID
 	Path      string
 	ExpiresAt time.Time
+	MintedAt  time.Time // absolute lifetime anchor; extensions never outlive it
 }
 
 const downloadTokenTTL = 5 * time.Minute
@@ -63,6 +64,7 @@ func mintDownloadToken(userID, rootID uuid.UUID, subtreePath string) string {
 		RootID:    rootID,
 		Path:      subtreePath,
 		ExpiresAt: now.Add(downloadTokenTTL),
+		MintedAt:  now,
 	}
 	return token
 }
@@ -72,7 +74,8 @@ func lookupDownloadToken(token string) (downloadGrant, bool) {
 	defer downloadTokensMu.Unlock()
 
 	g, ok := downloadTokens[token]
-	if !ok || g.ExpiresAt.Before(time.Now()) {
+	now := time.Now()
+	if !ok || g.ExpiresAt.Before(now) || now.After(g.MintedAt.Add(fileDownloadResumeWindow)) {
 		delete(downloadTokens, token)
 		return downloadGrant{}, false
 	}
@@ -96,6 +99,9 @@ func extendDownloadToken(token string, window time.Duration) {
 
 	if g, ok := downloadTokens[token]; ok {
 		g.ExpiresAt = time.Now().Add(window)
+		if limit := g.MintedAt.Add(fileDownloadResumeWindow); g.ExpiresAt.After(limit) {
+			g.ExpiresAt = limit
+		}
 		downloadTokens[token] = g
 	}
 }
