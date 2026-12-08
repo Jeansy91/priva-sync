@@ -103,6 +103,8 @@ type ShareHandler struct {
 	officeCfg      officedoc.Config
 	// unlockSecret keys the HMAC of public-share unlock cookies.
 	unlockSecret []byte
+	// unlockFails counts wrong link passwords per token.
+	unlockFails unlockLimiter
 }
 
 func NewShareHandler(

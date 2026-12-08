@@ -30,6 +30,16 @@ type publicEntry struct {
 	MTime time.Time `json:"mtime"`
 }
 
+// publicShareInfo is the slim answer of the anonymous share lookup.
+type publicShareInfo struct {
+	ShareType         string     `json:"share_type"`
+	Name              string     `json:"name"`
+	CanWrite          bool       `json:"can_write"`
+	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
+	PasswordProtected bool       `json:"password_protected"`
+}
+
+// publicShareView paths are relative to the share root, never internal.
 type publicShareView struct {
 	ShareType string        `json:"share_type"`
 	Path      string        `json:"path"`
@@ -62,12 +72,25 @@ func (h *ShareHandler) PublicShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := toShareResponse(share)
-	resp.CanWrite = publicTokenCanWrite(share, token)
-	// Anonymous endpoint: echoing the tokens would hand a read-link holder
-	// the write token. The caller already knows the token they used.
-	resp.Token, resp.ReadToken, resp.WriteToken = nil, nil, nil
-	writeJSON(w, http.StatusOK, resp)
+	// Anonymous endpoint: expose only what a link holder needs, never internal
+	// ids, owner paths or the other link's token.
+	writeJSON(w, http.StatusOK, publicShareInfo{
+		ShareType:         string(share.ShareType),
+		Name:              publicShareName(share.Path),
+		CanWrite:          publicTokenCanWrite(share, token),
+		ExpiresAt:         publicLinkExpiry(share, token),
+		PasswordProtected: share.PasswordHash != nil && *share.PasswordHash != "",
+	})
+}
+
+// relToShare maps an internal path below the share root to a share-relative
+// path with a leading slash ("/" for the root itself).
+func relToShare(base, p string) string {
+	rel := strings.TrimPrefix(p, strings.TrimSuffix(base, "/"))
+	if !strings.HasPrefix(rel, "/") {
+		rel = "/" + rel
+	}
+	return rel
 }
 
 // publicTokenCanWrite reports whether the token the caller presented is the
@@ -148,7 +171,7 @@ func (h *ShareHandler) PublicShareEntries(w http.ResponseWriter, r *http.Request
 
 	view := publicShareView{
 		ShareType: string(share.ShareType),
-		Path:      share.Path,
+		Path:      "/",
 		Name:      publicShareName(share.Path),
 		ExpiresAt: publicLinkExpiry(share, token),
 		CanWrite:  publicTokenCanWrite(share, token),
@@ -159,7 +182,7 @@ func (h *ShareHandler) PublicShareEntries(w http.ResponseWriter, r *http.Request
 	if isFile {
 		view.Entries = append(view.Entries, publicEntry{
 			Name:  path.Base(dbFile.Path),
-			Path:  dbFile.Path,
+			Path:  "/" + path.Base(dbFile.Path),
 			IsDir: false,
 			Size:  dbFile.Size,
 			MTime: dbFile.MTime,
@@ -196,13 +219,13 @@ func (h *ShareHandler) PublicShareEntries(w http.ResponseWriter, r *http.Request
 	for _, e := range entries {
 		view.Entries = append(view.Entries, publicEntry{
 			Name:  strings.TrimPrefix(e.Path, prefix),
-			Path:  e.Path,
+			Path:  relToShare(share.Path, e.Path),
 			IsDir: e.IsDir,
 			Size:  e.Size,
 			MTime: e.MTime,
 		})
 	}
-	view.Path = currentPath
+	view.Path = relToShare(share.Path, currentPath)
 	writeJSON(w, http.StatusOK, view)
 }
 
