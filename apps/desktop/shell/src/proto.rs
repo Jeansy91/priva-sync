@@ -6,9 +6,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Pipe the daemon's context-menu server listens on.
-const PIPE_NAME: &str = r"\\.\pipe\privasync";
-
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
@@ -60,7 +57,8 @@ fn round_trip(req: &Request) -> Option<Response> {
     use std::fs::OpenOptions;
     use std::io::{BufRead, BufReader, Write};
 
-    let mut pipe = OpenOptions::new().read(true).write(true).open(PIPE_NAME).ok()?;
+    let name = crate::pipe_name::current_pipe_name()?;
+    let mut pipe = OpenOptions::new().read(true).write(true).open(name).ok()?;
     let mut line = serde_json::to_string(req).ok()?;
     line.push('\n');
     pipe.write_all(line.as_bytes()).ok()?;
