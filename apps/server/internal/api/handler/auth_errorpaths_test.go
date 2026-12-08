@@ -135,14 +135,14 @@ func (f fakeAuthUsers) DeleteAllRefreshTokens(context.Context, uuid.UUID) error 
 func (f fakeAuthUsers) CreatePasswordResetToken(context.Context, uuid.UUID, string, time.Time) error {
 	return f.errOn["CreatePasswordResetToken"]
 }
-func (f fakeAuthUsers) FindPasswordResetToken(_ context.Context, _ string) (*model.PasswordResetToken, error) {
-	if e := f.errOn["FindPasswordResetToken"]; e != nil {
+func (f fakeAuthUsers) ConsumePasswordResetToken(_ context.Context, _ string) (*model.PasswordResetToken, error) {
+	if e := f.errOn["ConsumePasswordResetToken"]; e != nil {
 		return nil, e
 	}
 	return &model.PasswordResetToken{ID: uuid.New(), UserID: uuid.New(), ExpiresAt: time.Now().Add(time.Hour)}, nil
 }
-func (f fakeAuthUsers) MarkPasswordResetTokenUsed(context.Context, uuid.UUID) error {
-	return f.errOn["MarkPasswordResetTokenUsed"]
+func (f fakeAuthUsers) InvalidatePasswordResetTokens(context.Context, uuid.UUID) error {
+	return f.errOn["InvalidatePasswordResetTokens"]
 }
 func (f fakeAuthUsers) CreateEmailChangeToken(context.Context, uuid.UUID, string, string, time.Time) error {
 	return f.errOn["CreateEmailChangeToken"]
@@ -303,7 +303,7 @@ func TestAuthChangePassword_UpdateErrorIs500(t *testing.T) {
 
 func TestAuthConfirmPasswordReset_ErrorsAre500(t *testing.T) {
 	t.Run("token lookup fails", func(t *testing.T) {
-		h := fakeAuthHandler(fakeAuthUsers{errOn: map[string]error{"FindPasswordResetToken": errBoom}}, fakeAuthPasskeys{}, fakeAuthStorage{})
+		h := fakeAuthHandler(fakeAuthUsers{errOn: map[string]error{"ConsumePasswordResetToken": errBoom}}, fakeAuthPasskeys{}, fakeAuthStorage{})
 		w := httptest.NewRecorder()
 		h.ConfirmPasswordReset(w, authErrReq(http.MethodPost, "/auth/password/reset-confirm",
 			`{"token":"abc","new_password":"brandnewpassword123"}`))

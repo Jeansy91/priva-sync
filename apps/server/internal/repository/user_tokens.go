@@ -80,27 +80,31 @@ func (r *UserRepository) CreatePasswordResetToken(ctx context.Context, userID uu
 	return err
 }
 
-// FindPasswordResetToken returns the token record regardless of expiry /
-// used-state. The caller must enforce those checks — keeping the query
-// dumb lets the handler distinguish "expired" from "already used".
-func (r *UserRepository) FindPasswordResetToken(ctx context.Context, token string) (*model.PasswordResetToken, error) {
+// ConsumePasswordResetToken marks a valid, unused, unexpired token as used in
+// one statement and returns it. ErrNotFound covers unknown, used and expired.
+func (r *UserRepository) ConsumePasswordResetToken(ctx context.Context, token string) (*model.PasswordResetToken, error) {
 	hash := hashToken(token)
 	var t model.PasswordResetToken
 	err := r.db.QueryRow(ctx,
-		`SELECT id, user_id, token_hash, expires_at, used_at, created_at
-		 FROM password_reset_tokens WHERE token_hash = $1`,
+		`UPDATE password_reset_tokens SET used_at = NOW()
+		 WHERE token_hash = $1 AND used_at IS NULL AND expires_at > NOW()
+		 RETURNING id, user_id, token_hash, expires_at, used_at, created_at`,
 		hash,
 	).Scan(&t.ID, &t.UserID, &t.TokenHash, &t.ExpiresAt, &t.UsedAt, &t.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
-	return &t, err
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
 }
 
-func (r *UserRepository) MarkPasswordResetTokenUsed(ctx context.Context, id uuid.UUID) error {
+// InvalidatePasswordResetTokens retires every still-open reset token of a user.
+func (r *UserRepository) InvalidatePasswordResetTokens(ctx context.Context, userID uuid.UUID) error {
 	_, err := r.db.Exec(ctx,
-		`UPDATE password_reset_tokens SET used_at = NOW() WHERE id = $1`,
-		id,
+		`UPDATE password_reset_tokens SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL`,
+		userID,
 	)
 	return err
 }

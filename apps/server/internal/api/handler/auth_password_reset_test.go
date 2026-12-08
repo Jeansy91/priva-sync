@@ -152,6 +152,30 @@ func TestConfirmPasswordReset_RejectsUsedToken(t *testing.T) {
 	assertCode(t, w, ErrTokenInvalid)
 }
 
+// A completed reset retires the user's other open reset tokens.
+func TestConfirmPasswordReset_InvalidatesOtherOpenTokens(t *testing.T) {
+	h, env := newPasswordResetEnv(t)
+	u := seedUser(t, env, "multi_"+uniqueSuffix(), "multi_"+uniqueSuffix()+"@t.local")
+	first := "first-token-" + uniqueSuffix()
+	second := "second-token-" + uniqueSuffix()
+	for _, tok := range []string{first, second} {
+		if err := env.users.CreatePasswordResetToken(t.Context(), u.ID, tok, time.Now().Add(time.Hour)); err != nil {
+			t.Fatalf("create token: %v", err)
+		}
+	}
+
+	if w := postJSON(h.ConfirmPasswordReset, "/auth/password/reset-confirm",
+		`{"token":"`+first+`","new_password":"brand-new-secret-1"}`); w.Code != http.StatusNoContent {
+		t.Fatalf("first confirm status = %d; body=%s", w.Code, w.Body.String())
+	}
+	w := postJSON(h.ConfirmPasswordReset, "/auth/password/reset-confirm",
+		`{"token":"`+second+`","new_password":"another-new-secret-2"}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%s", w.Code, w.Body.String())
+	}
+	assertCode(t, w, ErrTokenInvalid)
+}
+
 func TestConfirmPasswordReset_RejectsShortPassword(t *testing.T) {
 	h, _ := newPasswordResetEnv(t)
 	w := postJSON(h.ConfirmPasswordReset, "/auth/password/reset-confirm",

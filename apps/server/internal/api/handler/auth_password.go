@@ -151,18 +151,15 @@ func (h *AuthHandler) ConfirmPasswordReset(w http.ResponseWriter, r *http.Reques
 
 	// Lookup via sha256-hash of the submitted token. The DB b-tree hit is
 	// effectively constant-time because the hash has a fixed length; any
-	// plaintext-token inequality is hidden before the DB ever sees it.
-	tok, err := h.users.FindPasswordResetToken(r.Context(), req.Token)
+	// plaintext-token inequality is hidden before the DB ever sees it. The
+	// token is consumed atomically, so concurrent confirms cannot both win.
+	tok, err := h.users.ConsumePasswordResetToken(r.Context(), req.Token)
 	if errors.Is(err, repository.ErrNotFound) {
 		writeError(w, http.StatusBadRequest, ErrTokenInvalid, "invalid or expired token")
 		return
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
-		return
-	}
-	if tok.UsedAt != nil || time.Now().After(tok.ExpiresAt) {
-		writeError(w, http.StatusBadRequest, ErrTokenInvalid, "invalid or expired token")
 		return
 	}
 
@@ -182,8 +179,8 @@ func (h *AuthHandler) ConfirmPasswordReset(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	_ = h.audits.Log(r.Context(), audit.FromRequest(r, &user.ID, audit.EventPasswordReset, nil))
-	if err := h.users.MarkPasswordResetTokenUsed(r.Context(), tok.ID); err != nil {
-		slog.Warn("password reset: mark used failed", "token_id", tok.ID, "error", err)
+	if err := h.users.InvalidatePasswordResetTokens(r.Context(), user.ID); err != nil {
+		slog.Warn("password reset: invalidating open tokens failed", "user_id", user.ID, "error", err)
 	}
 	// Invalidate every existing session — forces other devices to re-login.
 	_ = h.users.DeleteAllRefreshTokens(r.Context(), user.ID)
