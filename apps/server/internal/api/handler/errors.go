@@ -100,24 +100,25 @@ const (
 	ErrSyncRootExists   = "SYNC_ROOT_ALREADY_EXISTS"
 
 	// Upload
-	ErrInvalidUploadID     = "INVALID_UPLOAD_ID"
-	ErrInvalidChunkOffset  = "INVALID_CHUNK_OFFSET"
-	ErrChunkLengthRequired = "CHUNK_LENGTH_REQUIRED"
-	ErrChunkOutOfRange     = "CHUNK_RANGE_OUT_OF_BOUNDS"
-	ErrChunkTooLarge       = "CHUNK_TOO_LARGE"
-	ErrUploadSessionGone   = "UPLOAD_SESSION_EXPIRED"
-	ErrUploadSessionNF     = "UPLOAD_SESSION_NOT_FOUND"
-	ErrUploadSessionMixed  = "UPLOAD_SESSION_NOT_FOUND_OR_EXPIRED"
-	ErrUploadFields        = "UPLOAD_FIELDS_REQUIRED"
-	ErrSessionWrongRoot    = "SESSION_WRONG_ROOT"
-	ErrChunkStoreFailed    = "CHUNK_STORE_FAILED"
-	ErrAssemblyFailed      = errcode.AssemblyFailed
-	ErrUploadFailed        = errcode.UploadFailed
-	ErrFinalizeFailed      = "FINALIZE_FAILED"
-	ErrMultipartRequired   = "MULTIPART_REQUIRED"
-	ErrMultipartMalformed  = "MULTIPART_MALFORMED"
-	ErrContentHashMismatch = errcode.ContentHashMismatch
-	ErrChunkMissing        = errcode.ChunksMissing
+	ErrInvalidUploadID       = "INVALID_UPLOAD_ID"
+	ErrInvalidChunkOffset    = "INVALID_CHUNK_OFFSET"
+	ErrChunkLengthRequired   = "CHUNK_LENGTH_REQUIRED"
+	ErrChunkOutOfRange       = "CHUNK_RANGE_OUT_OF_BOUNDS"
+	ErrChunkTooLarge         = "CHUNK_TOO_LARGE"
+	ErrUploadSessionGone     = "UPLOAD_SESSION_EXPIRED"
+	ErrUploadSessionNF       = "UPLOAD_SESSION_NOT_FOUND"
+	ErrUploadSessionMixed    = "UPLOAD_SESSION_NOT_FOUND_OR_EXPIRED"
+	ErrUploadFields          = "UPLOAD_FIELDS_REQUIRED"
+	ErrTooManyUploadSessions = "TOO_MANY_UPLOAD_SESSIONS"
+	ErrSessionWrongRoot      = "SESSION_WRONG_ROOT"
+	ErrChunkStoreFailed      = "CHUNK_STORE_FAILED"
+	ErrAssemblyFailed        = errcode.AssemblyFailed
+	ErrUploadFailed          = errcode.UploadFailed
+	ErrFinalizeFailed        = "FINALIZE_FAILED"
+	ErrMultipartRequired     = "MULTIPART_REQUIRED"
+	ErrMultipartMalformed    = "MULTIPART_MALFORMED"
+	ErrContentHashMismatch   = errcode.ContentHashMismatch
+	ErrChunkMissing          = errcode.ChunksMissing
 	// The session left the open state: a complete was accepted for it, or
 	// it already has a verdict. Either way the chunks are no longer the
 	// client's to change.
@@ -134,21 +135,21 @@ const (
 	ErrInvalidVersion = "INVALID_VERSION"
 
 	// Shares
-	ErrInvalidShareID   = "INVALID_SHARE_ID"
-	ErrShareNotFound    = "SHARE_NOT_FOUND"
-	ErrShareExpired     = "SHARE_EXPIRED"
+	ErrInvalidShareID = "INVALID_SHARE_ID"
+	ErrShareNotFound  = "SHARE_NOT_FOUND"
+	ErrShareExpired   = "SHARE_EXPIRED"
 	// Password-protected public links: the anonymous caller has no valid unlock
 	// cookie (required) or sent a wrong password to the unlock endpoint (invalid).
 	ErrSharePasswordRequired = "SHARE_PASSWORD_REQUIRED" //#nosec G101 -- stable error-code string, not a credential
 	ErrSharePasswordInvalid  = "SHARE_PASSWORD_INVALID"  //#nosec G101 -- stable error-code string, not a credential
 	ErrSharePasswordLength   = "SHARE_PASSWORD_LENGTH"   //#nosec G101 -- stable error-code string, not a credential
-	ErrShareSelf        = "SHARE_SELF_FORBIDDEN"
-	ErrShareTypeInvalid = "SHARE_TYPE_INVALID"
-	ErrShareFieldsMiss  = "SHARE_FIELDS_REQUIRED"
-	ErrShareUserMissing = "SHARE_TARGET_USER_REQUIRED"
-	ErrInvalidExpiresAt = "INVALID_EXPIRES_AT"
-	ErrInvalidSince     = "INVALID_SINCE_PARAM"
-	ErrMountReadOnly    = "MOUNT_READ_ONLY"
+	ErrShareSelf             = "SHARE_SELF_FORBIDDEN"
+	ErrShareTypeInvalid      = "SHARE_TYPE_INVALID"
+	ErrShareFieldsMiss       = "SHARE_FIELDS_REQUIRED"
+	ErrShareUserMissing      = "SHARE_TARGET_USER_REQUIRED"
+	ErrInvalidExpiresAt      = "INVALID_EXPIRES_AT"
+	ErrInvalidSince          = "INVALID_SINCE_PARAM"
+	ErrMountReadOnly         = "MOUNT_READ_ONLY"
 	// ErrFeedVersionRequired: the changes feed now merges files rows with
 	// move_events (ADR-0065) -- a client that never sends feed_version=2
 	// would see a directory move as silently missing data instead of a loud
