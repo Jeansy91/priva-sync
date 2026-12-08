@@ -53,7 +53,8 @@ Live-Updates und doppelt versendete Mails. Begründung und Weg zurück:
 Adressen). Bleibt es leer, ignoriert der Server jeden `X-Forwarded-For`/`X-Real-IP`-Header
 und sieht alle Nutzer unter der Proxy-Adresse — Rate-Limit, Login-Lockout und Audit-Log
 verlieren dann ihre Aussagekraft. Ohne Proxy leer lassen: dort wäre der Header frei
-wählbar und würde genau diese Kontrollen aushebeln.
+wählbar und würde genau diese Kontrollen aushebeln. Sieht der Server solche Header ohne
+gesetztes `TRUSTED_PROXIES`, schreibt er einmalig eine Warnung ins Log.
 
 Betreibe PrivaSync nur über HTTPS (z. B. Caddy oder Nginx vor dem Server) und setze
 `BASE_URL` und `CORS_ORIGINS` auf die öffentliche URL, etwa `https://sync.example.com`.

@@ -33,6 +33,17 @@ func resolve(t *testing.T, tp httpx.TrustedProxies, remoteAddr string, headers m
 	return got
 }
 
+func TestMiddlewareWarnsOnceForForwardedHeadersWithoutTrustedProxies(t *testing.T) {
+	calls := 0
+	httpx.SetForwardedWarnHook(func() { calls++ })
+	for i := 0; i < 3; i++ {
+		resolve(t, nil, "192.0.2.1:1234", map[string]string{"X-Forwarded-For": "203.0.113.5"})
+	}
+	if calls != 1 {
+		t.Fatalf("warn hook calls = %d, want 1", calls)
+	}
+}
+
 func TestParseTrustedProxies(t *testing.T) {
 	t.Run("accepts CIDR and bare address", func(t *testing.T) {
 		tp := mustTrusted(t, "10.0.0.0/8", "192.0.2.50", "::1")
