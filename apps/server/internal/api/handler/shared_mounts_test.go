@@ -1021,6 +1021,56 @@ func TestMountChanges_ScopedAndRelativized(t *testing.T) {
 	}
 }
 
+// A folder moved out of the share must not reveal its new location in the
+// recipient's feed; the recipient only sees the old folder disappear.
+func TestMountChanges_MoveOutOfShareHidesTarget(t *testing.T) {
+	env := newTestEnv(t)
+	alice := makeUser(t, env, "alice_"+uniqueSuffix())
+	bob := makeUser(t, env, "bob_"+uniqueSuffix())
+	root := createTestSyncRoot(t, env, alice.UserID, "ph_"+uniqueSuffix())
+	uploadFileAs(t, env, alice.Claims, root.ID, "/2024/sub/a.txt", []byte("hello"))
+	shareID := createUserShare(t, env, alice, bob, root.ID, "/2024", true)
+
+	if _, err := env.files.MoveDirectory(context.Background(), root.ID, "/2024/sub", "/private/hidden", alice.UserID); err != nil {
+		t.Fatalf("MoveDirectory: %v", err)
+	}
+
+	r := reqWithClaims(http.MethodGet,
+		"/api/v1/shared-mounts/"+shareID.String()+"/changes?feed_version=2", nil, bob.Claims)
+	r = withURLParams(r, "shareID", shareID.String())
+	w := httptest.NewRecorder()
+	env.shareH.MountChanges(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d body=%s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "private") || strings.Contains(w.Body.String(), "hidden") {
+		t.Fatalf("feed leaks the move target: %s", w.Body.String())
+	}
+	var resp struct {
+		Changes []struct {
+			Path      string `json:"path"`
+			IsDeleted bool   `json:"is_deleted"`
+			IsDir     bool   `json:"is_dir"`
+		} `json:"changes"`
+		Moves []json.RawMessage `json:"moves"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Moves) != 0 {
+		t.Fatalf("moves = %s, want none", resp.Moves)
+	}
+	found := false
+	for _, c := range resp.Changes {
+		if c.Path == "/sub" && c.IsDeleted && c.IsDir {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing directory tombstone for /sub: %s", w.Body.String())
+	}
+}
+
 // A third party gets 404 on the mount changes feed (resolveMount boundary).
 func TestMountChanges_RejectsThirdParty(t *testing.T) {
 	env := newTestEnv(t)

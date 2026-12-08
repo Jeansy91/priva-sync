@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/hex"
 	"net/http"
+	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -46,8 +47,9 @@ type changesResponse struct {
 // ascending, into the wire response. relativize is nil for the own-root feed
 // and share.Path-stripping for the Shared-Mount feed (ADR-0011) -- applied
 // to every path-shaped field, moves included, so a recipient never learns
-// the giver's absolute layout.
-func buildChangesResponse(files []model.File, moves []model.MoveEvent, limit int, relativize func(string) string) changesResponse {
+// the giver's absolute layout. inScope (nil = everything) reports whether a
+// move target stays inside the feed's scope.
+func buildChangesResponse(files []model.File, moves []model.MoveEvent, limit int, relativize func(string) string, inScope func(string) bool) changesResponse {
 	if relativize == nil {
 		relativize = func(p string) string { return p }
 	}
@@ -73,6 +75,18 @@ func buildChangesResponse(files []model.File, moves []model.MoveEvent, limit int
 		})
 	}
 	for _, m := range outMoves {
+		// A move whose target lies outside the share must not disclose that
+		// target. The recipient only learns the old folder is gone, as a
+		// directory tombstone, since its descendants carry no feed rows.
+		if inScope != nil && !inScope(m.NewPrefix) {
+			if rel := relativize(m.OldPrefix); rel != "/" {
+				resp.Changes = append(resp.Changes, changeEntry{
+					Path: rel, IsDeleted: true, IsDir: true, Seq: m.Seq,
+				})
+				sort.SliceStable(resp.Changes, func(i, j int) bool { return resp.Changes[i].Seq < resp.Changes[j].Seq })
+			}
+			continue
+		}
 		resp.Moves = append(resp.Moves, moveEntry{
 			OldPrefix: relativize(m.OldPrefix),
 			NewPrefix: relativize(m.NewPrefix),
