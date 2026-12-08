@@ -22,6 +22,9 @@ import (
 // the library default ("discouraged") lets some authenticators create a
 // non-discoverable credential that registers fine but can never be found
 // again at login.
+//
+// UserVerification is forced to "required" so a passkey login proves
+// possession plus a PIN/biometric, not just possession of the authenticator.
 func NewWebAuthn(baseURL, displayName string) (*webauthn.WebAuthn, error) {
 	u, err := url.Parse(baseURL)
 	if err != nil {
@@ -32,7 +35,8 @@ func NewWebAuthn(baseURL, displayName string) (*webauthn.WebAuthn, error) {
 		RPID:          u.Hostname(),
 		RPOrigins:     []string{u.Scheme + "://" + u.Host},
 		AuthenticatorSelection: protocol.AuthenticatorSelection{
-			ResidentKey: protocol.ResidentKeyRequirementRequired,
+			ResidentKey:      protocol.ResidentKeyRequirementRequired,
+			UserVerification: protocol.VerificationRequired,
 		},
 	})
 }
@@ -51,7 +55,7 @@ func NewWebAuthnUser(user *model.User, credentials []webauthn.Credential) *WebAu
 	return &WebAuthnUser{user: user, credentials: credentials}
 }
 
-func (u *WebAuthnUser) WebAuthnID() []byte                        { return u.user.ID[:] }
-func (u *WebAuthnUser) WebAuthnName() string                      { return u.user.Username }
+func (u *WebAuthnUser) WebAuthnID() []byte                         { return u.user.ID[:] }
+func (u *WebAuthnUser) WebAuthnName() string                       { return u.user.Username }
 func (u *WebAuthnUser) WebAuthnDisplayName() string                { return u.user.Username }
 func (u *WebAuthnUser) WebAuthnCredentials() []webauthn.Credential { return u.credentials }

@@ -185,7 +185,7 @@ func (h *AuthHandler) RegisterPasskeyFinish(w http.ResponseWriter, r *http.Reque
 
 // POST /api/v1/auth/passkey/login/begin (public)
 func (h *AuthHandler) PasskeyLoginBegin(w http.ResponseWriter, r *http.Request) {
-	assertion, session, err := h.webAuthn.BeginDiscoverableLogin()
+	assertion, session, err := h.webAuthn.BeginDiscoverableLogin(webauthn.WithUserVerification(protocol.VerificationRequired))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
@@ -256,6 +256,13 @@ func (h *AuthHandler) PasskeyLoginFinish(w http.ResponseWriter, r *http.Request)
 
 	if !matchedUser.IsActive {
 		writeError(w, http.StatusForbidden, ErrAccountDisabled, "account disabled")
+		return
+	}
+
+	// A non-increasing sign counter means the credential may have been cloned.
+	if credential.Authenticator.CloneWarning {
+		_ = h.audits.Log(r.Context(), audit.FromRequest(r, &matchedUser.ID, audit.EventLoginFail, map[string]any{"reason": "passkey_clone_warning"}))
+		writeError(w, http.StatusUnauthorized, ErrPasskeyVerificationFailed, "passkey verification failed")
 		return
 	}
 

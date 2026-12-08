@@ -21,6 +21,9 @@ import (
 type virtualAuthenticator struct {
 	priv   *ecdsa.PrivateKey
 	credID []byte
+	// noUV omits the user-verified flag; signCount is reported in assertions.
+	noUV      bool
+	signCount uint32
 }
 
 func newVirtualAuthenticator(t *testing.T) *virtualAuthenticator {
@@ -70,7 +73,9 @@ func (v *virtualAuthenticator) authenticatorData(t *testing.T, rpID string, with
 	rpIDHash := sha256.Sum256([]byte(rpID))
 
 	var flags byte = 0x01 // UP
-	flags |= 0x04         // UV
+	if !v.noUV {
+		flags |= 0x04 // UV
+	}
 	if withAttestedCredential {
 		flags |= 0x40 // AT
 	}
@@ -78,7 +83,7 @@ func (v *virtualAuthenticator) authenticatorData(t *testing.T, rpID string, with
 	buf := make([]byte, 0, 128)
 	buf = append(buf, rpIDHash[:]...)
 	buf = append(buf, flags)
-	buf = binary.BigEndian.AppendUint32(buf, 0) // signCount
+	buf = binary.BigEndian.AppendUint32(buf, v.signCount)
 
 	if withAttestedCredential {
 		aaguid := make([]byte, 16) // zero AAGUID
