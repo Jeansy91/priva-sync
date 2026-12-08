@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -27,6 +28,15 @@ type CopyCmd struct {
 	To          string
 }
 
+// ErrDestinationInsideSource reports a copy or move whose destination is the
+// source itself or lies below it.
+var ErrDestinationInsideSource = errors.New("destination inside source")
+
+// insideOrSame reports whether to equals from or lies below from/.
+func insideOrSame(from, to string) bool {
+	return to == from || strings.HasPrefix(to, strings.TrimSuffix(from, "/")+"/")
+}
+
 // CopyResult carries the freshly created row (file copy) or the destination
 // directory row (folder copy).
 type CopyResult struct {
@@ -39,6 +49,10 @@ type CopyResult struct {
 // 409. quota.ErrExceeded surfaces verbatim for a 507. repository.ErrNotFound
 // is returned when neither a row nor any descendant exists at cmd.From.
 func (c *Impl) CopyFile(ctx context.Context, cmd CopyCmd) (CopyResult, error) {
+	if insideOrSame(cmd.From, cmd.To) {
+		return CopyResult{}, ErrDestinationInsideSource
+	}
+
 	// Phase 1 — Authorize.
 	root, err := c.syncRoots.GetSyncRoot(ctx, cmd.SyncRootID, cmd.UserID)
 	if err != nil {
