@@ -37,6 +37,11 @@ func (h *ShareHandler) MoveMountFile(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The share root itself belongs to the giver; recipients only change its contents.
+	if fromPath == basePath {
+		writeError(w, http.StatusForbidden, ErrMountRootLocked, "share root cannot be modified")
+		return
+	}
 	if op != "move" {
 		writeError(w, http.StatusBadRequest, ErrUnsupportedOp, "unsupported op (only 'move' is supported)")
 		return
@@ -82,6 +87,10 @@ func (h *ShareHandler) DeleteMountFile(w http.ResponseWriter, r *http.Request) {
 	}
 	cleanPath, ok := resolveMutationPath(w, r, basePath)
 	if !ok {
+		return
+	}
+	if cleanPath == basePath {
+		writeError(w, http.StatusForbidden, ErrMountRootLocked, "share root cannot be modified")
 		return
 	}
 	// mc.Actor is the recipient — last_modifier_user_id records the actual
