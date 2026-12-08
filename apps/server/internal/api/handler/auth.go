@@ -56,7 +56,7 @@ type authUserStore interface {
 	ConsumePasswordResetToken(ctx context.Context, token string) (*model.PasswordResetToken, error)
 	InvalidatePasswordResetTokens(ctx context.Context, userID uuid.UUID) error
 	CreateEmailChangeToken(ctx context.Context, userID uuid.UUID, newEmail, token string, expiresAt time.Time) error
-	ConsumeEmailChangeToken(ctx context.Context, token string) (*model.EmailChangeToken, error)
+	ConsumeEmailChangeToken(ctx context.Context, userID uuid.UUID, token string) (*model.EmailChangeToken, error)
 }
 
 // authAuditStore is the audit-log slice AuthHandler needs.

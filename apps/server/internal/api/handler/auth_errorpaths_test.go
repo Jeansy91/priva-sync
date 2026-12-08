@@ -147,7 +147,7 @@ func (f fakeAuthUsers) InvalidatePasswordResetTokens(context.Context, uuid.UUID)
 func (f fakeAuthUsers) CreateEmailChangeToken(context.Context, uuid.UUID, string, string, time.Time) error {
 	return f.errOn["CreateEmailChangeToken"]
 }
-func (f fakeAuthUsers) ConsumeEmailChangeToken(_ context.Context, _ string) (*model.EmailChangeToken, error) {
+func (f fakeAuthUsers) ConsumeEmailChangeToken(_ context.Context, _ uuid.UUID, _ string) (*model.EmailChangeToken, error) {
 	if e := f.errOn["ConsumeEmailChangeToken"]; e != nil {
 		return nil, e
 	}

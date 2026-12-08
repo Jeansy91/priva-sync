@@ -137,15 +137,15 @@ func (r *UserRepository) CreateEmailChangeToken(ctx context.Context, userID uuid
 
 // ConsumeEmailChangeToken returns the matching token record and deletes it
 // atomically — replay of the confirm link is therefore impossible. Returns
-// ErrNotFound when the token is unknown or expired.
-func (r *UserRepository) ConsumeEmailChangeToken(ctx context.Context, token string) (*model.EmailChangeToken, error) {
+// ErrNotFound when the token is unknown, expired or belongs to another user.
+func (r *UserRepository) ConsumeEmailChangeToken(ctx context.Context, userID uuid.UUID, token string) (*model.EmailChangeToken, error) {
 	hash := hashToken(token)
 	var t model.EmailChangeToken
 	err := r.db.QueryRow(ctx, `
 		DELETE FROM email_change_tokens
-		WHERE token_hash = $1 AND expires_at > NOW()
+		WHERE token_hash = $1 AND user_id = $2 AND expires_at > NOW()
 		RETURNING id, user_id, new_email, token_hash, expires_at, created_at
-	`, hash).Scan(&t.ID, &t.UserID, &t.NewEmail, &t.TokenHash, &t.ExpiresAt, &t.CreatedAt)
+	`, hash, userID).Scan(&t.ID, &t.UserID, &t.NewEmail, &t.TokenHash, &t.ExpiresAt, &t.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
