@@ -85,11 +85,11 @@ func (p *Purger) PurgeOnce(ctx context.Context) (int, error) {
 }
 
 func (p *Purger) purgeOne(ctx context.Context, f model.File) error {
-	root, err := p.syncRoots.GetSyncRootByID(ctx, f.SyncRootID)
+	_, err := p.syncRoots.GetSyncRootByID(ctx, f.SyncRootID)
 	if err != nil {
 		return fmt.Errorf("sync root lookup: %w", err)
 	}
-	if err := p.stor.DeleteTrash(f.UserID, root.Path, *f.TrashPath); err != nil {
+	if err := p.stor.DeleteTrash(f.UserID, f.SyncRootID.String(), *f.TrashPath); err != nil {
 		return fmt.Errorf("storage delete: %w", err)
 	}
 	tx, err := p.pool.Begin(ctx)
