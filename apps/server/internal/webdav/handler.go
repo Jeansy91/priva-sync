@@ -32,6 +32,7 @@ type Handler struct {
 	stor         *storage.Service
 	coord        syncpkg.Coordinator
 	authCfg      config.AuthConfig
+	maxUpload    int64
 	locksMu      sync.Mutex
 	locks        map[string]gwebdav.LockSystem
 }
@@ -57,6 +58,7 @@ func NewHandler(
 	stor *storage.Service,
 	coord syncpkg.Coordinator,
 	authCfg config.AuthConfig,
+	maxUploadMB int64,
 ) *Handler {
 	return &Handler{
 		users:        users,
@@ -66,6 +68,7 @@ func NewHandler(
 		stor:         stor,
 		coord:        coord,
 		authCfg:      authCfg,
+		maxUpload:    maxUploadMB * 1024 * 1024,
 		locks:        map[string]gwebdav.LockSystem{},
 	}
 }
@@ -80,6 +83,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	fsys := h.newFS(userID)
 	if !fsys.checkPrecondition(w, r) {
+		return
+	}
+
+	if r.Method == http.MethodPut && h.maxUpload > 0 && r.ContentLength > h.maxUpload {
+		http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
 		return
 	}
 
