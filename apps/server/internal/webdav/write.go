@@ -76,9 +76,17 @@ type writeHandle struct {
 	hasher  hash.Hash
 	size    int64
 	closed  bool
+
+	tooLarge bool // upload exceeded the configured max size; never committed
 }
 
+var errTooLarge = errors.New("upload exceeds maximum size")
+
 func (h *writeHandle) Write(p []byte) (int, error) {
+	if max := h.d.h.maxUpload; max > 0 && h.size+int64(len(p)) > max {
+		h.tooLarge = true
+		return 0, errTooLarge
+	}
 	n, err := h.tmp.Write(p)
 	if n > 0 {
 		_, _ = h.hasher.Write(p[:n])
@@ -93,6 +101,11 @@ func (h *writeHandle) Close() error {
 	}
 	h.closed = true
 
+	if h.tooLarge {
+		_ = h.tmp.Close()
+		h.discardStaging()
+		return errTooLarge
+	}
 	if err := h.tmp.Sync(); err != nil {
 		h.discardStaging()
 		return err

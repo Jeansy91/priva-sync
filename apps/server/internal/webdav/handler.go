@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 
 	gwebdav "golang.org/x/net/webdav"
 
@@ -31,7 +32,22 @@ type Handler struct {
 	stor         *storage.Service
 	coord        syncpkg.Coordinator
 	authCfg      config.AuthConfig
-	locks        gwebdav.LockSystem
+	maxUpload    int64
+	locksMu      sync.Mutex
+	locks        map[string]gwebdav.LockSystem
+}
+
+// lockSystem returns the per-user lock system, so one user's locks never
+// affect another user's paths.
+func (h *Handler) lockSystem(userID string) gwebdav.LockSystem {
+	h.locksMu.Lock()
+	defer h.locksMu.Unlock()
+	ls, ok := h.locks[userID]
+	if !ok {
+		ls = gwebdav.NewMemLS()
+		h.locks[userID] = ls
+	}
+	return ls
 }
 
 func NewHandler(
@@ -42,6 +58,7 @@ func NewHandler(
 	stor *storage.Service,
 	coord syncpkg.Coordinator,
 	authCfg config.AuthConfig,
+	maxUploadMB int64,
 ) *Handler {
 	return &Handler{
 		users:        users,
@@ -51,7 +68,8 @@ func NewHandler(
 		stor:         stor,
 		coord:        coord,
 		authCfg:      authCfg,
-		locks:        gwebdav.NewMemLS(),
+		maxUpload:    maxUploadMB * 1024 * 1024,
+		locks:        map[string]gwebdav.LockSystem{},
 	}
 }
 
@@ -68,10 +86,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.Method == http.MethodPut && h.maxUpload > 0 && r.ContentLength > h.maxUpload {
+		http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+		return
+	}
+
 	dav := &gwebdav.Handler{
 		Prefix:     "/",
 		FileSystem: fsys,
-		LockSystem: h.locks,
+		LockSystem: h.lockSystem(userID),
 	}
 	dav.ServeHTTP(w, r)
 }

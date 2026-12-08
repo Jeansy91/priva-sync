@@ -4,8 +4,35 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
+
+func TestServeMediaStream_ActiveContentIsNeutralised(t *testing.T) {
+	env := newTestEnv(t)
+	alice := makeUser(t, env, "alice_"+uniqueSuffix())
+	root := createTestSyncRoot(t, env, alice.UserID, "root_"+uniqueSuffix())
+	uploadFileAs(t, env, alice.Claims, root.ID, "/x.html", []byte("<script>1</script>"))
+
+	token := mintMediaStreamToken(alice.UserID, root.ID, "/x.html")
+	r := httptest.NewRequest(http.MethodGet, "/media/"+token, nil)
+	r = withURLParams(r, "token", token)
+	w := httptest.NewRecorder()
+	env.handler.ServeMediaStream(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d body=%s", w.Code, w.Body.String())
+	}
+	if ct := w.Header().Get("Content-Type"); strings.Contains(ct, "html") {
+		t.Fatalf("Content-Type = %q", ct)
+	}
+	if !strings.Contains(w.Header().Get("Content-Security-Policy"), "sandbox") {
+		t.Fatalf("CSP = %q, want sandbox", w.Header().Get("Content-Security-Policy"))
+	}
+	if !strings.HasPrefix(w.Header().Get("Content-Disposition"), "attachment") {
+		t.Fatalf("Content-Disposition = %q", w.Header().Get("Content-Disposition"))
+	}
+}
 
 func decodeMediaStreamToken(t *testing.T, body []byte) mediaStreamTokenResponse {
 	t.Helper()

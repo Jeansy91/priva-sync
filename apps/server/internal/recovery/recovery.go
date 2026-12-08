@@ -190,8 +190,8 @@ func RecoverShares(ctx context.Context, pool *pgxpool.Pool, dataPath string) (in
 		tag, err := pool.Exec(ctx, `
 			INSERT INTO shares
 				(id, user_id, sync_root_id, target_user_id, path, share_type,
-				 token, password_hash, expires_at, can_write, created_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+				 token, read_token, password_hash, expires_at, can_write, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$10,$11)
 			ON CONFLICT (id) DO NOTHING
 		`, m.ID, m.UserID, m.SyncRootID, m.TargetUserID, m.Path, m.ShareType,
 			m.Token, m.PasswordHash, expiresAt, m.CanWrite, createdAt)

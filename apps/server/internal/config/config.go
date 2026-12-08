@@ -175,12 +175,24 @@ func Load(path string) (*Config, error) {
 	return &cfg, nil
 }
 
+// isPlaceholderSecret reports whether s is an unedited example value.
+func isPlaceholderSecret(s string) bool {
+	l := strings.ToLower(s)
+	return strings.HasPrefix(l, "changeme") || strings.HasPrefix(l, "change_me")
+}
+
 func validate(cfg *Config) error {
 	if cfg.Auth.JWTSecret == "" {
 		return fmt.Errorf("auth.jwt_secret is required")
 	}
 	if len(cfg.Auth.JWTSecret) < 32 {
 		return fmt.Errorf("auth.jwt_secret must be at least 32 characters")
+	}
+	if isPlaceholderSecret(cfg.Auth.JWTSecret) {
+		return fmt.Errorf("auth.jwt_secret must not be a placeholder value")
+	}
+	if isPlaceholderSecret(cfg.DocumentServer.JWTSecret) {
+		return fmt.Errorf("document_server.jwt_secret must not be a placeholder value")
 	}
 	if cfg.Database.URL == "" {
 		return fmt.Errorf("database.url is required")

@@ -3,7 +3,10 @@ package handler
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"mime"
 	"net/http"
+	"path"
+	"strings"
 	"sync"
 	"time"
 
@@ -148,6 +151,12 @@ func (h *FileHandler) ServeMediaStream(w http.ResponseWriter, r *http.Request) {
 	if !isLiveFile(dbFile, err) {
 		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
 		return
+	}
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if mt := mime.TypeByExtension(strings.ToLower(path.Ext(grant.Path))); !strings.HasPrefix(mt, "audio/") && !strings.HasPrefix(mt, "video/") {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", contentDispositionAttachment(path.Base(grant.Path)))
 	}
 	serveFileContent(w, r, h.storage, grant.OwnerID, grant.RootID.String(), grant.Path, dbFile.MTime)
 }
