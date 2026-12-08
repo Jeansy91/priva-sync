@@ -1,11 +1,14 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/google/uuid"
 
 	"privasync/server/internal/api/middleware"
 	"privasync/server/internal/audit"
@@ -28,6 +31,15 @@ func requireCurrentPassword(w http.ResponseWriter, user *model.User, password st
 		return false
 	}
 	return true
+}
+
+// revokeAppPasswords drops every WebDAV credential of the user. A no-op when
+// the app-password store is not wired.
+func (h *AuthHandler) revokeAppPasswords(ctx context.Context, userID uuid.UUID) error {
+	if h.appPasswords == nil {
+		return nil
+	}
+	return h.appPasswords.DeleteAllByUser(ctx, userID)
 }
 
 // PUT /api/v1/auth/password
@@ -68,6 +80,10 @@ func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.users.UpdatePassword(r.Context(), claims.UserID, newHash); err != nil {
+		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+		return
+	}
+	if err := h.revokeAppPasswords(r.Context(), claims.UserID); err != nil {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
@@ -190,6 +206,10 @@ func (h *AuthHandler) ConfirmPasswordReset(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := h.users.UpdatePassword(r.Context(), user.ID, newHash); err != nil {
+		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+		return
+	}
+	if err := h.revokeAppPasswords(r.Context(), user.ID); err != nil {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}

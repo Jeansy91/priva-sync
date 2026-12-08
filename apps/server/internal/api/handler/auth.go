@@ -84,6 +84,7 @@ type authAppPasswordStore interface {
 	Create(ctx context.Context, userID uuid.UUID, name string) (*model.AppPassword, string, error)
 	ListByUser(ctx context.Context, userID uuid.UUID) ([]model.AppPassword, error)
 	Delete(ctx context.Context, id, userID uuid.UUID) error
+	DeleteAllByUser(ctx context.Context, userID uuid.UUID) error
 }
 
 // authStorage is the avatar-file slice AuthHandler needs from storage.Service.
