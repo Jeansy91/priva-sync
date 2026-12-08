@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -162,6 +163,28 @@ func TestUpsertPublicLink_PasswordLength(t *testing.T) {
 		if code != 400 || !strings.Contains(body, ErrSharePasswordLength) {
 			t.Fatalf("pw len %d: %d %s", len(pw), code, body)
 		}
+	}
+}
+
+func TestPublicLinkUnlock_PerTokenFailureLimit(t *testing.T) {
+	env, alice, root := singleLinkSetup(t)
+	_, link, _ := putPublicLink(t, env, alice, root, map[string]any{"path": "/dir", "password": "secret-pw"})
+	tok := link.ReadToken
+
+	for i := 0; i < unlockMaxFailures; i++ {
+		b, _ := json.Marshal(map[string]string{"password": "wrong-pw"})
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/public/shares/"+tok+"/unlock", bytes.NewReader(b))
+		r.RemoteAddr = "198.51.100." + strconv.Itoa(i+1) + ":4000" // different client each time
+		r = withURLParams(r, "token", tok)
+		w := httptest.NewRecorder()
+		env.shareH.PublicShareUnlock(w, r)
+		if w.Code != 401 {
+			t.Fatalf("attempt %d: %d", i, w.Code)
+		}
+	}
+	w := unlock(env, tok, "secret-pw")
+	if w.Code != http.StatusTooManyRequests || errCode(w) != ErrTooManyAttempts {
+		t.Fatalf("after limit: %d %s", w.Code, w.Body.String())
 	}
 }
 

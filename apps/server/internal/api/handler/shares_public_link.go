@@ -175,7 +175,7 @@ func (h *ShareHandler) DeletePublicLinkAll(w http.ResponseWriter, r *http.Reques
 // POST /api/v1/public/shares/{token}/unlock  body {password}
 //
 // Anonymous. Verifies the link password and answers with a signed, path-scoped
-// unlock cookie. Rate limited per IP in the router.
+// unlock cookie. Rate limited per IP in the router and per token by unlockFails.
 func (h *ShareHandler) PublicShareUnlock(w http.ResponseWriter, r *http.Request) {
 	token := chi.URLParam(r, "token")
 	share, err := h.shares.FindByToken(r.Context(), token)
@@ -195,6 +195,10 @@ func (h *ShareHandler) PublicShareUnlock(w http.ResponseWriter, r *http.Request)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if h.unlockFails.blocked(token, time.Now()) {
+		writeError(w, http.StatusTooManyRequests, ErrTooManyAttempts, "too many failed attempts")
+		return
+	}
 	var req struct {
 		Password string `json:"password"`
 	}
@@ -204,6 +208,7 @@ func (h *ShareHandler) PublicShareUnlock(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if auth.VerifyPassword(req.Password, *share.PasswordHash) != nil {
+		h.unlockFails.fail(token, time.Now())
 		writeError(w, http.StatusUnauthorized, ErrSharePasswordInvalid, "wrong password")
 		return
 	}
