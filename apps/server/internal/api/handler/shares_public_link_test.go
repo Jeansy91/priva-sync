@@ -366,3 +366,21 @@ func TestPublicLinkExpiry_AggregateWinsWhenEarlier(t *testing.T) {
 		t.Fatal("no expiry expected")
 	}
 }
+
+func TestPublicLink_RevokedLegacyTokenStopsResolving(t *testing.T) {
+	env, alice, root := singleLinkSetup(t)
+	created := createPublicShare(t, env, alice, root, "/dir")
+	old := created.Token
+	if old == "" {
+		t.Fatal("expected legacy token on created share")
+	}
+	if publicEntriesStatus(t, env, old) != 200 {
+		t.Fatal("fresh link should work")
+	}
+	if c, _, body := putPublicLink(t, env, alice, root, map[string]any{"path": "/dir", "can_write": true}); c != 200 {
+		t.Fatalf("switch to write: %d %s", c, body)
+	}
+	if w := anonGet(env, env.shareH.PublicShare, "", old); w.Code != http.StatusNotFound {
+		t.Fatalf("revoked token: status %d", w.Code)
+	}
+}

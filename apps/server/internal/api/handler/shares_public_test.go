@@ -120,8 +120,8 @@ func TestPublicShareEntries_ExpiredReturns410(t *testing.T) {
 		Token: &token, ExpiresAt: &expires,
 	}
 	if _, err := env.pool.Exec(context.Background(),
-		`INSERT INTO shares (user_id, sync_root_id, path, share_type, token, expires_at)
-		 VALUES ($1,$2,$3,$4,$5,$6)`,
+		`INSERT INTO shares (user_id, sync_root_id, path, share_type, token, read_token, expires_at)
+		 VALUES ($1,$2,$3,$4,$5,$5,$6)`,
 		share.UserID, share.SyncRootID, share.Path, share.ShareType, share.Token, share.ExpiresAt,
 	); err != nil {
 		t.Fatalf("insert share: %v", err)

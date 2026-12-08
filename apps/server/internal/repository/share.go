@@ -416,7 +416,7 @@ func (r *ShareRepository) FindByToken(ctx context.Context, token string) (*model
 	var s model.Share
 	err := scanShare(r.db.QueryRow(ctx,
 		`SELECT `+shareColumns+` FROM shares
-		 WHERE token = $1 OR read_token = $1 OR write_token = $1`,
+		 WHERE read_token = $1 OR write_token = $1`,
 		token,
 	), &s)
 	if errors.Is(err, pgx.ErrNoRows) {
