@@ -98,6 +98,20 @@ func TestLogin_RejectsDisabledAccount(t *testing.T) {
 	assertCode(t, w, ErrAccountDisabled)
 }
 
+// A wrong password must not reveal that the account is disabled.
+func TestLogin_DisabledAccountWithWrongPasswordIs401(t *testing.T) {
+	h, env := newSessionEnv(t)
+	u := seedUserWithPassword(t, env, "correct-password")
+	if err := env.users.SetActive(context.Background(), u.ID, false); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	w := postJSON(h.Login, "/auth/login", `{"username":"`+u.Username+`","password":"wrong-password"}`)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401; body=%s", w.Code, w.Body.String())
+	}
+	assertCode(t, w, ErrInvalidCredentials)
+}
+
 func TestLogin_SucceedsAndSetsRefreshCookie(t *testing.T) {
 	h, env := newSessionEnv(t)
 	u := seedUserWithPassword(t, env, "correct-password")
