@@ -26,6 +26,7 @@ type downloadGrant struct {
 	RootID    uuid.UUID
 	Path      string
 	ExpiresAt time.Time
+	seq       uint64
 }
 
 const downloadTokenTTL = 5 * time.Minute
@@ -63,7 +64,11 @@ func mintDownloadToken(userID, rootID uuid.UUID, subtreePath string) string {
 		RootID:    rootID,
 		Path:      subtreePath,
 		ExpiresAt: now.Add(downloadTokenTTL),
+		seq:       tokenSeq.Add(1),
 	}
+	evictOldestForUser(downloadTokens, userID,
+		func(g downloadGrant) uuid.UUID { return g.UserID },
+		func(g downloadGrant) uint64 { return g.seq })
 	return token
 }
 
