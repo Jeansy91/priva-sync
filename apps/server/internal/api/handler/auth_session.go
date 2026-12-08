@@ -189,7 +189,17 @@ func (h *AuthHandler) Verify2FA(w http.ResponseWriter, r *http.Request) {
 	ip := httpx.ClientIP(r)
 	switch {
 	case req.TOTPCode != "":
-		if !auth.ValidateTOTPCode(*user.TOTPSecret, req.TOTPCode) {
+		step, valid := auth.ValidateTOTPStep(*user.TOTPSecret, req.TOTPCode)
+		if valid {
+			// A code from an already-used step counts as wrong.
+			fresh, cerr := h.users.ClaimTOTPStep(r.Context(), user.ID, step)
+			if cerr != nil {
+				writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+				return
+			}
+			valid = fresh
+		}
+		if !valid {
 			if !h.recordFailedAttempt(w, r, user.Username, ip, &user.ID, "wrong_totp") {
 				return
 			}

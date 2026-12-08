@@ -25,6 +25,7 @@ type mediaStreamGrant struct {
 	RootID    uuid.UUID
 	Path      string
 	ExpiresAt time.Time
+	seq       uint64
 }
 
 const mediaStreamTokenTTL = 15 * time.Minute
@@ -53,7 +54,11 @@ func mintMediaStreamToken(ownerID, rootID uuid.UUID, filePath string) string {
 		RootID:    rootID,
 		Path:      filePath,
 		ExpiresAt: now.Add(mediaStreamTokenTTL),
+		seq:       tokenSeq.Add(1),
 	}
+	evictOldestForUser(mediaStreamTokens, ownerID,
+		func(g mediaStreamGrant) uuid.UUID { return g.OwnerID },
+		func(g mediaStreamGrant) uint64 { return g.seq })
 	return token
 }
 

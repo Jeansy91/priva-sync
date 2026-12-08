@@ -91,6 +91,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Unbounded-depth listings are refused (RFC 4918 propfind-finite-depth).
+	// A missing Depth header is treated as 1 for client compatibility.
+	if r.Method == "PROPFIND" {
+		d := strings.TrimSpace(r.Header.Get("Depth"))
+		if d == "" {
+			r.Header.Set("Depth", "1")
+		} else if strings.EqualFold(d, "infinity") {
+			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="utf-8"?><D:error xmlns:D="DAV:"><D:propfind-finite-depth/></D:error>`))
+			return
+		}
+	}
+
 	dav := &gwebdav.Handler{
 		Prefix:     "/",
 		FileSystem: fsys,

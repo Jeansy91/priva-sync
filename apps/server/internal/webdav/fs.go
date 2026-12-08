@@ -325,6 +325,9 @@ func (d *davFS) Rename(ctx context.Context, oldName, newName string) error {
 		UserID: d.userID, ActorUserID: d.userID, SyncRootID: srcRoot.ID,
 		From: srcSub, To: dstSub,
 	})
+	if errors.Is(err, syncpkg.ErrDestinationInsideSource) {
+		return os.ErrPermission
+	}
 	return err
 }
 

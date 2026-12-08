@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -29,6 +31,10 @@ func (f fakeUploadStore) CreateSession(_ context.Context, s *model.UploadSession
 		return nil, f.createErr
 	}
 	return s, nil
+}
+
+func (f fakeUploadStore) OpenUsage(_ context.Context, _ uuid.UUID) (int, int64, error) {
+	return 0, 0, nil
 }
 
 func (f fakeUploadStore) GetSession(_ context.Context, _, _ uuid.UUID) (*model.UploadSession, error) {
@@ -106,4 +112,31 @@ func TestCompleteUpload_InternalErrorWhenGetSessionFails(t *testing.T) {
 		t.Fatalf("status = %d, want 500; body=%s", w.Code, w.Body.String())
 	}
 	assertCode(t, w, ErrInternal)
+}
+
+func TestInitUpload_TooManyOpenSessionsIs429(t *testing.T) {
+	env := newTestEnv(t)
+	claims := createTestUser(t, env)
+	root := createTestSyncRoot(t, env, claims.UserID, "root_"+uniqueSuffix())
+
+	for i := 0; i <= maxOpenUploadSessions; i++ {
+		body := bytes.NewBufferString(fmt.Sprintf(`{"path":"/f%d.txt","total_size":5}`, i))
+		r := reqWithClaims(http.MethodPost, "/sync-roots/"+root.ID.String()+"/uploads", body, claims)
+		r = withURLParams(r, "rootID", root.ID.String())
+		w := httptest.NewRecorder()
+		env.uploadH.InitUpload(w, r)
+
+		if i < maxOpenUploadSessions {
+			if w.Code != http.StatusCreated {
+				t.Fatalf("session %d: status = %d, want 201; body=%s", i, w.Code, w.Body.String())
+			}
+			continue
+		}
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429; body=%s", w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), ErrTooManyUploadSessions) {
+			t.Errorf("body missing error code: %s", w.Body.String())
+		}
+	}
 }

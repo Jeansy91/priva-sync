@@ -855,6 +855,12 @@ func TestMove_RenamesFile(t *testing.T) {
 	if get.Body.String() != "payload" {
 		t.Errorf("GET new = %q, want payload", get.Body.String())
 	}
+
+	// A folder cannot be moved below itself.
+	r.putFile(t, u, root, "/dir/x.txt", []byte("x"))
+	if rec := r.doMove(t, u, "/Docs/dir", "/Docs/dir/sub"); rec.Code >= 500 || rec.Code < 400 {
+		t.Errorf("MOVE into self = %d, want 4xx", rec.Code)
+	}
 }
 
 // ─── Slice 9: user isolation + authentication ────────────────────────────────
@@ -919,6 +925,24 @@ func TestAuth_Rejections(t *testing.T) {
 	r.handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Errorf("wrong password = %d, want 401", rec.Code)
+	}
+}
+
+func TestPropfind_InfiniteDepthRejected(t *testing.T) {
+	r := newRig(t)
+	u := r.makeUser(t)
+
+	rec := r.do(t, u, "PROPFIND", "/", nil, "infinity")
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("PROPFIND depth infinity = %d, want 403", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "propfind-finite-depth") {
+		t.Errorf("body missing propfind-finite-depth: %s", rec.Body.String())
+	}
+
+	// A missing Depth header is served as Depth: 1.
+	if rec := r.do(t, u, "PROPFIND", "/", nil, ""); rec.Code != http.StatusMultiStatus {
+		t.Errorf("PROPFIND without Depth = %d, want 207", rec.Code)
 	}
 }
 

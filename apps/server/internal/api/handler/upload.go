@@ -35,7 +35,11 @@ type uploadStore interface {
 	GetSession(ctx context.Context, sessionID, userID uuid.UUID) (*model.UploadSession, error)
 	AddRange(ctx context.Context, sessionID uuid.UUID, offset, length int64) (*model.UploadSession, error)
 	MarkQueued(ctx context.Context, sessionID uuid.UUID, ifMatch *int64) (*model.UploadSession, error)
+	OpenUsage(ctx context.Context, userID uuid.UUID) (count int, bytes int64, err error)
 }
+
+// maxOpenUploadSessions caps unfinished sessions per user.
+const maxOpenUploadSessions = 32
 
 // uploadQueue is the assembly worker pool seen from the request side: the
 // handler hands work over and stops caring. Everything the worker needs is on
@@ -116,13 +120,23 @@ func (h *UploadHandler) InitUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	openCount, openBytes, err := h.uploads.OpenUsage(r.Context(), claims.UserID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+		return
+	}
+	if openCount >= maxOpenUploadSessions {
+		writeError(w, http.StatusTooManyRequests, ErrTooManyUploadSessions, "too many open upload sessions")
+		return
+	}
+
 	// Both limits are checked before a single byte moves. The quota is
 	// re-checked at commit, which is where correctness lives — this is the
 	// early, honest "no" that saves the client from pushing a whole file
 	// across the wire and the server from parking it on disk until the
-	// session expires. Deliberately a check, not a reservation: overlapping
-	// sessions may still overbook, and the commit-time check catches that.
-	if err := h.quota.CheckHeadroom(r.Context(), claims.UserID, req.TotalSize); err != nil {
+	// session expires. Sizes already promised by the user's open sessions
+	// count against the headroom; the commit-time check stays authoritative.
+	if err := h.quota.CheckHeadroom(r.Context(), claims.UserID, req.TotalSize+openBytes); err != nil {
 		writeError(w, http.StatusInsufficientStorage, ErrQuotaExceeded, "storage quota exceeded")
 		return
 	}

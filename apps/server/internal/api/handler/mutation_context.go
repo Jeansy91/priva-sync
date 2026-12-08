@@ -89,6 +89,9 @@ func resolveSubPath(w http.ResponseWriter, basePath, sub, invalidCode string) (s
 	return cleanPath, true
 }
 
+// ErrDestinationInsideSource: a move/copy target below its own source.
+const ErrDestinationInsideSource = "DESTINATION_INSIDE_SOURCE"
+
 // decodeMoveRequest parses the {op,from,to} body, resolves both paths under
 // base through the same escape guard as resolveSubPath, and rejects a
 // same-path move — the prolog shared by the own-root and mount move handlers
@@ -115,6 +118,10 @@ func decodeMoveRequest(w http.ResponseWriter, r *http.Request, base string) (op,
 	}
 	if fromPath == toPath {
 		writeError(w, http.StatusBadRequest, ErrSamePath, "from and to paths are identical")
+		return "", "", "", false
+	}
+	if strings.HasPrefix(toPath, strings.TrimSuffix(fromPath, "/")+"/") {
+		writeError(w, http.StatusBadRequest, ErrDestinationInsideSource, "destination lies inside the source")
 		return "", "", "", false
 	}
 	return req.Op, fromPath, toPath, true

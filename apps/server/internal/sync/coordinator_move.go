@@ -49,6 +49,10 @@ type MoveResult struct {
 //
 // repository.ErrNotFound is returned verbatim when the source row is gone.
 func (c *Impl) MoveFile(ctx context.Context, cmd MoveCmd) (MoveResult, error) {
+	if insideOrSame(cmd.From, cmd.To) {
+		return MoveResult{}, ErrDestinationInsideSource
+	}
+
 	// Phase 1 — Authorize.
 	root, err := c.syncRoots.GetSyncRoot(ctx, cmd.SyncRootID, cmd.UserID)
 	if err != nil {
