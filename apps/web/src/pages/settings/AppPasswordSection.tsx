@@ -5,6 +5,7 @@ import { HardDrive, Loader2, Plus, Trash2 } from 'lucide-react'
 import { apiClient } from '../../store/auth'
 import type { AppPasswordInfo } from '@privasync/api-client'
 import { Alert, SectionCard } from './SettingsPrimitives'
+import { usePasswordPrompt, reauthErrorMessage } from './PasswordPrompt'
 
 /**
  * App-password management. These are the WebDAV credentials: the account
@@ -18,6 +19,7 @@ import { Alert, SectionCard } from './SettingsPrimitives'
  */
 export function AppPasswordSection() {
   const { t } = useTranslation()
+  const { ask: askPassword, dialog: passwordDialog } = usePasswordPrompt()
   const [entries, setEntries] = useState<AppPasswordInfo[] | null>(null)
   const [status, setStatus] = useState<{ type: 'success' | 'error'; msg: string } | null>(null)
   const [step, setStep] = useState<'idle' | 'name' | 'created'>('idle')
@@ -43,16 +45,18 @@ export function AppPasswordSection() {
   const handleCreate = async () => {
     const label = name.trim()
     if (!label) return
-    setBusy(true)
     setStatus(null)
+    const password = await askPassword()
+    if (password === null) return
+    setBusy(true)
     try {
-      const created = await apiClient.auth.createAppPassword(label)
+      const created = await apiClient.auth.createAppPassword(label, password)
       setSecret(created.secret)
       setStep('created')
       setName('')
       await load()
     } catch (err: unknown) {
-      setStatus({ type: 'error', msg: errorMessage(err, t('settings.appPassword.createError')) })
+      setStatus({ type: 'error', msg: reauthErrorMessage(err, t, t('settings.appPassword.createError')) })
     } finally {
       setBusy(false)
     }
@@ -78,6 +82,7 @@ export function AppPasswordSection() {
       description={t('settings.appPassword.description')}
       icon={<HardDrive className="h-4 w-4 text-muted-foreground" />}
     >
+      {passwordDialog}
       {status && <Alert type={status.type} message={status.msg} />}
 
       {entries && entries.length > 0 && (

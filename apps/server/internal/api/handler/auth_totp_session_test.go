@@ -53,7 +53,7 @@ func TestSetupTOTP_ReturnsSecretAndURL(t *testing.T) {
 	h := NewAuthHandler(env.users, audits, env.storage, nil, authCfg(), "http://localhost", "PrivaSync")
 	claims := createTestUser(t, env)
 
-	r := reqWithClaims("POST", "/auth/totp/setup", nil, claims)
+	r := reqWithClaims("POST", "/auth/totp/setup", pwReader(), claims)
 	w := httptest.NewRecorder()
 	h.SetupTOTP(w, r)
 
@@ -82,7 +82,7 @@ func TestSetupTOTP_ReturnsSecretAndURL(t *testing.T) {
 
 func setupTOTPFor(t *testing.T, h *AuthHandler, env *testEnv, claims *auth.Claims) string {
 	t.Helper()
-	r := reqWithClaims("POST", "/auth/totp/setup", nil, claims)
+	r := reqWithClaims("POST", "/auth/totp/setup", pwReader(), claims)
 	w := httptest.NewRecorder()
 	h.SetupTOTP(w, r)
 	if w.Code != 200 {
@@ -193,7 +193,7 @@ func TestRegenerateBackupCodes_ReplacesExisting(t *testing.T) {
 	claims := createTestUser(t, env)
 	confirmTOTPFor(t, h, env, claims)
 
-	r := reqWithClaims("POST", "/auth/totp/backup-codes/regenerate", nil, claims)
+	r := reqWithClaims("POST", "/auth/totp/backup-codes/regenerate", pwReader(), claims)
 	w := httptest.NewRecorder()
 	h.RegenerateBackupCodes(w, r)
 
@@ -215,7 +215,7 @@ func TestRegenerateBackupCodes_TOTPNotEnabledRejected(t *testing.T) {
 	h := NewAuthHandler(env.users, audits, env.storage, nil, authCfg(), "http://localhost", "PrivaSync")
 	claims := createTestUser(t, env)
 
-	r := reqWithClaims("POST", "/auth/totp/backup-codes/regenerate", nil, claims)
+	r := reqWithClaims("POST", "/auth/totp/backup-codes/regenerate", pwReader(), claims)
 	w := httptest.NewRecorder()
 	h.RegenerateBackupCodes(w, r)
 
@@ -255,7 +255,7 @@ func TestDisableTOTP_ClearsSecretAndFlag(t *testing.T) {
 	claims := createTestUser(t, env)
 	confirmTOTPFor(t, h, env, claims)
 
-	r := reqWithClaims("DELETE", "/auth/totp", nil, claims)
+	r := reqWithClaims("DELETE", "/auth/totp", pwReader(), claims)
 	w := httptest.NewRecorder()
 	h.DisableTOTP(w, r)
 

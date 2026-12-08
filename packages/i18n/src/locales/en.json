@@ -54,6 +54,13 @@
     }
   },
   "settings": {
+    "reauth": {
+      "title": "Confirm your password",
+      "description": "Enter your current password to continue.",
+      "label": "Current password",
+      "confirm": "Confirm",
+      "wrong": "Current password is incorrect."
+    },
     "title": "Settings",
     "subtitle": "Manage your account and security settings.",
     "language": "Language",
@@ -922,6 +929,7 @@
     "INVALID_SETUP_TOKEN": "Invalid setup token.",
     "SETUP_ALREADY_COMPLETE": "Setup already complete.",
     "TOTP_NOT_ENABLED": "Two-factor authentication not enabled.",
+    "TOTP_ALREADY_ENABLED": "Two-factor authentication is already enabled.",
     "TOTP_NOT_SET_UP": "TOTP not set up.",
     "INVALID_TOTP_CODE": "Invalid TOTP code.",
     "INVALID_BACKUP_CODE": "Invalid backup code.",

@@ -54,6 +54,13 @@
     }
   },
   "settings": {
+    "reauth": {
+      "title": "Passwort bestätigen",
+      "description": "Gib dein aktuelles Passwort ein, um fortzufahren.",
+      "label": "Aktuelles Passwort",
+      "confirm": "Bestätigen",
+      "wrong": "Aktuelles Passwort ist falsch."
+    },
     "title": "Einstellungen",
     "subtitle": "Verwalte dein Konto und deine Sicherheitseinstellungen.",
     "language": "Sprache",
@@ -922,6 +929,7 @@
     "INVALID_SETUP_TOKEN": "Setup-Token ungültig.",
     "SETUP_ALREADY_COMPLETE": "Einrichtung bereits abgeschlossen.",
     "TOTP_NOT_ENABLED": "Zwei-Faktor-Authentifizierung nicht aktiv.",
+    "TOTP_ALREADY_ENABLED": "Zwei-Faktor-Authentifizierung ist bereits aktiv.",
     "TOTP_NOT_SET_UP": "TOTP nicht eingerichtet.",
     "INVALID_TOTP_CODE": "TOTP-Code ungültig.",
     "INVALID_BACKUP_CODE": "Backup-Code ungültig.",

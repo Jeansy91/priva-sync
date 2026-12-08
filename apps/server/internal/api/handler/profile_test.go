@@ -74,7 +74,7 @@ func TestRequestEmailChange_Success(t *testing.T) {
 	h, env := newAuthTestEnv(t)
 	claims := createTestUser(t, env)
 
-	body := bytes.NewBufferString(`{"new_email":"new+addr@test.local"}`)
+	body := bytes.NewBufferString(`{"new_email":"new+addr@test.local","current_password":"`+testPassword+`"}`)
 	r := reqWithClaims("POST", "/auth/profile/email-change", body, claims)
 	w := httptest.NewRecorder()
 	h.RequestEmailChange(w, r)
@@ -103,7 +103,7 @@ func TestRequestEmailChange_Conflict(t *testing.T) {
 	c2 := createTestUser(t, env)
 	other, _ := env.users.FindByID(context.Background(), c2.UserID)
 
-	body := bytes.NewBufferString(`{"new_email":"` + other.Email + `"}`)
+	body := bytes.NewBufferString(`{"new_email":"` + other.Email + `","current_password":"` + testPassword + `"}`)
 	r := reqWithClaims("POST", "/auth/profile/email-change", body, c1)
 	w := httptest.NewRecorder()
 	h.RequestEmailChange(w, r)

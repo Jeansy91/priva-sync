@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 
@@ -79,9 +80,19 @@ func (h *AuthHandler) userCredentials(ctx context.Context, userID uuid.UUID) ([]
 // POST /api/v1/auth/passkey/register/begin (protected)
 func (h *AuthHandler) RegisterPasskeyBegin(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, ErrInvalidBody, "invalid request body")
+		return
+	}
 	user, err := h.users.FindByID(r.Context(), claims.UserID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, ErrUserNotFound, "user not found")
+		return
+	}
+	if !requireCurrentPassword(w, user, req.CurrentPassword) {
 		return
 	}
 
@@ -174,7 +185,7 @@ func (h *AuthHandler) RegisterPasskeyFinish(w http.ResponseWriter, r *http.Reque
 
 // POST /api/v1/auth/passkey/login/begin (public)
 func (h *AuthHandler) PasskeyLoginBegin(w http.ResponseWriter, r *http.Request) {
-	assertion, session, err := h.webAuthn.BeginDiscoverableLogin()
+	assertion, session, err := h.webAuthn.BeginDiscoverableLogin(webauthn.WithUserVerification(protocol.VerificationRequired))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
@@ -245,6 +256,13 @@ func (h *AuthHandler) PasskeyLoginFinish(w http.ResponseWriter, r *http.Request)
 
 	if !matchedUser.IsActive {
 		writeError(w, http.StatusForbidden, ErrAccountDisabled, "account disabled")
+		return
+	}
+
+	// A non-increasing sign counter means the credential may have been cloned.
+	if credential.Authenticator.CloneWarning {
+		_ = h.audits.Log(r.Context(), audit.FromRequest(r, &matchedUser.ID, audit.EventLoginFail, map[string]any{"reason": "passkey_clone_warning"}))
+		writeError(w, http.StatusUnauthorized, ErrPasskeyVerificationFailed, "passkey verification failed")
 		return
 	}
 

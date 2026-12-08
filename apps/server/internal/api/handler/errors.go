@@ -28,11 +28,12 @@ const (
 	ErrSetupAlreadyComplete = "SETUP_ALREADY_COMPLETE"
 
 	// 2FA
-	ErrTotpNotEnabled    = "TOTP_NOT_ENABLED"
-	ErrTotpNotSetUp      = "TOTP_NOT_SET_UP"
-	ErrInvalidTotpCode   = "INVALID_TOTP_CODE"
-	ErrInvalidBackupCode = "INVALID_BACKUP_CODE"
-	ErrTotpCodeRequired  = "TOTP_OR_BACKUP_REQUIRED"
+	ErrTotpNotEnabled     = "TOTP_NOT_ENABLED"
+	ErrTotpAlreadyEnabled = "TOTP_ALREADY_ENABLED"
+	ErrTotpNotSetUp       = "TOTP_NOT_SET_UP"
+	ErrInvalidTotpCode    = "INVALID_TOTP_CODE"
+	ErrInvalidBackupCode  = "INVALID_BACKUP_CODE"
+	ErrTotpCodeRequired   = "TOTP_OR_BACKUP_REQUIRED"
 
 	// App passwords (WebDAV credentials)
 	ErrInvalidAppPasswordName = "APP_PASSWORD_NAME_INVALID" //#nosec G101 -- stable error-code string, not a credential

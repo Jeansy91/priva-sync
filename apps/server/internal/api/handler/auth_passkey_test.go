@@ -43,7 +43,7 @@ func TestRegisterPasskeyBegin_ReturnsChallengeAndOptions(t *testing.T) {
 	authH, _, env := newPasskeyTestEnv(t)
 	claims := createTestUser(t, env)
 
-	r := reqWithClaims(http.MethodPost, "/api/v1/auth/passkey/register/begin", nil, claims)
+	r := reqWithClaims(http.MethodPost, "/api/v1/auth/passkey/register/begin", pwReader(), claims)
 	w := httptest.NewRecorder()
 	authH.RegisterPasskeyBegin(w, r)
 
@@ -85,7 +85,7 @@ func TestRegisterPasskeyFinish_ChallengeForDifferentUser(t *testing.T) {
 	claimsA := createTestUser(t, env)
 	claimsB := createTestUser(t, env)
 
-	beginReq := reqWithClaims(http.MethodPost, "/api/v1/auth/passkey/register/begin", nil, claimsA)
+	beginReq := reqWithClaims(http.MethodPost, "/api/v1/auth/passkey/register/begin", pwReader(), claimsA)
 	beginW := httptest.NewRecorder()
 	authH.RegisterPasskeyBegin(beginW, beginReq)
 	var begun struct {
@@ -110,7 +110,7 @@ func TestRegisterPasskeyFinish_MalformedCredential(t *testing.T) {
 	authH, _, env := newPasskeyTestEnv(t)
 	claims := createTestUser(t, env)
 
-	beginReq := reqWithClaims(http.MethodPost, "/api/v1/auth/passkey/register/begin", nil, claims)
+	beginReq := reqWithClaims(http.MethodPost, "/api/v1/auth/passkey/register/begin", pwReader(), claims)
 	beginW := httptest.NewRecorder()
 	authH.RegisterPasskeyBegin(beginW, beginReq)
 	var begun struct {

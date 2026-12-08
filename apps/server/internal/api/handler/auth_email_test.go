@@ -44,7 +44,7 @@ func TestRequestEmailChange_RejectsTakenEmail(t *testing.T) {
 	taken := "taken_" + uniqueSuffix() + "@t.local"
 	seedUser(t, env, "other_"+uniqueSuffix(), taken)
 
-	w := postEmail(h.RequestEmailChange, claims, `{"new_email":"`+taken+`"}`)
+	w := postEmail(h.RequestEmailChange, claims, `{"new_email":"`+taken+`","current_password":"`+testPassword+`"}`)
 	if w.Code != http.StatusConflict {
 		t.Fatalf("status = %d, want 409; body=%s", w.Code, w.Body.String())
 	}
@@ -54,7 +54,7 @@ func TestRequestEmailChange_RejectsTakenEmail(t *testing.T) {
 func TestRequestEmailChange_Succeeds(t *testing.T) {
 	h, env := newPasswordResetEnv(t)
 	claims := createTestUser(t, env)
-	w := postEmail(h.RequestEmailChange, claims, `{"new_email":"fresh_`+uniqueSuffix()+`@t.local"}`)
+	w := postEmail(h.RequestEmailChange, claims, `{"new_email":"fresh_`+uniqueSuffix()+`@t.local","current_password":"`+testPassword+`"}`)
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("status = %d, want 202; body=%s", w.Code, w.Body.String())
 	}
