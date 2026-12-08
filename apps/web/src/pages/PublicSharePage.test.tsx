@@ -29,8 +29,8 @@ describe('PublicSharePage', () => {
       is_file: false,
       can_write: false,
       entries: [
-        { name: 'a.txt', path: '/folder/a.txt', is_dir: false, size: 5, mtime: new Date().toISOString() },
-        { name: 'sub',   path: '/folder/sub',   is_dir: true,  size: 0, mtime: new Date().toISOString() },
+        { name: 'a.txt', path: '/a.txt', is_dir: false, size: 5, mtime: new Date().toISOString() },
+        { name: 'sub',   path: '/sub',   is_dir: true,  size: 0, mtime: new Date().toISOString() },
       ],
     })
 
@@ -47,10 +47,10 @@ describe('PublicSharePage', () => {
       is_file: false,
       can_write: false,
       entries: [
-        { name: 'b.txt', path: '/folder/b.txt', is_dir: false, size: 1, mtime: new Date().toISOString() },
-        { name: 'zeta',  path: '/folder/zeta',  is_dir: true,  size: 0, mtime: new Date().toISOString() },
-        { name: 'a.txt', path: '/folder/a.txt', is_dir: false, size: 1, mtime: new Date().toISOString() },
-        { name: 'Alpha', path: '/folder/Alpha', is_dir: true,  size: 0, mtime: new Date().toISOString() },
+        { name: 'b.txt', path: '/b.txt', is_dir: false, size: 1, mtime: new Date().toISOString() },
+        { name: 'zeta',  path: '/zeta',  is_dir: true,  size: 0, mtime: new Date().toISOString() },
+        { name: 'a.txt', path: '/a.txt', is_dir: false, size: 1, mtime: new Date().toISOString() },
+        { name: 'Alpha', path: '/Alpha', is_dir: true,  size: 0, mtime: new Date().toISOString() },
       ],
     })
 
@@ -71,7 +71,7 @@ describe('PublicSharePage', () => {
       is_file: false,
       can_write: false,
       entries: [
-        { name: 'sub', path: '/folder/sub', is_dir: true, size: 0, mtime: new Date().toISOString() },
+        { name: 'sub', path: '/sub', is_dir: true, size: 0, mtime: new Date().toISOString() },
       ],
     })
 
@@ -81,7 +81,7 @@ describe('PublicSharePage', () => {
     expect(all.getAttribute('href')).toMatch(/\/api\/v1\/public\/shares\/tok-3\/download$/)
 
     const folderDl = (await findAllByRole('link', { name: /Ordner herunterladen/i }))[0]
-    expect(folderDl.getAttribute('href')).toContain('sub=sub')
+    expect(folderDl.getAttribute('href')).toContain('sub=%2Fsub')
   })
 
   it('zeigt Download-Button fuer Datei-Share', async () => {
@@ -105,14 +105,14 @@ describe('PublicSharePage', () => {
   it('nutzt den Namen als Titel und zeigt Anzahl und Ablauf-Badge', async () => {
     vi.spyOn(apiClient.shares, 'publicEntries').mockResolvedValue({
       share_type: 'public',
-      path: '/home/owner/Urlaub',
+      path: '/',
       name: 'Urlaub',
       expires_at: '2030-03-15T12:00:00Z',
       is_file: false,
       can_write: false,
       entries: [
-        { name: 'a.txt', path: '/home/owner/Urlaub/a.txt', is_dir: false, size: 5, mtime: new Date().toISOString() },
-        { name: 'b.txt', path: '/home/owner/Urlaub/b.txt', is_dir: false, size: 5, mtime: new Date().toISOString() },
+        { name: 'a.txt', path: '/a.txt', is_dir: false, size: 5, mtime: new Date().toISOString() },
+        { name: 'b.txt', path: '/b.txt', is_dir: false, size: 5, mtime: new Date().toISOString() },
       ],
     })
 
@@ -141,8 +141,8 @@ describe('PublicSharePage', () => {
       entries: entries.map((e) => ({ ...e, path: `${path}/${e.name}`, size: 0, mtime: new Date().toISOString() })),
     })
     const spy = vi.spyOn(apiClient.shares, 'publicEntries').mockImplementation(async (_t, sub) => {
-      if (sub === 'Fotos') return mk('/secret/owner/Urlaub/Fotos', [{ name: 'x.jpg', is_dir: false }])
-      return mk('/secret/owner/Urlaub', [{ name: 'Fotos', is_dir: true }])
+      if (sub === 'Fotos') return mk('/Fotos', [{ name: 'x.jpg', is_dir: false }])
+      return mk('/', [{ name: 'Fotos', is_dir: true }])
     })
 
     const { findByRole, container, getByRole } = renderAt('/s/tok-bc')
@@ -161,7 +161,7 @@ describe('PublicSharePage', () => {
   describe('Passwortschutz', () => {
     const view = {
       share_type: 'public' as const, path: '/folder', name: 'folder', is_file: false, can_write: false,
-      entries: [{ name: 'a.txt', path: '/folder/a.txt', is_dir: false, size: 5, mtime: new Date().toISOString() }],
+      entries: [{ name: 'a.txt', path: '/a.txt', is_dir: false, size: 5, mtime: new Date().toISOString() }],
     }
 
     it('zeigt das Passwortformular, entsperrt und lädt neu', async () => {

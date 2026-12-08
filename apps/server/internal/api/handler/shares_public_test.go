@@ -81,8 +81,8 @@ func TestPublicShareEntries_DirReturnsChildren(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if got.Path != "/folder" {
-		t.Errorf("path=%q want /folder", got.Path)
+	if got.Path != "/" {
+		t.Errorf("path=%q want share-relative /", got.Path)
 	}
 	if got.IsFile {
 		t.Errorf("is_file=true, want false for dir share")
@@ -93,6 +93,28 @@ func TestPublicShareEntries_DirReturnsChildren(t *testing.T) {
 	}
 	if !names["a.txt"] || !names["b.txt"] {
 		t.Errorf("missing entries: got %+v", got.Entries)
+	}
+}
+
+func TestPublicShare_ResponsesHideInternalPathsAndIDs(t *testing.T) {
+	env := newTestEnv(t)
+	claims := createTestUser(t, env)
+	token := publicShareTokenForDir(t, env, claims)
+
+	for name, h := range map[string]func(http.ResponseWriter, *http.Request){
+		"info": env.shareH.PublicShare, "entries": env.shareH.PublicShareEntries,
+	} {
+		r := httptest.NewRequest("GET", "/public/shares/"+token, nil)
+		r = withURLParams(r, "token", token)
+		w := httptest.NewRecorder()
+		h(w, r)
+		if w.Code != 200 {
+			t.Fatalf("%s: status=%d body=%s", name, w.Code, w.Body.String())
+		}
+		body := w.Body.String()
+		if strings.Contains(body, "sync_root_id") || strings.Contains(body, "target_user_id") || strings.Contains(body, "/folder") {
+			t.Errorf("%s leaks internal data: %s", name, body)
+		}
 	}
 }
 

@@ -380,8 +380,18 @@ export interface UserSummary {
   username: string
 }
 
+/** Slim anonymous share lookup (GET /public/shares/{token}). */
+export interface PublicShareInfo {
+  share_type:        'public' | 'user'
+  name:              string
+  can_write:         boolean
+  expires_at?:       string | null
+  password_protected: boolean
+}
+
 export interface PublicShareEntry {
   name:   string
+  /** Path relative to the share root, with leading slash. */
   path:   string
   is_dir: boolean
   size:   number
@@ -390,6 +400,7 @@ export interface PublicShareEntry {
 
 export interface PublicShareView {
   share_type: 'public' | 'user'
+  /** Current directory relative to the share root ("/" for the root). */
   path:       string
   /** Basename of the shared item; empty for the root (use a generic title). */
   name:       string
