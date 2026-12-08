@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -63,6 +64,44 @@ func TestListArchive_ListsEntries(t *testing.T) {
 	got := strings.Join(names, ",")
 	if !strings.Contains(got, "a/c.txt") || !strings.Contains(got, "b.txt") {
 		t.Fatalf("entries = %q, want a/c.txt and b.txt", got)
+	}
+}
+
+func TestListArchive_LargeArchiveListsAllEntries(t *testing.T) {
+	env := newTestEnv(t)
+	alice := makeUser(t, env, "alice_listarch_big")
+	root := createTestSyncRoot(t, env, alice.UserID, "root_listarch_big")
+
+	const n = 2000
+	names := make([]string, n)
+	for i := range names {
+		names[i] = "dir/file_" + strconv.Itoa(i) + ".txt"
+	}
+	uploadHelper(t, env, alice.Claims, root, "/big.zip", zipBytes(t, names...), nil)
+
+	r := reqWithClaims(http.MethodGet,
+		"/api/v1/sync-roots/"+root.ID.String()+"/files/archive?path=/big.zip", nil, alice.Claims)
+	r = withURLParams(r, "rootID", root.ID.String())
+	w := httptest.NewRecorder()
+	env.handler.ListArchive(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d body=%s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Entries []struct {
+			Name string `json:"name"`
+			Size int64  `json:"size"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Entries) != n {
+		t.Fatalf("entries = %d, want %d", len(resp.Entries), n)
+	}
+	if resp.Entries[n-1].Size != 1 {
+		t.Fatalf("last entry size = %d, want 1", resp.Entries[n-1].Size)
 	}
 }
 
