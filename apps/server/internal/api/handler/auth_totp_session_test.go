@@ -172,7 +172,8 @@ func TestConfirmTOTP_NotSetUpRejected(t *testing.T) {
 func confirmTOTPFor(t *testing.T, h *AuthHandler, env *testEnv, claims *auth.Claims) {
 	t.Helper()
 	secret := setupTOTPFor(t, h, env, claims)
-	code, err := totp.GenerateCode(secret, time.Now())
+	// Previous step, so the current step's code stays unused for a login.
+	code, err := totp.GenerateCode(secret, time.Now().Add(-30*time.Second))
 	if err != nil {
 		t.Fatalf("GenerateCode: %v", err)
 	}

@@ -34,6 +34,7 @@ type authUserStore interface {
 	RecordLoginAttempt(ctx context.Context, username, ip string, succeeded bool) error
 	CountFailedAttempts(ctx context.Context, username string, window time.Duration) (int, error)
 	UpdateTOTP(ctx context.Context, userID uuid.UUID, secret *string, enabled bool) error
+	ClaimTOTPStep(ctx context.Context, userID uuid.UUID, step int64) (bool, error)
 	UpdateUsername(ctx context.Context, userID uuid.UUID, username string) error
 	UpdateEmail(ctx context.Context, userID uuid.UUID, email string) error
 	UpdatePassword(ctx context.Context, userID uuid.UUID, hash string) error

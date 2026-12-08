@@ -64,7 +64,16 @@ func (h *AuthHandler) ConfirmTOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !auth.ValidateTOTPCode(*user.TOTPSecret, req.Code) {
+	step, valid := auth.ValidateTOTPStep(*user.TOTPSecret, req.Code)
+	if valid {
+		fresh, cerr := h.users.ClaimTOTPStep(r.Context(), user.ID, step)
+		if cerr != nil {
+			writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+			return
+		}
+		valid = fresh
+	}
+	if !valid {
 		writeError(w, http.StatusUnauthorized, ErrInvalidTotpCode, "invalid totp code")
 		return
 	}

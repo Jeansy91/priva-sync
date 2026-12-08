@@ -72,6 +72,9 @@ func (f fakeAuthUsers) CountFailedAttempts(context.Context, string, time.Duratio
 func (f fakeAuthUsers) UpdateTOTP(context.Context, uuid.UUID, *string, bool) error {
 	return f.errOn["UpdateTOTP"]
 }
+func (f fakeAuthUsers) ClaimTOTPStep(context.Context, uuid.UUID, int64) (bool, error) {
+	return true, f.errOn["ClaimTOTPStep"]
+}
 func (f fakeAuthUsers) UpdateUsername(context.Context, uuid.UUID, string) error {
 	return f.errOn["UpdateUsername"]
 }
