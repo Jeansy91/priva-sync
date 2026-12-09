@@ -12,8 +12,9 @@ import (
 )
 
 var testOfficeCfg = officedoc.Config{
-	URL:       "https://docserver.test",
-	JWTSecret: "shared-secret-for-integration-tests",
+	URL:            "https://docserver.test",
+	JWTSecret:      "shared-secret-for-integration-tests",
+	CallbackSecret: "callback-secret-for-integration-tests",
 }
 
 func decodeOfficeConfig(t *testing.T, body []byte) officeConfigResponse {

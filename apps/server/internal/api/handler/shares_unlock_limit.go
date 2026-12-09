@@ -16,44 +16,58 @@ type unlockFailure struct {
 	start time.Time
 }
 
-// unlockLimiter counts failed password attempts per share token, independent
-// of the client address. The zero value is ready to use. Successful unlocks do
-// not reset the counter, so a guess sequence cannot be stretched indefinitely.
+// unlockLimiter counts password attempts per share (not per token: a share's
+// read and write link guard the same password). The zero value is ready to use.
+//
+// An attempt is reserved *before* the expensive password check and handed back
+// when the password turns out right, so parallel requests cannot all pass a
+// "not blocked yet" check and verify more guesses than the limit allows -- the
+// check and the count are one atomic step. A correct unlock leaves the counter
+// where it was, so a guess sequence cannot be stretched by interleaving
+// successes, and legitimate visitors do not burn the budget.
 type unlockLimiter struct {
 	mu      sync.Mutex
 	entries map[string]*unlockFailure
 }
 
-// blocked reports whether the token has used up its failures in the window.
-func (l *unlockLimiter) blocked(token string, now time.Time) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	e, ok := l.entries[token]
-	if !ok {
-		return false
-	}
-	if now.Sub(e.start) >= unlockFailWindow {
-		delete(l.entries, token)
-		return false
-	}
-	return e.count >= unlockMaxFailures
-}
-
-// fail records one wrong password for the token.
-func (l *unlockLimiter) fail(token string, now time.Time) {
+// reserve takes one attempt for key. It reports false, taking nothing, when the
+// window's budget is spent.
+func (l *unlockLimiter) reserve(key string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.entries == nil {
 		l.entries = make(map[string]*unlockFailure)
 	}
-	if e, ok := l.entries[token]; ok && now.Sub(e.start) < unlockFailWindow {
-		e.count++
+	e, ok := l.entries[key]
+	if ok && now.Sub(e.start) >= unlockFailWindow {
+		delete(l.entries, key)
+		ok = false
+	}
+	if !ok {
+		if len(l.entries) >= unlockMaxTracked {
+			l.evictLocked(now)
+		}
+		l.entries[key] = &unlockFailure{count: 1, start: now}
+		return true
+	}
+	if e.count >= unlockMaxFailures {
+		return false
+	}
+	e.count++
+	return true
+}
+
+// release hands back an attempt reserved for a correct password.
+func (l *unlockLimiter) release(key string, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e, ok := l.entries[key]
+	if !ok {
 		return
 	}
-	if len(l.entries) >= unlockMaxTracked {
-		l.evictLocked(now)
+	if e.count--; e.count <= 0 || now.Sub(e.start) >= unlockFailWindow {
+		delete(l.entries, key)
 	}
-	l.entries[token] = &unlockFailure{count: 1, start: now}
 }
 
 // evictLocked drops expired entries; if the map is still full, the oldest one.

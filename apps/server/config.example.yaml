@@ -58,4 +58,5 @@ smtp:
 # wenn der Document-Server auf derselben Maschine laeuft.
 # document_server:
 #   url:        "https://office.example.com"
+#   # mindestens 32 Zeichen, z. B. `openssl rand -hex 32`
 #   jwt_secret: "CHANGE_ME_shared_secret_configured_in_the_document_server"

@@ -6,13 +6,17 @@
 // This is deliberately a separate signing scheme from apps/server/internal/auth:
 // the config-JWT is verified by the document server itself, using a secret
 // shared only between this server and the document server — never the app's
-// session JWTSecret. The callback token (CallbackClaims) reuses the same
-// secret but is never sent to nor verified by the document server itself —
-// it is opaque to it, only ever parsed by this server when the save-callback
-// arrives (ADR-0033).
+// session JWTSecret. The callback token (CallbackClaims) is signed with a key
+// of its own that only this server knows (derived from the auth secret, see
+// DeriveCallbackSecret): it is never sent to nor verified by the document
+// server — it is opaque to it, only ever parsed by this server when the
+// save-callback arrives (ADR-0033). A compromised document server therefore
+// cannot mint callback tokens.
 package officedoc
 
 import (
+	"crypto/hkdf"
+	"crypto/sha256"
 	"fmt"
 	"strings"
 	"time"
@@ -24,8 +28,33 @@ import (
 // the feature is off; a half-set config is rejected at startup by
 // config.validate, so handlers only ever see "both set" or "both empty".
 type Config struct {
-	URL       string
+	URL string
+	// JWTSecret is shared with the document server. It signs the editor config
+	// and nothing else: whoever holds it (the document server) must not be able
+	// to forge anything PrivaSync itself trusts.
 	JWTSecret string
+	// CallbackSecret signs the save-back callback token. Only this server
+	// knows it (see DeriveCallbackSecret); the document server just echoes the
+	// opaque URL. Empty means saving back is off and documents open view-only.
+	CallbackSecret string
+}
+
+// callbackSecretContext binds the derived key to its one purpose.
+const callbackSecretContext = "privasync/office-callback-token/v1"
+
+// DeriveCallbackSecret derives the callback-token key from the server's own
+// auth secret with HKDF-SHA256 and a purpose-specific context, so it differs
+// from every other key and never leaves the server. Returns "" for an empty
+// input.
+func DeriveCallbackSecret(authSecret string) string {
+	if authSecret == "" {
+		return ""
+	}
+	key, err := hkdf.Key(sha256.New, []byte(authSecret), nil, callbackSecretContext, 32)
+	if err != nil {
+		return ""
+	}
+	return string(key)
 }
 
 // Enabled reports whether the document server is configured.
@@ -258,8 +287,12 @@ type CallbackClaims struct {
 	BaseVersion int64
 }
 
-// SignCallbackToken signs c into a compact JWT (HS256, cfg.JWTSecret).
+// SignCallbackToken signs c into a compact JWT (HS256) with the callback key
+// (Config.CallbackSecret) -- never the secret shared with the document server.
 func SignCallbackToken(secret string, c CallbackClaims) (string, error) {
+	if secret == "" {
+		return "", fmt.Errorf("signing office callback token: no callback secret configured")
+	}
 	claims := jwt.MapClaims{
 		"owner_id":     c.OwnerID,
 		"root_id":      c.RootID,
@@ -283,6 +316,9 @@ func SignCallbackToken(secret string, c CallbackClaims) (string, error) {
 // token, or one missing a required claim.
 func ParseCallbackToken(secret, tokenStr string) (CallbackClaims, error) {
 	var out CallbackClaims
+	if secret == "" {
+		return out, fmt.Errorf("invalid office callback token: no callback secret configured")
+	}
 	parsed, err := jwt.Parse(tokenStr, func(t *jwt.Token) (interface{}, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method %v", t.Header["alg"])

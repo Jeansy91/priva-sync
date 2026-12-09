@@ -15,6 +15,13 @@ export function basename(p: string): string {
   return i < 0 ? p : p.slice(i + 1)
 }
 
+// Path shown for a file-mount row. The server reports the mount-relative root
+// ("/") and no longer discloses the giver's folder layout, so the row is named
+// after the mount instead; an older server's absolute path is kept as it is.
+export function mountFileRowPath(m: SharedMount): string {
+  return m.path === '/' ? '/' + m.name : m.path
+}
+
 // Synthesises an initial DetailSelection for a Shared Mount row. Stats
 // arrive lazily via /shared-mounts/{id}/stats — for the first paint we
 // stub size/mtime/etc. so the detail panel renders straight away with
@@ -26,7 +33,7 @@ export function buildMountSelection(m: SharedMount): DetailSelection {
       mount: m,
       file: {
         id:           'mount:' + m.id,
-        path:         m.path,
+        path:         mountFileRowPath(m),
         size:         0,
         mtime:        '',
         content_hash: '',

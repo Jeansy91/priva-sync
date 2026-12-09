@@ -32,8 +32,11 @@ func (h *ShareHandler) ListSharedMounts(w http.ResponseWriter, r *http.Request) 
 		AvatarURL *string   `json:"avatar_url"`
 	}
 	type mountResponse struct {
-		ID        uuid.UUID     `json:"id"`
-		Name      string        `json:"name"`
+		ID   uuid.UUID `json:"id"`
+		Name string    `json:"name"`
+		// Path is the mount-relative root, always "/". It is kept so clients
+		// that decode the field keep working, but the giver's own layout is no
+		// longer disclosed: the recipient sees the display name only.
 		Path      string        `json:"path"`
 		IsFile    bool          `json:"is_file"`
 		CanWrite  bool          `json:"can_write"`
@@ -57,7 +60,7 @@ func (h *ShareHandler) ListSharedMounts(w http.ResponseWriter, r *http.Request) 
 		resp = append(resp, mountResponse{
 			ID:        m.ShareID,
 			Name:      name,
-			Path:      m.Path,
+			Path:      "/",
 			IsFile:    m.IsFile,
 			CanWrite:  m.CanWrite,
 			ExpiresAt: m.ExpiresAt,
@@ -126,7 +129,7 @@ func (h *ShareHandler) ListMountFiles(w http.ResponseWriter, r *http.Request) {
 	for _, e := range entries {
 		resp.Entries = append(resp.Entries, entryResponse{
 			Name:         strings.TrimPrefix(e.Path, prefix),
-			Path:         e.Path,
+			Path:         relativizeToMount(e.Path, share.Path),
 			IsDir:        e.IsDir,
 			ID:           e.ID,
 			Size:         e.Size,

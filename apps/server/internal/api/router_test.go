@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -231,4 +232,31 @@ func TestRouter_TwoFactorEndpointIsRateLimited(t *testing.T) {
 		}
 	}
 	t.Fatalf("12 requests all got through (last status %d), want 429 — /auth/2fa is unmetered", lastCode)
+}
+
+// The anonymous share endpoints are metered per IP: a normal page view stays
+// far below the limit, a scraper or ZIP hammer runs into it.
+func TestRouter_PublicShareEndpointsAreRateLimited(t *testing.T) {
+	h := newTestRouter(t)
+
+	for i, suffix := range []string{"", "/entries", "/download"} {
+		// One bucket per client address, shared by the three routes: a fresh
+		// address per route keeps them independent.
+		addr := "203.0.113." + strconv.Itoa(60+i) + ":40000"
+		sent, limited := 0, false
+		for sent < 200 && !limited {
+			r := httptest.NewRequest(http.MethodGet, "/api/v1/public/shares/does-not-exist"+suffix, nil)
+			r.RemoteAddr = addr
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			sent++
+			limited = w.Code == http.StatusTooManyRequests
+		}
+		if !limited {
+			t.Fatalf("/public/shares/{token}%s: %d requests from one address were never limited", suffix, sent)
+		}
+		if sent < 20 {
+			t.Fatalf("/public/shares/{token}%s: limited after only %d requests, a normal page view must fit", suffix, sent)
+		}
+	}
 }

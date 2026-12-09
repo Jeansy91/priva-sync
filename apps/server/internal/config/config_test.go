@@ -82,6 +82,21 @@ database:
 	}
 }
 
+func TestLoad_ShortDocumentServerSecretRejected(t *testing.T) {
+	path := writeConfigFile(t, `
+auth:
+  jwt_secret: "01234567890123456789012345678901"
+database:
+  url: "postgres://user:pass@localhost:5432/db"
+document_server:
+  url: "https://docserver.example"
+  jwt_secret: "shared-secret"
+`)
+	if _, err := Load(path); err == nil {
+		t.Fatal("Load: want error for document_server.jwt_secret < 32 chars")
+	}
+}
+
 func TestLoad_MissingDatabaseURLRejected(t *testing.T) {
 	path := writeConfigFile(t, `
 auth:
@@ -178,13 +193,13 @@ database:
   url: "postgres://user:pass@localhost:5432/db"
 document_server:
   url: "https://docserver.example"
-  jwt_secret: "shared-secret"
+  jwt_secret: "shared-secret-0123456789abcdef0123456789"
 `)
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.DocumentServer.URL != "https://docserver.example" || cfg.DocumentServer.JWTSecret != "shared-secret" {
+	if cfg.DocumentServer.URL != "https://docserver.example" || cfg.DocumentServer.JWTSecret != "shared-secret-0123456789abcdef0123456789" {
 		t.Fatalf("DocumentServer = %+v, want both fields set", cfg.DocumentServer)
 	}
 }

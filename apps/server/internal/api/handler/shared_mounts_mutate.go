@@ -71,6 +71,16 @@ func (h *ShareHandler) MoveMountFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
+	// The recipient never sees the giver's absolute layout: every path in the
+	// answer is relative to the mount root.
+	if result.File != nil {
+		rel := *result.File
+		rel.Path = relativizeToMount(rel.Path, basePath)
+		result.File = &rel
+	}
+	if result.ConflictPath != "" {
+		result.ConflictPath = relativizeToMount(result.ConflictPath, basePath)
+	}
 	writeMoveResult(w, result, map[string]any{
 		"id":   result.File.ID,
 		"path": result.File.Path,

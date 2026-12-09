@@ -29,6 +29,7 @@ type officeDocGrant struct {
 	RootID    uuid.UUID
 	Path      string
 	ExpiresAt time.Time
+	Mount     mountGrant
 	seq       uint64
 }
 
@@ -39,7 +40,7 @@ var (
 	officeDocTokensMu sync.Mutex
 )
 
-func mintOfficeDocToken(ownerID, rootID uuid.UUID, docPath string) string {
+func mintOfficeDocToken(ownerID, rootID uuid.UUID, docPath string, mount ...mountGrant) string {
 	var b [32]byte
 	_, _ = rand.Read(b[:])
 	token := hex.EncodeToString(b[:])
@@ -58,10 +59,11 @@ func mintOfficeDocToken(ownerID, rootID uuid.UUID, docPath string) string {
 		RootID:    rootID,
 		Path:      docPath,
 		ExpiresAt: now.Add(officeDocTokenTTL),
+		Mount:     firstMount(mount),
 		seq:       tokenSeq.Add(1),
 	}
-	evictOldestForUser(officeDocTokens, ownerID,
-		func(g officeDocGrant) uuid.UUID { return g.OwnerID },
+	evictOldestForUser(officeDocTokens, capOwner(ownerID, firstMount(mount)),
+		func(g officeDocGrant) uuid.UUID { return capOwner(g.OwnerID, g.Mount) },
 		func(g officeDocGrant) uint64 { return g.seq })
 	return token
 }
@@ -93,6 +95,10 @@ func (h *FileHandler) ServeOfficeDocument(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusNotFound, ErrTokenInvalid, "token invalid or expired")
 		return
 	}
+	if !h.mountGrantStillValid(r.Context(), grant.Mount, grant.RootID, grant.Path) {
+		writeError(w, http.StatusNotFound, ErrTokenInvalid, "token invalid or expired")
+		return
+	}
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -118,7 +124,13 @@ type officeConfigResponse struct {
 // against the live grant.
 func buildOfficeConfig(cfg officedoc.Config, baseURL string, ownerID, rootID uuid.UUID, dbFile *model.File, docPath string, requesterID uuid.UUID, editable bool, grantID string) (map[string]any, error) {
 	format, _ := officedoc.TypeForPath(docPath)
-	token := mintOfficeDocToken(ownerID, rootID, docPath)
+	var mount mountGrant
+	if grantID != "" {
+		if gid, err := uuid.Parse(grantID); err == nil {
+			mount = mountGrant{GrantID: gid, RecipientID: requesterID}
+		}
+	}
+	token := mintOfficeDocToken(ownerID, rootID, docPath, mount)
 	docURL := fmt.Sprintf("%s/office/documents/%s", baseURL, token)
 	// Key changes with server_version so the document server's own cache
 	// is invalidated whenever the underlying content changes.
@@ -135,8 +147,10 @@ func buildOfficeConfig(cfg officedoc.Config, baseURL string, ownerID, rootID uui
 	}
 	// A format the document server only converts on open is never saved
 	// back, however much write access the requester has (see officedoc.Type).
-	if editable && format.Editable {
-		callbackToken, err := officedoc.SignCallbackToken(cfg.JWTSecret, officedoc.CallbackClaims{
+	// Without a callback key there is no way to authorise a save-back, so the
+	// document opens view-only rather than signing with a shared secret.
+	if editable && format.Editable && cfg.CallbackSecret != "" {
+		callbackToken, err := officedoc.SignCallbackToken(cfg.CallbackSecret, officedoc.CallbackClaims{
 			OwnerID:     ownerID.String(),
 			RootID:      rootID.String(),
 			Path:        docPath,

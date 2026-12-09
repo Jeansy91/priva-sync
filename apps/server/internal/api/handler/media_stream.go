@@ -25,6 +25,7 @@ type mediaStreamGrant struct {
 	RootID    uuid.UUID
 	Path      string
 	ExpiresAt time.Time
+	Mount     mountGrant
 	seq       uint64
 }
 
@@ -35,7 +36,7 @@ var (
 	mediaStreamTokensMu sync.Mutex
 )
 
-func mintMediaStreamToken(ownerID, rootID uuid.UUID, filePath string) string {
+func mintMediaStreamToken(ownerID, rootID uuid.UUID, filePath string, mount ...mountGrant) string {
 	var b [32]byte
 	_, _ = rand.Read(b[:])
 	token := hex.EncodeToString(b[:])
@@ -54,10 +55,11 @@ func mintMediaStreamToken(ownerID, rootID uuid.UUID, filePath string) string {
 		RootID:    rootID,
 		Path:      filePath,
 		ExpiresAt: now.Add(mediaStreamTokenTTL),
+		Mount:     firstMount(mount),
 		seq:       tokenSeq.Add(1),
 	}
-	evictOldestForUser(mediaStreamTokens, ownerID,
-		func(g mediaStreamGrant) uuid.UUID { return g.OwnerID },
+	evictOldestForUser(mediaStreamTokens, capOwner(ownerID, firstMount(mount)),
+		func(g mediaStreamGrant) uuid.UUID { return capOwner(g.OwnerID, g.Mount) },
 		func(g mediaStreamGrant) uint64 { return g.seq })
 	return token
 }
@@ -129,7 +131,7 @@ func (h *ShareHandler) MintMountMediaStreamToken(w http.ResponseWriter, r *http.
 		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
 		return
 	}
-	token := mintMediaStreamToken(share.UserID, *share.SyncRootID, target)
+	token := mintMediaStreamToken(share.UserID, *share.SyncRootID, target, mountGrantOf(r))
 	writeJSON(w, http.StatusOK, mediaStreamTokenResponse{
 		Token:     token,
 		ExpiresIn: int(mediaStreamTokenTTL.Seconds()),
@@ -149,6 +151,10 @@ func (h *FileHandler) ServeMediaStream(w http.ResponseWriter, r *http.Request) {
 	}
 	grant, ok := lookupMediaStreamToken(token)
 	if !ok {
+		writeError(w, http.StatusNotFound, ErrTokenInvalid, "token invalid or expired")
+		return
+	}
+	if !h.mountGrantStillValid(r.Context(), grant.Mount, grant.RootID, grant.Path) {
 		writeError(w, http.StatusNotFound, ErrTokenInvalid, "token invalid or expired")
 		return
 	}

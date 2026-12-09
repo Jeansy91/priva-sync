@@ -1,5 +1,6 @@
 import type { SyncRoot, SharedMount, PathShareInfo } from '@privasync/api-client'
 import type { DirEntry } from './helpers'
+import { mountFileRowPath } from './filesPagePrefs'
 
 // ADR-0012: Eintraege in der Root-Liste sind ganz normale DirEntries
 // mit optionalem mount?. Eine eigene Mount-Variante gibt es nicht
@@ -63,7 +64,7 @@ export function buildRootSections(
               const stats = fileStats[m.id]
               return {
                 id:           stats?.id ?? 'mount:' + m.id,
-                path:         m.path,
+                path:         mountFileRowPath(m),
                 size:         stats?.size ?? 0,
                 mtime:        stats?.mtime ?? '',
                 content_hash: stats?.content_hash ?? '',
