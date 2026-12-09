@@ -61,6 +61,9 @@ impl LocalDb {
     }
 
     pub fn config_set(&self, key: &str, value: &str) -> Result<()> {
+        if let Some(store) = self.secrets.get().filter(|_| crate::secret_store::is_secret_key(key)) {
+            return if value.is_empty() { store.delete(key) } else { store.set(key, value) };
+        }
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO config (key, value) VALUES (?1, ?2)
@@ -71,6 +74,9 @@ impl LocalDb {
     }
 
     pub fn config_get(&self, key: &str) -> Result<Option<String>> {
+        if let Some(store) = self.secrets.get().filter(|_| crate::secret_store::is_secret_key(key)) {
+            return store.get(key);
+        }
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT value FROM config WHERE key = ?1")?;
         let mut rows = stmt.query(params![key])?;

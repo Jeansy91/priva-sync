@@ -76,6 +76,18 @@ func (r *UploadRepository) CreateSession(ctx context.Context, s *model.UploadSes
 	return &out, nil
 }
 
+// OpenUsage returns how many unexpired, unfinished sessions the user holds and
+// the sum of their declared sizes.
+func (r *UploadRepository) OpenUsage(ctx context.Context, userID uuid.UUID) (count int, bytes int64, err error) {
+	err = r.db.QueryRow(ctx, `
+		SELECT COUNT(*), COALESCE(SUM(total_size), 0)::bigint
+		  FROM upload_sessions
+		 WHERE user_id = $1 AND status IN ($2, $3, $4) AND expires_at > NOW()`,
+		userID, model.UploadSessionOpen, model.UploadSessionQueued, model.UploadSessionRunning,
+	).Scan(&count, &bytes)
+	return count, bytes, err
+}
+
 // GetSession returns a session by ID, scoped to a user.
 func (r *UploadRepository) GetSession(ctx context.Context, sessionID, userID uuid.UUID) (*model.UploadSession, error) {
 	var out model.UploadSession

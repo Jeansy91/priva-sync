@@ -5,6 +5,7 @@ import { apiClient, useAuthStore } from '../../store/auth'
 import { ApiRequestError } from '@privasync/api-client'
 import { EditableField } from './EditableField'
 import { Alert, SectionCard } from './SettingsPrimitives'
+import { usePasswordPrompt } from './PasswordPrompt'
 
 function formatBytes(b: number): string {
   if (b === 0) return '0 B'
@@ -22,6 +23,7 @@ function formatBytes(b: number): string {
  */
 export function ProfileSection() {
   const { t } = useTranslation()
+  const { ask: askPassword, dialog: passwordDialog } = usePasswordPrompt()
   const { user, setUser } = useAuthStore()
   const [editingUsername, setEditingUsername] = useState(false)
   const [usernameDraft, setUsernameDraft] = useState(user?.username ?? '')
@@ -76,16 +78,20 @@ export function ProfileSection() {
       setEmailError(t('settings.profile.emailInvalid'))
       return
     }
-    setBusy(true)
     setEmailError(null)
     setEmailNotice(null)
+    const password = await askPassword()
+    if (password === null) return
+    setBusy(true)
     try {
-      await apiClient.auth.requestEmailChange(next)
+      await apiClient.auth.requestEmailChange(next, password)
       setEmailNotice(t('settings.profile.emailChangeRequested'))
       setEditingEmail(false)
     } catch (e) {
       if (e instanceof ApiRequestError && e.status === 409) {
         setEmailError(t('settings.profile.emailTaken'))
+      } else if (e instanceof ApiRequestError && e.body.code === 'CURRENT_PASSWORD_WRONG') {
+        setEmailError(t('settings.reauth.wrong'))
       } else if (e instanceof ApiRequestError && e.body.code === 'EMAIL_INVALID') {
         setEmailError(t('settings.profile.emailInvalid'))
       } else {
@@ -165,6 +171,7 @@ export function ProfileSection() {
         </div>
       </div>
 
+      {passwordDialog}
       {error && <Alert type="error" message={error} />}
       {success && <Alert type="success" message={success} />}
       {emailError && <Alert type="error" message={emailError} />}

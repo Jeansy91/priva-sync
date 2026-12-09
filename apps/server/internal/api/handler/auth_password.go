@@ -1,22 +1,46 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"time"
 
+	"github.com/google/uuid"
+
 	"privasync/server/internal/api/middleware"
 	"privasync/server/internal/audit"
 	"privasync/server/internal/auth"
 	"privasync/server/internal/mail"
+	"privasync/server/internal/model"
 	"privasync/server/internal/repository"
 )
 
 // passwordResetTokenTTL bounds how long a reset link remains valid. Kept
 // short so a leaked mail is not a long-lived credential.
 const passwordResetTokenTTL = 1 * time.Hour
+
+// requireCurrentPassword re-authenticates the caller for sensitive account
+// actions. It writes a 401 and returns false when the password is missing or
+// wrong, so callers just return.
+func requireCurrentPassword(w http.ResponseWriter, user *model.User, password string) bool {
+	if password == "" || auth.VerifyPassword(password, user.PasswordHash) != nil {
+		writeError(w, http.StatusUnauthorized, ErrCurrentPasswordWrong, "current password is incorrect")
+		return false
+	}
+	return true
+}
+
+// revokeAppPasswords drops every WebDAV credential of the user. A no-op when
+// the app-password store is not wired.
+func (h *AuthHandler) revokeAppPasswords(ctx context.Context, userID uuid.UUID) error {
+	if h.appPasswords == nil {
+		return nil
+	}
+	return h.appPasswords.DeleteAllByUser(ctx, userID)
+}
 
 // PUT /api/v1/auth/password
 func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
@@ -56,6 +80,10 @@ func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.users.UpdatePassword(r.Context(), claims.UserID, newHash); err != nil {
+		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+		return
+	}
+	if err := h.revokeAppPasswords(r.Context(), claims.UserID); err != nil {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
@@ -151,18 +179,15 @@ func (h *AuthHandler) ConfirmPasswordReset(w http.ResponseWriter, r *http.Reques
 
 	// Lookup via sha256-hash of the submitted token. The DB b-tree hit is
 	// effectively constant-time because the hash has a fixed length; any
-	// plaintext-token inequality is hidden before the DB ever sees it.
-	tok, err := h.users.FindPasswordResetToken(r.Context(), req.Token)
+	// plaintext-token inequality is hidden before the DB ever sees it. The
+	// token is consumed atomically, so concurrent confirms cannot both win.
+	tok, err := h.users.ConsumePasswordResetToken(r.Context(), req.Token)
 	if errors.Is(err, repository.ErrNotFound) {
 		writeError(w, http.StatusBadRequest, ErrTokenInvalid, "invalid or expired token")
 		return
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
-		return
-	}
-	if tok.UsedAt != nil || time.Now().After(tok.ExpiresAt) {
-		writeError(w, http.StatusBadRequest, ErrTokenInvalid, "invalid or expired token")
 		return
 	}
 
@@ -181,9 +206,13 @@ func (h *AuthHandler) ConfirmPasswordReset(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
+	if err := h.revokeAppPasswords(r.Context(), user.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+		return
+	}
 	_ = h.audits.Log(r.Context(), audit.FromRequest(r, &user.ID, audit.EventPasswordReset, nil))
-	if err := h.users.MarkPasswordResetTokenUsed(r.Context(), tok.ID); err != nil {
-		slog.Warn("password reset: mark used failed", "token_id", tok.ID, "error", err)
+	if err := h.users.InvalidatePasswordResetTokens(r.Context(), user.ID); err != nil {
+		slog.Warn("password reset: invalidating open tokens failed", "user_id", user.ID, "error", err)
 	}
 	// Invalidate every existing session — forces other devices to re-login.
 	_ = h.users.DeleteAllRefreshTokens(r.Context(), user.ID)

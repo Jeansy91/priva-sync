@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import userEvent from '@testing-library/user-event'
 import { renderWithI18n } from '../test/renderWithI18n'
+import { confirmReauth } from '../test/reauth'
 import SettingsPage from './SettingsPage'
 import { apiClient, useAuthStore } from '../store/auth'
 import { ApiRequestError, type Me } from '@privasync/api-client'
@@ -92,8 +93,9 @@ describe('SettingsPage — E-Mail ändern', () => {
     const input = getByRole('textbox', { name: 'Neue E-Mail-Adresse' })
     await u.type(input, 'fresh@example.com')
     await u.click(getByRole('button', { name: 'Speichern' }))
+    await confirmReauth(u)
 
-    await vi.waitFor(() => expect(req).toHaveBeenCalledWith('fresh@example.com'))
+    await vi.waitFor(() => expect(req).toHaveBeenCalledWith('fresh@example.com', 'secret-pw'))
     expect(await findByText('Bestätigungslink an die neue Adresse gesendet.')).toBeInTheDocument()
   })
 
@@ -107,6 +109,7 @@ describe('SettingsPage — E-Mail ändern', () => {
     const input = getByRole('textbox', { name: 'Neue E-Mail-Adresse' })
     await u.type(input, 'taken@example.com')
     await u.click(getByRole('button', { name: 'Speichern' }))
+    await confirmReauth(u)
     expect(await findByText('Diese E-Mail ist bereits vergeben')).toBeInTheDocument()
   })
 })

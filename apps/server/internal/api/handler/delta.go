@@ -29,6 +29,7 @@ type DeltaHandler struct {
 	syncRoots   *repository.SyncRootRepository
 	storage     *storage.Service
 	coordinator syncpkg.Coordinator
+	maxBytes    int64 // upper bound for a reconstructed file
 }
 
 func NewDeltaHandler(
@@ -36,8 +37,9 @@ func NewDeltaHandler(
 	syncRoots *repository.SyncRootRepository,
 	stor *storage.Service,
 	coord syncpkg.Coordinator,
+	maxUploadMB int64,
 ) *DeltaHandler {
-	return &DeltaHandler{files: files, syncRoots: syncRoots, storage: stor, coordinator: coord}
+	return &DeltaHandler{files: files, syncRoots: syncRoots, storage: stor, coordinator: coord, maxBytes: maxUploadMB * 1024 * 1024}
 }
 
 // GET /api/v1/sync-roots/{rootID}/files/delta?path=/foo.bin
@@ -175,6 +177,8 @@ func (h *DeltaHandler) DeltaApply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req deltaApplyRequest
+	// Literal data is base64 (4/3 overhead); leave headroom for the JSON envelope.
+	r.Body = http.MaxBytesReader(w, r.Body, h.maxBytes*2+(1<<20))
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, ErrInvalidBody, "invalid request body")
 		return
@@ -220,7 +224,7 @@ func (h *DeltaHandler) DeltaApply(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
-	written, actualHash, err := delta.Reconstruct(oldFile, ops, staging)
+	written, actualHash, err := delta.Reconstruct(oldFile, ops, staging, h.maxBytes)
 	staging.Close()
 	if err != nil {
 		_ = h.storage.DeleteFile(claims.UserID, root.ID.String(), stagingPath)

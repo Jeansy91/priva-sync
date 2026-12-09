@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"image"
@@ -32,7 +33,29 @@ const (
 	thumbDefaultSize = 256
 	thumbMaxSize     = 512
 	thumbQuality     = 82
+
+	// thumbMaxPixels caps the declared pixel count of a source image before
+	// it is decoded; thumbExecTimeout bounds every external converter.
+	thumbMaxPixels   = 50_000_000
+	thumbExecTimeout = 30 * time.Second
+
+	// thumbMaxEntryBytes caps a single archive entry read into memory.
+	thumbMaxEntryBytes = 100 << 20
 )
+
+// decodeImageLimited decodes data only if its declared dimensions are within
+// thumbMaxPixels.
+func decodeImageLimited(data []byte) (image.Image, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > thumbMaxPixels {
+		return nil, errors.New("image dimensions exceed limit")
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	return img, err
+}
 
 var imageExts = map[string]struct{}{
 	".jpg": {}, ".jpeg": {}, ".png": {}, ".gif": {},
@@ -263,7 +286,7 @@ func (h *FileHandler) serveThumbnail(w http.ResponseWriter, r *http.Request, use
 			writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
 			return
 		}
-		decoded, _, err := image.Decode(&buf)
+		decoded, err := decodeImageLimited(buf.Bytes())
 		if err != nil {
 			writeError(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_THUMB_FORMAT",
 				"image decode failed")
@@ -366,7 +389,9 @@ func extractVideoFrame(s storageReader, userID uuid.UUID, rootID, filePath strin
 	}
 	_ = tmp.Close()
 
-	cmd := exec.Command(bin,
+	ctx, cancel := context.WithTimeout(context.Background(), thumbExecTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin,
 		"-loglevel", "error",
 		"-ss", "00:00:00.5",
 		"-i", tmp.Name(),
@@ -382,7 +407,7 @@ func extractVideoFrame(s storageReader, userID uuid.UUID, rootID, filePath strin
 	// on the ffmpeg version that is either a non-zero exit or exit 0 with
 	// empty output. Both cases retry from the start.
 	if err := cmd.Run(); err != nil || out.Len() == 0 {
-		cmd2 := exec.Command(bin,
+		cmd2 := exec.CommandContext(ctx, bin,
 			"-loglevel", "error",
 			"-i", tmp.Name(),
 			"-frames:v", "1",
@@ -397,7 +422,7 @@ func extractVideoFrame(s storageReader, userID uuid.UUID, rootID, filePath strin
 			return nil, errors.New("ffmpeg: " + stderr.String())
 		}
 	}
-	return png.Decode(&out)
+	return decodeImageLimited(out.Bytes())
 }
 
 // extractPDFFirstPage rendert die erste Seite eines PDF via pdftoppm
@@ -426,7 +451,9 @@ func extractPDFFirstPage(s storageReader, userID uuid.UUID, rootID, filePath str
 	defer os.RemoveAll(outRoot)
 	outPrefix := filepath.Join(outRoot, "p")
 
-	cmd := exec.Command(bin,
+	ctx, cancel := context.WithTimeout(context.Background(), thumbExecTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin,
 		"-jpeg",
 		"-singlefile",
 		"-r", "96",
@@ -443,7 +470,7 @@ func extractPDFFirstPage(s storageReader, userID uuid.UUID, rootID, filePath str
 	if err != nil {
 		return nil, err
 	}
-	return jpeg.Decode(bytes.NewReader(data))
+	return decodeImageLimited(data)
 }
 
 type storageReader interface {

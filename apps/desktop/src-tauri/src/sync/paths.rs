@@ -16,10 +16,31 @@ pub(super) fn find_root<'a>(roots: &'a [SyncRootEntry], path: &Path) -> Option<&
 /// Characters that are illegal in Windows file/folder names.
 const WINDOWS_INVALID_CHARS: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
 
+/// Returns `true` if `component` is a reserved Windows device name
+/// (CON, PRN, AUX, NUL, COM1-9, LPT1-9), case-insensitive, with or without
+/// an extension.
+fn is_reserved_windows_name(component: &str) -> bool {
+    let stem = component.split('.').next().unwrap_or("").to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
+/// Returns `true` if the server path is safe to join onto a local base on any
+/// platform: no `.`/`..` segments and no segment containing a backslash, ':'
+/// or NUL. Empty segments (from `//`) are ignored.
+pub(super) fn is_safe_server_path(p: &str) -> bool {
+    p.split('/').filter(|s| !s.is_empty()).all(|seg| {
+        seg != "." && seg != ".." && !seg.contains(['\\', ':', '\0'])
+    })
+}
+
 /// Returns `true` if any path component contains a Windows-invalid character.
 pub(super) fn has_windows_invalid_chars(server_path: &str) -> bool {
     server_path.split('/').filter(|s| !s.is_empty()).any(|component| {
         component.chars().any(|c| WINDOWS_INVALID_CHARS.contains(&c))
+            || is_reserved_windows_name(component)
             // Windows also forbids trailing dots/spaces in component names.
             || component.ends_with('.')
             || component.ends_with(' ')
@@ -91,6 +112,11 @@ impl PathIssue {
 /// then the NTFS ceiling ([`WINDOWS_LONG_PATH_LIMIT`]) instead of
 /// [`WINDOWS_PATH_LIMIT`].
 pub(super) fn check_server_path(base: &Path, server_path: &str, long_paths: bool) -> Option<PathIssue> {
+    // Unsafe segments are rejected on every platform. Blocking.
+    if !is_safe_server_path(server_path) {
+        return Some(PathIssue::InvalidChars);
+    }
+
     // Windows-invalid characters — only a problem on Windows. Blocking.
     #[cfg(target_os = "windows")]
     if has_windows_invalid_chars(server_path) {
@@ -236,6 +262,28 @@ mod tests {
         assert!(has_windows_invalid_chars("/folder./file.txt"));
         assert!(has_windows_invalid_chars("/folder /file.txt"));
         assert!(!has_windows_invalid_chars("/folder/file.txt"));
+    }
+
+    #[test]
+    fn unsafe_server_paths_are_blocked_on_all_platforms() {
+        for p in ["/../x", "/a/../../x", "/a/./b", "C:/x", "/a:b", "/a\\..\\b"] {
+            assert!(!is_safe_server_path(p), "must be unsafe: {p}");
+            let issue = check_server_path(Path::new("/base"), p, false).expect(p);
+            assert!(issue.blocking(), "must block: {p}");
+        }
+        for p in ["/a/b.txt", "/Super Mario Bros..nes", "//a//b"] {
+            assert!(is_safe_server_path(p), "must be safe: {p}");
+        }
+    }
+
+    #[test]
+    fn has_windows_invalid_chars_flags_reserved_device_names() {
+        for p in ["/CON", "/a/nul.txt", "/Aux.tar.gz", "/com1", "/LPT9.log"] {
+            assert!(has_windows_invalid_chars(p), "must be reserved: {p}");
+        }
+        for p in ["/console", "/COM0", "/COM10", "/a/lpt.txt"] {
+            assert!(!has_windows_invalid_chars(p), "must be allowed: {p}");
+        }
     }
 
     #[test]

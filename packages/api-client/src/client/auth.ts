@@ -49,23 +49,29 @@ export function makeAuthApi(http: HttpClient) {
         body: { token, new_password: newPassword },
       }),
 
-    setupTOTP: () =>
-      http.request<TOTPSetupResponse>('POST', '/auth/totp/setup'),
+    setupTOTP: (currentPassword: string) =>
+      http.request<TOTPSetupResponse>('POST', '/auth/totp/setup', {
+        body: { current_password: currentPassword },
+      }),
 
     confirmTOTP: (code: string) =>
       http.request<BackupCodesResponse>('POST', '/auth/totp/confirm', { body: { code } }),
 
-    disableTOTP: () =>
-      http.request<void>('DELETE', '/auth/totp'),
+    disableTOTP: (currentPassword: string) =>
+      http.request<void>('DELETE', '/auth/totp', { body: { current_password: currentPassword } }),
 
     listBackupCodes: () =>
       http.request<BackupCodesListResponse>('GET', '/auth/totp/backup-codes'),
 
-    regenerateBackupCodes: () =>
-      http.request<BackupCodesResponse>('POST', '/auth/totp/backup-codes/regenerate'),
+    regenerateBackupCodes: (currentPassword: string) =>
+      http.request<BackupCodesResponse>('POST', '/auth/totp/backup-codes/regenerate', {
+        body: { current_password: currentPassword },
+      }),
 
-    passkeyRegisterBegin: () =>
-      http.request<PasskeyRegisterBeginResponse>('POST', '/auth/passkey/register/begin'),
+    passkeyRegisterBegin: (currentPassword: string) =>
+      http.request<PasskeyRegisterBeginResponse>('POST', '/auth/passkey/register/begin', {
+        body: { current_password: currentPassword },
+      }),
 
     passkeyRegisterFinish: (body: PasskeyRegisterFinishRequest) =>
       http.request<PasskeyCredentialInfo>('POST', '/auth/passkey/register/finish', { body }),
@@ -84,8 +90,10 @@ export function makeAuthApi(http: HttpClient) {
 
     // WebDAV credentials (ADR-0040). createAppPassword returns the plaintext
     // secret exactly once; it is never retrievable afterwards.
-    createAppPassword: (name: string) =>
-      http.request<AppPasswordCreated>('POST', '/auth/app-passwords', { body: { name } }),
+    createAppPassword: (name: string, currentPassword: string) =>
+      http.request<AppPasswordCreated>('POST', '/auth/app-passwords', {
+        body: { name, current_password: currentPassword },
+      }),
 
     listAppPasswords: () =>
       http.request<AppPasswordListResponse>('GET', '/auth/app-passwords'),
@@ -128,8 +136,10 @@ export function makeAuthApi(http: HttpClient) {
     setUsername: (username: string) =>
       http.request<void>('PUT', '/auth/profile/username', { body: { username } }),
 
-    requestEmailChange: (newEmail: string) =>
-      http.request<void>('POST', '/auth/profile/email-change', { body: { new_email: newEmail } }),
+    requestEmailChange: (newEmail: string, currentPassword: string) =>
+      http.request<void>('POST', '/auth/profile/email-change', {
+        body: { new_email: newEmail, current_password: currentPassword },
+      }),
 
     confirmEmailChange: (token: string) =>
       http.request<void>('POST', '/auth/profile/email-change/confirm', { body: { token } }),

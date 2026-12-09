@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import userEvent from '@testing-library/user-event'
 import { renderWithI18n } from '../../test/renderWithI18n'
+import { confirmReauth } from '../../test/reauth'
 import { apiClient } from '../../store/auth'
 import { PasskeySection } from './PasskeySection'
 import { passkeysSupported, createPasskey, PasskeyCancelledError } from '../../lib/webauthn'
@@ -115,6 +116,7 @@ describe('PasskeySection — add', () => {
     const { findByRole, findByLabelText } = renderWithI18n(<PasskeySection />)
 
     await u.click(await findByRole('button', { name: /Passkey hinzufügen/i }))
+    await confirmReauth(u)
     const nameInput = await findByLabelText('Name für diesen Passkey')
     await u.type(nameInput, 'Mein Handy')
     await u.click(await findByRole('button', { name: /Speichern/i }))
@@ -135,6 +137,7 @@ describe('PasskeySection — add', () => {
     const { findByRole } = renderWithI18n(<PasskeySection />)
 
     await u.click(await findByRole('button', { name: /Passkey hinzufügen/i }))
+    await confirmReauth(u)
     await u.click(await findByRole('button', { name: /Speichern/i }))
 
     await vi.waitFor(() => expect(finishSpy).toHaveBeenCalledWith(
@@ -152,6 +155,7 @@ describe('PasskeySection — add', () => {
     const { findByRole } = renderWithI18n(<PasskeySection />)
 
     await u.click(await findByRole('button', { name: /Passkey hinzufügen/i }))
+    await confirmReauth(u)
     await u.click(await findByRole('button', { name: /Abbrechen/i }))
 
     expect(await findByRole('button', { name: /Passkey hinzufügen/i })).toBeInTheDocument()
@@ -167,6 +171,7 @@ describe('PasskeySection — add', () => {
     const { findByRole, queryByText } = renderWithI18n(<PasskeySection />)
 
     await u.click(await findByRole('button', { name: /Passkey hinzufügen/i }))
+    await confirmReauth(u)
 
     await vi.waitFor(() => expect(create).toHaveBeenCalled())
     expect(queryByText('Fehler beim Hinzufügen des Passkeys')).not.toBeInTheDocument()
@@ -179,6 +184,7 @@ describe('PasskeySection — add', () => {
     const { findByRole, findByText } = renderWithI18n(<PasskeySection />)
 
     await u.click(await findByRole('button', { name: /Passkey hinzufügen/i }))
+    await confirmReauth(u)
 
     expect(await findByText('begin failed')).toBeInTheDocument()
   })

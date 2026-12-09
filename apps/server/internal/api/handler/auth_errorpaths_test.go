@@ -28,6 +28,9 @@ import (
 // the targeted repo/storage call. No DB, deterministic. errBoom/assert500/
 // assertCode are shared with admin_errorpaths_test.go.
 
+// pwBody is a request body carrying only the re-auth password.
+const pwBody = `{"current_password":"` + testPassword + `"}`
+
 // ── Fakes ────────────────────────────────────────────────────────────────
 
 // fakeAuthUsers implements authUserStore. `user` is what every Find* returns
@@ -42,6 +45,9 @@ func (f fakeAuthUsers) find(id uuid.UUID) (*model.User, error) {
 	u := f.user
 	if u.ID == uuid.Nil {
 		u.ID = id
+	}
+	if u.PasswordHash == "" {
+		u.PasswordHash = testPasswordHash()
 	}
 	return &u, nil
 }
@@ -71,6 +77,9 @@ func (f fakeAuthUsers) CountFailedAttempts(context.Context, string, time.Duratio
 }
 func (f fakeAuthUsers) UpdateTOTP(context.Context, uuid.UUID, *string, bool) error {
 	return f.errOn["UpdateTOTP"]
+}
+func (f fakeAuthUsers) ClaimTOTPStep(context.Context, uuid.UUID, int64) (bool, error) {
+	return true, f.errOn["ClaimTOTPStep"]
 }
 func (f fakeAuthUsers) UpdateUsername(context.Context, uuid.UUID, string) error {
 	return f.errOn["UpdateUsername"]
@@ -135,19 +144,19 @@ func (f fakeAuthUsers) DeleteAllRefreshTokens(context.Context, uuid.UUID) error 
 func (f fakeAuthUsers) CreatePasswordResetToken(context.Context, uuid.UUID, string, time.Time) error {
 	return f.errOn["CreatePasswordResetToken"]
 }
-func (f fakeAuthUsers) FindPasswordResetToken(_ context.Context, _ string) (*model.PasswordResetToken, error) {
-	if e := f.errOn["FindPasswordResetToken"]; e != nil {
+func (f fakeAuthUsers) ConsumePasswordResetToken(_ context.Context, _ string) (*model.PasswordResetToken, error) {
+	if e := f.errOn["ConsumePasswordResetToken"]; e != nil {
 		return nil, e
 	}
 	return &model.PasswordResetToken{ID: uuid.New(), UserID: uuid.New(), ExpiresAt: time.Now().Add(time.Hour)}, nil
 }
-func (f fakeAuthUsers) MarkPasswordResetTokenUsed(context.Context, uuid.UUID) error {
-	return f.errOn["MarkPasswordResetTokenUsed"]
+func (f fakeAuthUsers) InvalidatePasswordResetTokens(context.Context, uuid.UUID) error {
+	return f.errOn["InvalidatePasswordResetTokens"]
 }
 func (f fakeAuthUsers) CreateEmailChangeToken(context.Context, uuid.UUID, string, string, time.Time) error {
 	return f.errOn["CreateEmailChangeToken"]
 }
-func (f fakeAuthUsers) ConsumeEmailChangeToken(_ context.Context, _ string) (*model.EmailChangeToken, error) {
+func (f fakeAuthUsers) ConsumeEmailChangeToken(_ context.Context, _ uuid.UUID, _ string) (*model.EmailChangeToken, error) {
 	if e := f.errOn["ConsumeEmailChangeToken"]; e != nil {
 		return nil, e
 	}
@@ -259,14 +268,14 @@ func TestAuthTOTP_RepoErrorsAre500(t *testing.T) {
 		users := fakeAuthUsers{errOn: map[string]error{"UpdateTOTP": errBoom}, user: model.User{Username: "u"}}
 		h := fakeAuthHandler(users, fakeAuthPasskeys{}, fakeAuthStorage{})
 		w := httptest.NewRecorder()
-		h.SetupTOTP(w, authErrReq(http.MethodPost, "/auth/totp/setup", ""))
+		h.SetupTOTP(w, authErrReq(http.MethodPost, "/auth/totp/setup", pwBody))
 		assert500(t, w)
 	})
 	t.Run("regenerate replace fails", func(t *testing.T) {
 		users := fakeAuthUsers{errOn: map[string]error{"ReplaceBackupCodes": errBoom}, user: model.User{TOTPEnabled: true}}
 		h := fakeAuthHandler(users, fakeAuthPasskeys{}, fakeAuthStorage{})
 		w := httptest.NewRecorder()
-		h.RegenerateBackupCodes(w, authErrReq(http.MethodPost, "/auth/totp/backup-codes/regenerate", ""))
+		h.RegenerateBackupCodes(w, authErrReq(http.MethodPost, "/auth/totp/backup-codes/regenerate", pwBody))
 		assert500(t, w)
 	})
 	t.Run("list fails", func(t *testing.T) {
@@ -278,7 +287,7 @@ func TestAuthTOTP_RepoErrorsAre500(t *testing.T) {
 	t.Run("disable update fails", func(t *testing.T) {
 		h := fakeAuthHandler(fakeAuthUsers{errOn: map[string]error{"UpdateTOTP": errBoom}}, fakeAuthPasskeys{}, fakeAuthStorage{})
 		w := httptest.NewRecorder()
-		h.DisableTOTP(w, authErrReq(http.MethodDelete, "/auth/totp", ""))
+		h.DisableTOTP(w, authErrReq(http.MethodDelete, "/auth/totp", pwBody))
 		assert500(t, w)
 	})
 }
@@ -303,7 +312,7 @@ func TestAuthChangePassword_UpdateErrorIs500(t *testing.T) {
 
 func TestAuthConfirmPasswordReset_ErrorsAre500(t *testing.T) {
 	t.Run("token lookup fails", func(t *testing.T) {
-		h := fakeAuthHandler(fakeAuthUsers{errOn: map[string]error{"FindPasswordResetToken": errBoom}}, fakeAuthPasskeys{}, fakeAuthStorage{})
+		h := fakeAuthHandler(fakeAuthUsers{errOn: map[string]error{"ConsumePasswordResetToken": errBoom}}, fakeAuthPasskeys{}, fakeAuthStorage{})
 		w := httptest.NewRecorder()
 		h.ConfirmPasswordReset(w, authErrReq(http.MethodPost, "/auth/password/reset-confirm",
 			`{"token":"abc","new_password":"brandnewpassword123"}`))
@@ -325,7 +334,7 @@ func TestAuthRequestEmailChange_ErrorsAre500(t *testing.T) {
 	t.Run("conflict lookup fails", func(t *testing.T) {
 		h := fakeAuthHandler(fakeAuthUsers{errOn: map[string]error{"FindByEmail": errBoom}}, fakeAuthPasskeys{}, fakeAuthStorage{})
 		w := httptest.NewRecorder()
-		h.RequestEmailChange(w, authErrReq(http.MethodPost, "/auth/profile/email-change", `{"new_email":"neu@t.local"}`))
+		h.RequestEmailChange(w, authErrReq(http.MethodPost, "/auth/profile/email-change", `{"new_email":"neu@t.local","current_password":"`+testPassword+`"}`))
 		assert500(t, w)
 	})
 	t.Run("token insert fails", func(t *testing.T) {
@@ -335,7 +344,7 @@ func TestAuthRequestEmailChange_ErrorsAre500(t *testing.T) {
 		}}
 		h := fakeAuthHandler(users, fakeAuthPasskeys{}, fakeAuthStorage{})
 		w := httptest.NewRecorder()
-		h.RequestEmailChange(w, authErrReq(http.MethodPost, "/auth/profile/email-change", `{"new_email":"neu@t.local"}`))
+		h.RequestEmailChange(w, authErrReq(http.MethodPost, "/auth/profile/email-change", `{"new_email":"neu@t.local","current_password":"`+testPassword+`"}`))
 		assert500(t, w)
 	})
 }
@@ -471,7 +480,7 @@ func TestAuthPasskey_RepoErrorsAre500(t *testing.T) {
 	t.Run("register begin list fails", func(t *testing.T) {
 		h := fakeAuthHandler(fakeAuthUsers{}, fakeAuthPasskeys{errOn: map[string]error{"ListByUser": errBoom}}, fakeAuthStorage{})
 		w := httptest.NewRecorder()
-		h.RegisterPasskeyBegin(w, authErrReq(http.MethodPost, "/auth/passkey/register/begin", ""))
+		h.RegisterPasskeyBegin(w, authErrReq(http.MethodPost, "/auth/passkey/register/begin", pwBody))
 		assert500(t, w)
 	})
 	t.Run("list fails", func(t *testing.T) {

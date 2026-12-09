@@ -6,9 +6,19 @@ package httpx
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
+)
+
+var (
+	forwardedWarnOnce sync.Once
+	// warnForwardedHeaders is replaceable so tests can observe the warning.
+	warnForwardedHeaders = func() {
+		slog.Warn("forwarding headers received but server.trusted_proxies is empty; all clients behind a reverse proxy share one rate-limit bucket")
+	}
 )
 
 type contextKey string
@@ -66,6 +76,9 @@ func (tp TrustedProxies) contains(ip net.IP) bool {
 // and lands in INET columns, where a caller-chosen value disables the control.
 func (tp TrustedProxies) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(tp) == 0 && (r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-IP") != "") {
+			forwardedWarnOnce.Do(func() { warnForwardedHeaders() })
+		}
 		ip := tp.resolve(r)
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), contextKeyClientIP, ip)))
 	})

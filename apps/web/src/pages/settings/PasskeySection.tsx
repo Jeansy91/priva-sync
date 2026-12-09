@@ -5,6 +5,7 @@ import { KeyRound, Loader2, Plus, Trash2 } from 'lucide-react'
 import { apiClient } from '../../store/auth'
 import type { PasskeyCredentialInfo } from '@privasync/api-client'
 import { Alert, SectionCard } from './SettingsPrimitives'
+import { usePasswordPrompt, reauthErrorMessage } from './PasswordPrompt'
 import { createPasskey, passkeysSupported, PasskeyCancelledError } from '../../lib/webauthn'
 
 /**
@@ -14,6 +15,7 @@ import { createPasskey, passkeysSupported, PasskeyCancelledError } from '../../l
  */
 export function PasskeySection() {
   const { t } = useTranslation()
+  const { ask: askPassword, dialog: passwordDialog } = usePasswordPrompt()
   const [passkeys, setPasskeys] = useState<PasskeyCredentialInfo[] | null>(null)
   const [status, setStatus] = useState<{ type: 'success' | 'error'; msg: string } | null>(null)
   const [step, setStep] = useState<'idle' | 'name'>('idle')
@@ -37,16 +39,18 @@ export function PasskeySection() {
 
   const handleAdd = async () => {
     setStatus(null)
+    const password = await askPassword()
+    if (password === null) return
     setAddLoading(true)
     try {
-      const begin = await apiClient.auth.passkeyRegisterBegin()
+      const begin = await apiClient.auth.passkeyRegisterBegin(password)
       const credential = await createPasskey(begin.options)
       setPending({ challengeToken: begin.challenge_token, credential })
       setName('')
       setStep('name')
     } catch (err: unknown) {
       if (!(err instanceof PasskeyCancelledError)) {
-        setStatus({ type: 'error', msg: errorMessage(err, t('settings.passkey.addError')) })
+        setStatus({ type: 'error', msg: reauthErrorMessage(err, t, t('settings.passkey.addError')) })
       }
     } finally {
       setAddLoading(false)
@@ -94,6 +98,7 @@ export function PasskeySection() {
       description={t('settings.passkey.description')}
       icon={<KeyRound className="h-4 w-4 text-muted-foreground" />}
     >
+      {passwordDialog}
       {status && <Alert type={status.type} message={status.msg} />}
 
       {!passkeysSupported() && (

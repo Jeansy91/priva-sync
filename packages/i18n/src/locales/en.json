@@ -54,6 +54,13 @@
     }
   },
   "settings": {
+    "reauth": {
+      "title": "Confirm your password",
+      "description": "Enter your current password to continue.",
+      "label": "Current password",
+      "confirm": "Confirm",
+      "wrong": "Current password is incorrect."
+    },
     "title": "Settings",
     "subtitle": "Manage your account and security settings.",
     "language": "Language",
@@ -922,6 +929,7 @@
     "INVALID_SETUP_TOKEN": "Invalid setup token.",
     "SETUP_ALREADY_COMPLETE": "Setup already complete.",
     "TOTP_NOT_ENABLED": "Two-factor authentication not enabled.",
+    "TOTP_ALREADY_ENABLED": "Two-factor authentication is already enabled.",
     "TOTP_NOT_SET_UP": "TOTP not set up.",
     "INVALID_TOTP_CODE": "Invalid TOTP code.",
     "INVALID_BACKUP_CODE": "Invalid backup code.",
@@ -954,6 +962,7 @@
     "INVALID_FROM_PATH": "Invalid from path.",
     "INVALID_TO_PATH": "Invalid to path.",
     "FROM_TO_PATHS_IDENTICAL": "From and to paths are identical.",
+    "DESTINATION_INSIDE_SOURCE": "The destination lies inside the source.",
     "PATH_REQUIRED": "Path required.",
     "NAME_REQUIRED": "Name required.",
     "DESTINATION_PATH_OCCUPIED": "Destination path already exists.",
@@ -990,6 +999,7 @@
     "CHUNKS_MISSING": "Chunks missing.",
     "ASSEMBLED_SIZE_MISMATCH": "The assembled file has the wrong size.",
     "UPLOAD_SESSION_CLOSED": "Upload session no longer accepts chunks.",
+    "TOO_MANY_UPLOAD_SESSIONS": "Too many uploads in progress. Try again shortly.",
     "ASSEMBLY_ABANDONED": "Assembly abandoned after several attempts.",
     "INVALID_VERSION": "Invalid version.",
     "INVALID_SHARE_ID": "Invalid share id.",

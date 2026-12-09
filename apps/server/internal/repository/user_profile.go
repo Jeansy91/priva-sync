@@ -11,7 +11,8 @@ import (
 func (r *UserRepository) UpdateTOTP(ctx context.Context, userID uuid.UUID, secret *string, enabled bool) error {
 	var u model.User
 	err := scanUser(r.db.QueryRow(ctx, `
-		UPDATE users SET totp_secret = $1, totp_enabled = $2, updated_at = NOW()
+		UPDATE users SET totp_secret = $1, totp_enabled = $2, updated_at = NOW(),
+			totp_last_step = CASE WHEN totp_secret IS DISTINCT FROM $1 THEN NULL ELSE totp_last_step END
 		WHERE id = $3
 		RETURNING `+userColumns,
 		secret, enabled, userID,
@@ -21,6 +22,19 @@ func (r *UserRepository) UpdateTOTP(ctx context.Context, userID uuid.UUID, secre
 	}
 	r.writeMeta(&u)
 	return nil
+}
+
+// ClaimTOTPStep records step as the user's last accepted TOTP step. It reports
+// false when that step, or a later one, was already accepted.
+func (r *UserRepository) ClaimTOTPStep(ctx context.Context, userID uuid.UUID, step int64) (bool, error) {
+	tag, err := r.db.Exec(ctx, `
+		UPDATE users SET totp_last_step = $2
+		WHERE id = $1 AND (totp_last_step IS NULL OR totp_last_step < $2)`,
+		userID, step)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 func (r *UserRepository) UpdateUsername(ctx context.Context, userID uuid.UUID, username string) error {

@@ -1,5 +1,5 @@
 import type {
-  CreateShareRequest, PublicShareView, Share, ShareAccess, UpdateGrantRequest,
+  CreateShareRequest, PublicShareInfo, PublicShareView, Share, ShareAccess, UpdateGrantRequest,
 } from '../types'
 import type { HttpClient } from './http'
 
@@ -55,7 +55,7 @@ export function makeSharesApi(http: HttpClient) {
       http.request<void>('DELETE', `/shares/${shareID}`),
 
     getPublic: (token: string) =>
-      http.request<Share>('GET', `/public/shares/${token}`),
+      http.request<PublicShareInfo>('GET', `/public/shares/${token}`),
 
     publicEntries: (token: string, sub?: string) =>
       http.request<PublicShareView>(

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { EnvelopeVersion } from '@privasync/api-client'
 import { apiClient, useAuthStore } from '../store/auth'
 
@@ -42,13 +42,18 @@ export function useSSE(handlers: Record<string, SSEHandler>, onResync?: () => vo
   handlersRef.current = handlers
   const onResyncRef = useRef(onResync)
   onResyncRef.current = onResync
+  // Bumped to reopen the stream once the browser gave up on it (CLOSED).
+  const [reopenCount, setReopenCount] = useState(0)
 
   useEffect(() => {
     if (!isAuthenticated) return
 
     const source = apiClient.openEventStream()
-    let firstOpen = true
-    let droppedSinceLastOpen = false
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
+    let disposed = false
+    let firstOpen = reopenCount === 0
+    // After a manual reopen events may have been missed: resync on open.
+    let droppedSinceLastOpen = reopenCount > 0
 
     const onOpen = () => {
       if (firstOpen) {
@@ -67,6 +72,15 @@ export function useSSE(handlers: Record<string, SSEHandler>, onResync?: () => vo
       // re-attempt. Flag that we missed events so the next 'open' resyncs.
       if (source.readyState !== EventSource.OPEN) {
         droppedSinceLastOpen = true
+      }
+      // The server ends the stream when its token expires; a reconnect with
+      // the now-stale cookie is rejected and EventSource stays CLOSED. Renew
+      // the session through a normal API call (401 triggers the refresh,
+      // which re-issues the cookie), then open a fresh stream.
+      if (source.readyState === EventSource.CLOSED && !retryTimer) {
+        void apiClient.auth.me().catch(() => undefined).finally(() => {
+          if (!disposed) retryTimer = setTimeout(() => setReopenCount((n) => n + 1), 2000)
+        })
       }
     }
     source.addEventListener('open',  onOpen)
@@ -89,10 +103,12 @@ export function useSSE(handlers: Record<string, SSEHandler>, onResync?: () => vo
     window.addEventListener('online', onOnline)
 
     return () => {
+      disposed = true
+      clearTimeout(retryTimer)
       source.removeEventListener('open',  onOpen)
       source.removeEventListener('error', onError)
       source.close()
       window.removeEventListener('online', onOnline)
     }
-  }, [isAuthenticated])
+  }, [isAuthenticated, reopenCount])
 }

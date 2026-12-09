@@ -183,7 +183,7 @@ func newTestEnv(t *testing.T, officeCfg ...officedoc.Config) *testEnv {
 	coord := syncpkg.NewCoordinator(pool, files, syncRoots, conflicts, trash, outRep, worker, q, domainBus, stor)
 	h := NewFileHandler(files, syncRoots, conflicts, trash, users, shares, audits, stor, nil, hub, q, coord, "http://test", 100, cfg)
 	sh := NewShareHandler(shares, files, syncRoots, users, conflicts, audits, stor, nil, hub, q, coord, "http://test", 100, cfg, []byte("test-unlock-secret"))
-	dh := NewDeltaHandler(files, syncRoots, stor, coord)
+	dh := NewDeltaHandler(files, syncRoots, stor, coord, 100)
 	uploads := repository.NewUploadRepository(pool)
 	uh := NewUploadHandler(syncRoots, uploads, stor, q, inlineQueue{
 		svc: assembler.NewService(uploads, stor, coord, assembler.Options{
@@ -241,13 +241,37 @@ func createTestUser(t *testing.T, env *testEnv) *auth.Claims {
 	return &auth.Claims{UserID: u.ID, Role: u.Role, TokenType: auth.TokenTypeAccess}
 }
 
+// testPassword is the plaintext behind every seeded user's password hash, so
+// tests can pass the re-auth check of sensitive account actions.
+const testPassword = "correct-horse-battery"
+
+var (
+	testPasswordHashOnce sync.Once
+	testPasswordHashVal  string
+)
+
+// testPasswordHash hashes testPassword once per test binary (argon2 is slow).
+func testPasswordHash() string {
+	testPasswordHashOnce.Do(func() {
+		h, err := auth.HashPassword(testPassword)
+		if err != nil {
+			panic(err)
+		}
+		testPasswordHashVal = h
+	})
+	return testPasswordHashVal
+}
+
+// pwReader is a request body carrying only the re-auth password.
+func pwReader() io.Reader { return strings.NewReader(pwBody) }
+
 // seedUser creates a user and registers a cleanup that deletes it at test end.
 // ON DELETE CASCADE on sync_roots/files/shares/audit_logs sweeps the rest.
 // All tests that insert into `users` must go through this helper so the
 // table stays clean across test runs.
 func seedUser(t *testing.T, env *testEnv, username, email string) *model.User {
 	t.Helper()
-	u, err := env.users.Create(context.Background(), username, email, "x", model.RoleUser)
+	u, err := env.users.Create(context.Background(), username, email, testPasswordHash(), model.RoleUser)
 	if err != nil {
 		t.Fatalf("create user %s: %v", username, err)
 	}

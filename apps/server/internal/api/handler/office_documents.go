@@ -29,6 +29,7 @@ type officeDocGrant struct {
 	RootID    uuid.UUID
 	Path      string
 	ExpiresAt time.Time
+	seq       uint64
 }
 
 const officeDocTokenTTL = 5 * time.Minute
@@ -57,7 +58,11 @@ func mintOfficeDocToken(ownerID, rootID uuid.UUID, docPath string) string {
 		RootID:    rootID,
 		Path:      docPath,
 		ExpiresAt: now.Add(officeDocTokenTTL),
+		seq:       tokenSeq.Add(1),
 	}
+	evictOldestForUser(officeDocTokens, ownerID,
+		func(g officeDocGrant) uuid.UUID { return g.OwnerID },
+		func(g officeDocGrant) uint64 { return g.seq })
 	return token
 }
 
@@ -88,6 +93,9 @@ func (h *FileHandler) ServeOfficeDocument(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusNotFound, ErrTokenInvalid, "token invalid or expired")
 		return
 	}
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if err := h.storage.ServeFile(grant.OwnerID, grant.RootID.String(), grant.Path, w); err != nil {
 		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
 	}

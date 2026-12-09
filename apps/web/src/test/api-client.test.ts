@@ -17,7 +17,7 @@ describe('ApiClient — Antworten ohne Body', () => {
       new Response(null, { status: 202, statusText: 'Accepted' }),
     )
     const client = new ApiClient('http://localhost')
-    await expect(client.auth.requestEmailChange('neu@example.com')).resolves.toBeUndefined()
+    await expect(client.auth.requestEmailChange('neu@example.com', 'pw')).resolves.toBeUndefined()
   })
 
   it('verlaesst einen Shared-Mount via DELETE /shared-mounts/{id}', async () => {

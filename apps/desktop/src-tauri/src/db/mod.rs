@@ -13,6 +13,9 @@ mod sync_roots;
 /// Local SQLite database holding the desktop client's sync state.
 pub struct LocalDb {
     pub conn: std::sync::Mutex<Connection>,
+    /// OS credential store for the auth tokens; unset = tokens stay in the
+    /// `config` table (see `crate::secret_store`).
+    pub(crate) secrets: std::sync::OnceLock<std::sync::Arc<dyn crate::secret_store::SecretStore>>,
 }
 
 // ─── Migrations ───────────────────────────────────────────────────────────────
@@ -318,6 +321,7 @@ impl LocalDb {
 
         Ok(Self {
             conn: std::sync::Mutex::new(conn),
+            secrets: std::sync::OnceLock::new(),
         })
     }
 }

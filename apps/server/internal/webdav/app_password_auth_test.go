@@ -24,6 +24,7 @@ func (r *rig) propfindWithBasic(t *testing.T, username, password string) int {
 	t.Helper()
 	req := httptest.NewRequest("PROPFIND", "/", nil)
 	req.SetBasicAuth(username, password)
+	req.Header.Set("Depth", "1")
 	rec := httptest.NewRecorder()
 	r.handler.ServeHTTP(rec, req)
 	return rec.Code

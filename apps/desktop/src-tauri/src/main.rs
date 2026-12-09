@@ -14,6 +14,7 @@ mod instance_check;
 mod logging;
 mod long_paths;
 mod public_url;
+mod secret_store;
 mod sse;
 mod state;
 mod sync;
@@ -102,10 +103,13 @@ fn main() {
         })
         .setup(|app| {
             // --- Persistent state ---------------------------------------------
+            let db_path = app.path().app_data_dir()?.join("privasync.db");
             let db = Arc::new(
-                LocalDb::open(app.path().app_data_dir()?.join("privasync.db"))
-                    .expect("failed to open local database"),
+                LocalDb::open(&db_path).expect("failed to open local database"),
             );
+            // Move stored tokens into the OS credential store (or, if it is
+            // unavailable, restrict the DB file) before anything reads them.
+            secret_store::init(&db, &db_path, Arc::new(secret_store::OsStore::default()));
             let retained_snapshot_ids = match db.chunked_upload_snapshot_ids() {
                 Ok(ids) => Some(ids),
                 Err(error) => {
@@ -544,4 +548,22 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running privasync desktop");
+}
+
+#[cfg(test)]
+mod conf_tests {
+    #[test]
+    fn webview_csp_is_set_and_has_no_eval() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let security = &conf["app"]["security"];
+        for key in ["csp", "devCsp"] {
+            let csp = security[key].as_str().unwrap_or_else(|| panic!("{key} must be set"));
+            assert!(csp.contains("default-src 'self'"), "{key}: default-src");
+            assert!(!csp.contains("unsafe-eval"), "{key}: unsafe-eval");
+        }
+        let csp = security["csp"].as_str().unwrap();
+        let script = csp.split(';').find(|d| d.trim().starts_with("script-src")).unwrap();
+        assert!(!script.contains("unsafe-inline"), "release script-src must be strict");
+    }
 }

@@ -34,6 +34,7 @@ type authUserStore interface {
 	RecordLoginAttempt(ctx context.Context, username, ip string, succeeded bool) error
 	CountFailedAttempts(ctx context.Context, username string, window time.Duration) (int, error)
 	UpdateTOTP(ctx context.Context, userID uuid.UUID, secret *string, enabled bool) error
+	ClaimTOTPStep(ctx context.Context, userID uuid.UUID, step int64) (bool, error)
 	UpdateUsername(ctx context.Context, userID uuid.UUID, username string) error
 	UpdateEmail(ctx context.Context, userID uuid.UUID, email string) error
 	UpdatePassword(ctx context.Context, userID uuid.UUID, hash string) error
@@ -53,10 +54,10 @@ type authUserStore interface {
 	DeleteRefreshToken(ctx context.Context, token string) error
 	DeleteAllRefreshTokens(ctx context.Context, userID uuid.UUID) error
 	CreatePasswordResetToken(ctx context.Context, userID uuid.UUID, token string, expiresAt time.Time) error
-	FindPasswordResetToken(ctx context.Context, token string) (*model.PasswordResetToken, error)
-	MarkPasswordResetTokenUsed(ctx context.Context, id uuid.UUID) error
+	ConsumePasswordResetToken(ctx context.Context, token string) (*model.PasswordResetToken, error)
+	InvalidatePasswordResetTokens(ctx context.Context, userID uuid.UUID) error
 	CreateEmailChangeToken(ctx context.Context, userID uuid.UUID, newEmail, token string, expiresAt time.Time) error
-	ConsumeEmailChangeToken(ctx context.Context, token string) (*model.EmailChangeToken, error)
+	ConsumeEmailChangeToken(ctx context.Context, userID uuid.UUID, token string) (*model.EmailChangeToken, error)
 }
 
 // authAuditStore is the audit-log slice AuthHandler needs.
@@ -84,6 +85,7 @@ type authAppPasswordStore interface {
 	Create(ctx context.Context, userID uuid.UUID, name string) (*model.AppPassword, string, error)
 	ListByUser(ctx context.Context, userID uuid.UUID) ([]model.AppPassword, error)
 	Delete(ctx context.Context, id, userID uuid.UUID) error
+	DeleteAllByUser(ctx context.Context, userID uuid.UUID) error
 }
 
 // authStorage is the avatar-file slice AuthHandler needs from storage.Service.

@@ -53,6 +53,23 @@ database:
 	}
 }
 
+func TestLoad_PlaceholderJWTSecretRejected(t *testing.T) {
+	for _, secret := range []string{
+		"changeme_generate_with_openssl_rand_hex_32",
+		"CHANGE_ME_generate_with_openssl_rand_hex_32",
+	} {
+		path := writeConfigFile(t, `
+auth:
+  jwt_secret: "`+secret+`"
+database:
+  url: "postgres://user:pass@localhost:5432/db"
+`)
+		if _, err := Load(path); err == nil {
+			t.Fatalf("Load: want error for placeholder jwt_secret %q", secret)
+		}
+	}
+}
+
 func TestLoad_ShortJWTSecretRejected(t *testing.T) {
 	path := writeConfigFile(t, `
 auth:

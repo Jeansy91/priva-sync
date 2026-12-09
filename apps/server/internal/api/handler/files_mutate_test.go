@@ -93,6 +93,24 @@ func TestCopyFile_RejectsOccupiedDestination(t *testing.T) {
 	assertCode(t, w, ErrDestinationOccupied)
 }
 
+func TestCopyFile_RejectsDestinationInsideSource(t *testing.T) {
+	env := newTestEnv(t)
+	claims := createTestUser(t, env)
+	root := createTestSyncRoot(t, env, claims.UserID, "root1")
+	seedFile(t, env, claims, root, "/a/x.txt", "hello")
+
+	w := patchMove(env, claims, root.ID.String(), "copy", "/a", "/a/b")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%s", w.Code, w.Body.String())
+	}
+	assertCode(t, w, ErrDestinationInsideSource)
+	env.drainOutbox(t)
+
+	if _, err := env.files.FindByPath(context.Background(), root.ID, "/a/b/x.txt"); err == nil {
+		t.Errorf("copy created files despite rejection")
+	}
+}
+
 func TestMoveFile_SucceedsAndRemovesSource(t *testing.T) {
 	env := newTestEnv(t)
 	claims := createTestUser(t, env)

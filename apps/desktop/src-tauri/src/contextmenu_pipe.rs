@@ -15,9 +15,10 @@ use tracing::{info, warn};
 use crate::contextmenu::{self, Located, MenuBackend, MenuNode, MenuVerb, PathMenuState, RootRef};
 use crate::db::LocalDb;
 
-/// Named pipe the shell extension connects to (per-user, ACL-scoped by Windows).
-#[cfg(target_os = "windows")]
-const PIPE_NAME: &str = r"\\.\pipe\privasync";
+// Pipe-name derivation shared verbatim with the shell extension crate.
+#[allow(dead_code)]
+#[path = "../../shell/src/pipe_name.rs"]
+mod pipe_name;
 
 /// Snapshot the local DB's sync roots in the locator's shape — the one
 /// DB↔[`RootRef`] bridge, shared by the pipe backend and the deep-link
@@ -38,6 +39,13 @@ pub fn db_root_refs(db: &LocalDb) -> Vec<RootRef> {
             }
         })
         .collect()
+}
+
+/// Verbs that act on the file itself only apply inside a registered sync root.
+fn require_in_sync_root(roots: &[RootRef], path: &Path) -> Result<(), String> {
+    contextmenu::locate(roots, path)
+        .map(|_| ())
+        .ok_or_else(|| "path is not in a sync root".to_string())
 }
 
 /// Daemon-side implementation of the menu contract.
@@ -246,8 +254,14 @@ impl MenuBackend for DaemonBackend {
             }
             MenuVerb::ExcludeFromSync => self.add_exclusion(&loc, is_dir),
             MenuVerb::IncludeInSync   => self.remove_exclusion(&loc, is_dir),
-            MenuVerb::KeepOnDevice    => crate::cloud_files::set_resident(path, true).map_err(|e| e.to_string()),
-            MenuVerb::FreeUpSpace     => crate::cloud_files::set_resident(path, false).map_err(|e| e.to_string()),
+            MenuVerb::KeepOnDevice => {
+                require_in_sync_root(&roots, path)?;
+                crate::cloud_files::set_resident(path, true).map_err(|e| e.to_string())
+            }
+            MenuVerb::FreeUpSpace => {
+                require_in_sync_root(&roots, path)?;
+                crate::cloud_files::set_resident(path, false).map_err(|e| e.to_string())
+            }
             MenuVerb::ResolveConflict => self.navigate("conflicts"),
             MenuVerb::Synchronize     => self.start_add_root(path),
         }
@@ -264,28 +278,108 @@ pub fn spawn_pipe_server(_backend: Arc<DaemonBackend>) {}
 
 #[cfg(target_os = "windows")]
 pub fn spawn_pipe_server(backend: Arc<DaemonBackend>) {
-    use tokio::net::windows::named_pipe::ServerOptions;
-
     tauri::async_runtime::spawn(async move {
-        info!("context-menu pipe server listening on {PIPE_NAME}");
-        loop {
-            let server = match ServerOptions::new().create(PIPE_NAME) {
-                Ok(s) => s,
+        let (Some(sid), Some(pipe_name)) =
+            (pipe_name::current_user_sid(), pipe_name::current_pipe_name())
+        else {
+            warn!("cannot determine user SID; context-menu pipe server disabled");
+            return;
+        };
+        info!("context-menu pipe server listening on {pipe_name}");
+        use std::time::Duration;
+        // Only the very first instance must be the one that creates the pipe,
+        // so another process cannot pre-create it under our name. Back off
+        // (2 s doubling to 60 s) if that keeps failing, e.g. name already taken.
+        let mut delay = Duration::from_secs(2);
+        let mut server = loop {
+            match create_instance(&pipe_name, &sid, true) {
+                Ok(s) => break s,
                 Err(e) => {
-                    warn!("named pipe create failed: {e}; retrying shortly");
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    continue;
+                    warn!("named pipe create failed: {e}; retrying in {delay:?}");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(60));
                 }
-            };
+            }
+        };
+        loop {
             // Block until a client (the shell extension) connects.
             if let Err(e) = server.connect().await {
                 warn!("named pipe connect failed: {e}");
+                // Drop the broken instance and replace it.
+                server = loop {
+                    match create_instance(&pipe_name, &sid, false) {
+                        Ok(s) => break s,
+                        Err(e) => {
+                            warn!("named pipe create failed: {e}; retrying shortly");
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                    }
+                };
                 continue;
             }
+            // Create the next instance before handing off the connected one,
+            // so the name never has zero instances.
+            let connected = match create_instance(&pipe_name, &sid, false) {
+                Ok(next) => std::mem::replace(&mut server, next),
+                Err(e) => {
+                    // Still serve the connected client, then recreate below.
+                    warn!("named pipe create failed: {e}; retrying shortly");
+                    let connected = server;
+                    let backend = backend.clone();
+                    tauri::async_runtime::spawn(async move {
+                        serve_connection(connected, backend).await
+                    });
+                    server = loop {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        match create_instance(&pipe_name, &sid, false) {
+                            Ok(s) => break s,
+                            Err(e) => warn!("named pipe create failed: {e}; retrying shortly"),
+                        }
+                    };
+                    continue;
+                }
+            };
             let backend = backend.clone();
-            tauri::async_runtime::spawn(async move { serve_connection(server, backend).await });
+            tauri::async_runtime::spawn(async move { serve_connection(connected, backend).await });
         }
     });
+}
+
+/// Create one pipe instance restricted (DACL) to SYSTEM and the current user.
+#[cfg(target_os = "windows")]
+fn create_instance(
+    name: &str,
+    sid: &str,
+    first: bool,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+
+    let sddl = HSTRING::from(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"));
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(&sddl, SDDL_REVISION_1, &mut sd, None)
+    }
+    .map_err(std::io::Error::other)?;
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: false.into(),
+    };
+    let res = unsafe {
+        ServerOptions::new()
+            .first_pipe_instance(first)
+            .create_with_security_attributes_raw(name, &mut sa as *mut _ as *mut std::ffi::c_void)
+    };
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+    }
+    res
 }
 
 #[cfg(target_os = "windows")]
@@ -326,5 +420,37 @@ async fn serve_connection(
             warn!("pipe write: {e}");
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root(path: &str) -> RootRef {
+        RootRef {
+            id: "r1".into(),
+            local_path: path.into(),
+            read_only: false,
+            is_mount: false,
+            server_root_id: "s1".into(),
+            name: "Docs".into(),
+        }
+    }
+
+    #[test]
+    fn file_verbs_require_a_registered_sync_root() {
+        let base = std::env::temp_dir();
+        let inside = base.join("ps-root").join("a.txt");
+        let outside = base.join("ps-other").join("a.txt");
+        let roots = vec![root(&base.join("ps-root").to_string_lossy())];
+        assert!(require_in_sync_root(&roots, &inside).is_ok());
+        assert!(require_in_sync_root(&roots, &outside).is_err());
+        assert!(require_in_sync_root(&[], &inside).is_err());
+    }
+
+    #[test]
+    fn pipe_name_is_per_user() {
+        assert_ne!(pipe_name::pipe_name_for_sid("S-1-5-21-1"), pipe_name::pipe_name_for_sid("S-1-5-21-2"));
     }
 }

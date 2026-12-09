@@ -84,7 +84,6 @@ export default function PublicShareContent({ token, view, sub, onNavigate }: Pro
       ) : (
         <PublicShareList
           entries={sorted}
-          viewPath={view.path}
           downloadURL={url}
           onOpenFolder={(name) => onNavigate(sub ? `${sub}/${name}` : name)}
         />

@@ -80,6 +80,18 @@ func TestVerify2FA_WrongCodesTripTheLockout(t *testing.T) {
 }
 
 // Wrong backup codes are guessing too and belong in the same counter.
+func TestVerify2FA_ReusedCodeIsRejected(t *testing.T) {
+	h, cfg, u := newTOTPUser(t)
+	code := currentTOTP(t, u)
+
+	if w := verify2FA(t, h, cfg, u, "totp_code", code); w.Code != http.StatusOK {
+		t.Fatalf("first use status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	if w := verify2FA(t, h, cfg, u, "totp_code", code); w.Code != http.StatusUnauthorized {
+		t.Fatalf("second use status = %d, want 401; body=%s", w.Code, w.Body.String())
+	}
+}
+
 func TestVerify2FA_WrongBackupCodeIsCounted(t *testing.T) {
 	h, cfg, u := newTOTPUser(t)
 

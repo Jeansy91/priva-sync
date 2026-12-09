@@ -103,6 +103,13 @@ func (r *AppPasswordRepository) Delete(ctx context.Context, id, userID uuid.UUID
 	return nil
 }
 
+// DeleteAllByUser revokes every app password of one user (e.g. after a
+// password change or reset).
+func (r *AppPasswordRepository) DeleteAllByUser(ctx context.Context, userID uuid.UUID) error {
+	_, err := r.db.Exec(ctx, `DELETE FROM app_passwords WHERE user_id = $1`, userID)
+	return err
+}
+
 // TouchLastUsed records that the credential was just accepted, so the owner
 // can tell a live device from a forgotten one before revoking it.
 func (r *AppPasswordRepository) TouchLastUsed(ctx context.Context, id uuid.UUID) error {

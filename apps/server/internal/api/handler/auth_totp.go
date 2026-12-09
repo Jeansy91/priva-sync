@@ -4,7 +4,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -20,9 +22,23 @@ const backupCodeCount = 10
 // POST /api/v1/auth/totp/setup
 func (h *AuthHandler) SetupTOTP(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, ErrInvalidBody, "invalid request body")
+		return
+	}
 	user, err := h.users.FindByID(r.Context(), claims.UserID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, ErrUserNotFound, "user not found")
+		return
+	}
+	if !requireCurrentPassword(w, user, req.CurrentPassword) {
+		return
+	}
+	if user.TOTPEnabled {
+		writeError(w, http.StatusConflict, ErrTotpAlreadyEnabled, "2fa already enabled")
 		return
 	}
 
@@ -64,7 +80,16 @@ func (h *AuthHandler) ConfirmTOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !auth.ValidateTOTPCode(*user.TOTPSecret, req.Code) {
+	step, valid := auth.ValidateTOTPStep(*user.TOTPSecret, req.Code)
+	if valid {
+		fresh, cerr := h.users.ClaimTOTPStep(r.Context(), user.ID, step)
+		if cerr != nil {
+			writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+			return
+		}
+		valid = fresh
+	}
+	if !valid {
 		writeError(w, http.StatusUnauthorized, ErrInvalidTotpCode, "invalid totp code")
 		return
 	}
@@ -93,9 +118,23 @@ func (h *AuthHandler) ConfirmTOTP(w http.ResponseWriter, r *http.Request) {
 // POST /api/v1/auth/totp/backup-codes/regenerate
 func (h *AuthHandler) RegenerateBackupCodes(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, ErrInvalidBody, "invalid request body")
+		return
+	}
 
 	user, err := h.users.FindByID(r.Context(), claims.UserID)
-	if err != nil || !user.TOTPEnabled {
+	if err != nil {
+		writeError(w, http.StatusNotFound, ErrUserNotFound, "user not found")
+		return
+	}
+	if !requireCurrentPassword(w, user, req.CurrentPassword) {
+		return
+	}
+	if !user.TOTPEnabled {
 		writeError(w, http.StatusBadRequest, ErrTotpNotEnabled, "2fa not enabled")
 		return
 	}
@@ -141,6 +180,21 @@ func (h *AuthHandler) ListBackupCodes(w http.ResponseWriter, r *http.Request) {
 // DELETE /api/v1/auth/totp
 func (h *AuthHandler) DisableTOTP(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, ErrInvalidBody, "invalid request body")
+		return
+	}
+	user, err := h.users.FindByID(r.Context(), claims.UserID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, ErrUserNotFound, "user not found")
+		return
+	}
+	if !requireCurrentPassword(w, user, req.CurrentPassword) {
+		return
+	}
 	if err := h.users.UpdateTOTP(r.Context(), claims.UserID, nil, false); err != nil {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return

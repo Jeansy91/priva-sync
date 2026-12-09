@@ -2,6 +2,8 @@ package handler
 
 import (
 	"bytes"
+	"encoding/binary"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -412,5 +414,49 @@ func TestMountThumbnail_FileMount_ResolvesRootPath(t *testing.T) {
 	}
 	if _, err := jpeg.Decode(bytes.NewReader(w.Body.Bytes())); err != nil {
 		t.Fatalf("decode mount thumb: %v", err)
+	}
+}
+
+// A tiny PNG whose header declares huge dimensions must be refused before any
+// pixel decode happens.
+func TestThumbnail_RejectsOversizedDeclaredDimensions(t *testing.T) {
+	env := newTestEnv(t)
+	claims := createTestUser(t, env)
+	root := createTestSyncRoot(t, env, claims.UserID, "thumbbomb")
+
+	chunk := func(typ string, data []byte) []byte {
+		var b bytes.Buffer
+		_ = binary.Write(&b, binary.BigEndian, uint32(len(data)))
+		b.WriteString(typ)
+		b.Write(data)
+		_ = binary.Write(&b, binary.BigEndian, crc32.ChecksumIEEE(append([]byte(typ), data...)))
+		return b.Bytes()
+	}
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:], 100000)
+	binary.BigEndian.PutUint32(ihdr[4:], 100000)
+	ihdr[8], ihdr[9] = 8, 2 // 8-bit RGB
+	var bomb bytes.Buffer
+	bomb.WriteString("\x89PNG\r\n\x1a\n")
+	bomb.Write(chunk("IHDR", ihdr))
+	bomb.Write(chunk("IEND", nil))
+
+	r := reqWithClaims("PUT", "/sync-roots/"+root.ID.String()+"/files?path=/bomb.png",
+		bytes.NewReader(bomb.Bytes()), claims)
+	r = withURLParams(r, "rootID", root.ID.String())
+	w := httptest.NewRecorder()
+	env.handler.UploadFile(w, r)
+	if w.Code != 200 {
+		t.Fatalf("upload: %d %s", w.Code, w.Body.String())
+	}
+	env.drainOutbox(t)
+
+	r2 := reqWithClaims("GET",
+		"/sync-roots/"+root.ID.String()+"/files/thumbnail?path=/bomb.png&size=64", nil, claims)
+	r2 = withURLParams(r2, "rootID", root.ID.String())
+	w2 := httptest.NewRecorder()
+	env.handler.Thumbnail(w2, r2)
+	if w2.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("status = %d, want 415; body=%s", w2.Code, w2.Body.String())
 	}
 }

@@ -119,8 +119,7 @@ func (h *FileHandler) PurgeTrash(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	root, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID)
-	if err != nil {
+	if _, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID); err != nil {
 		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
 		return
 	}
@@ -140,7 +139,7 @@ func (h *FileHandler) PurgeTrash(w http.ResponseWriter, r *http.Request) {
 	// cleanup, FS race with the retention sweep) must not block the DB purge,
 	// otherwise the trash list would carry zombie rows the user cannot remove.
 	if trashed.TrashPath != nil && *trashed.TrashPath != "" {
-		if err := h.storage.DeleteTrash(claims.UserID, root.Path, *trashed.TrashPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := h.storage.DeleteTrash(claims.UserID, rootID.String(), *trashed.TrashPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			slog.Warn("purge: storage delete failed", "file_id", fileID, "trash_path", *trashed.TrashPath, "error", err)
 		}
 	}

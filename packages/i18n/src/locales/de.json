@@ -54,6 +54,13 @@
     }
   },
   "settings": {
+    "reauth": {
+      "title": "Passwort bestätigen",
+      "description": "Gib dein aktuelles Passwort ein, um fortzufahren.",
+      "label": "Aktuelles Passwort",
+      "confirm": "Bestätigen",
+      "wrong": "Aktuelles Passwort ist falsch."
+    },
     "title": "Einstellungen",
     "subtitle": "Verwalte dein Konto und deine Sicherheitseinstellungen.",
     "language": "Sprache",
@@ -922,6 +929,7 @@
     "INVALID_SETUP_TOKEN": "Setup-Token ungültig.",
     "SETUP_ALREADY_COMPLETE": "Einrichtung bereits abgeschlossen.",
     "TOTP_NOT_ENABLED": "Zwei-Faktor-Authentifizierung nicht aktiv.",
+    "TOTP_ALREADY_ENABLED": "Zwei-Faktor-Authentifizierung ist bereits aktiv.",
     "TOTP_NOT_SET_UP": "TOTP nicht eingerichtet.",
     "INVALID_TOTP_CODE": "TOTP-Code ungültig.",
     "INVALID_BACKUP_CODE": "Backup-Code ungültig.",
@@ -954,6 +962,7 @@
     "INVALID_FROM_PATH": "Ungültiger Quellpfad.",
     "INVALID_TO_PATH": "Ungültiger Zielpfad.",
     "FROM_TO_PATHS_IDENTICAL": "Quell- und Zielpfad sind identisch.",
+    "DESTINATION_INSIDE_SOURCE": "Das Ziel liegt innerhalb der Quelle.",
     "PATH_REQUIRED": "Pfad erforderlich.",
     "NAME_REQUIRED": "Name erforderlich.",
     "DESTINATION_PATH_OCCUPIED": "Zielpfad bereits belegt.",
@@ -990,6 +999,7 @@
     "CHUNKS_MISSING": "Chunks fehlen.",
     "ASSEMBLED_SIZE_MISMATCH": "Zusammengesetzte Datei hat die falsche Größe.",
     "UPLOAD_SESSION_CLOSED": "Upload-Sitzung nimmt keine Chunks mehr an.",
+    "TOO_MANY_UPLOAD_SESSIONS": "Zu viele laufende Uploads. Bitte gleich erneut versuchen.",
     "ASSEMBLY_ABANDONED": "Zusammensetzen nach mehreren Versuchen abgebrochen.",
     "INVALID_VERSION": "Ungültige Version.",
     "INVALID_SHARE_ID": "Ungültige Freigabe-ID.",

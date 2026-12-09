@@ -171,7 +171,7 @@ func newRig(t *testing.T) *rig {
 
 	authCfg := config.AuthConfig{JWTSecret: "test-secret"}
 	appPasswords := repository.NewAppPasswordRepository(p)
-	h := webdav.NewHandler(users, appPasswords, syncRoots, files, stor, coord, authCfg)
+	h := webdav.NewHandler(users, appPasswords, syncRoots, files, stor, coord, authCfg, 1)
 
 	return &rig{
 		pool: p, users: users, appPasswords: appPasswords,
@@ -424,6 +424,48 @@ func TestPut_NewFile_IsFirstClassMutation(t *testing.T) {
 	get := r.do(t, u, "GET", "/Docs/report.txt", nil, "")
 	if get.Code != http.StatusOK || get.Body.String() != string(payload) {
 		t.Errorf("GET after PUT = %d %q, want 200 %q", get.Code, get.Body.String(), payload)
+	}
+}
+
+func TestPut_OverLimitIsRejected(t *testing.T) {
+	r := newRig(t)
+	u := r.makeUser(t)
+	root := r.makeRoot(t, u.ID, "Docs")
+	big := bytes.Repeat([]byte("a"), 1024*1024+1)
+
+	// Known length is refused up front; unknown length hits the body limit.
+	rec := r.do(t, u, "PUT", "/Docs/big.bin", bytes.NewReader(big), "")
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("PUT with Content-Length = %d, want 413", rec.Code)
+	}
+	req := httptest.NewRequest("PUT", "/Docs/big2.bin", io.MultiReader(bytes.NewReader(big)))
+	req.SetBasicAuth(u.Username, r.davSecret(t, u))
+	rec = httptest.NewRecorder()
+	r.handler.ServeHTTP(rec, req)
+	if rec.Code < 400 {
+		t.Fatalf("chunked PUT = %d, want error", rec.Code)
+	}
+	for _, name := range []string{"/big.bin", "/big2.bin"} {
+		if _, err := r.files.FindByPath(context.Background(), root.ID, name); err == nil {
+			t.Fatalf("%s must not exist", name)
+		}
+	}
+}
+
+func TestLocks_AreScopedPerUser(t *testing.T) {
+	r := newRig(t)
+	a := r.makeUser(t)
+	b := r.makeUser(t)
+	r.makeRoot(t, a.ID, "Docs")
+	r.makeRoot(t, b.ID, "Docs")
+
+	lockBody := `<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner>a</D:owner></D:lockinfo>`
+	if rec := r.do(t, a, "LOCK", "/Docs", strings.NewReader(lockBody), "infinity"); rec.Code != http.StatusOK {
+		t.Fatalf("LOCK by owner: %d %s", rec.Code, rec.Body.String())
+	}
+	rec := r.do(t, b, "PUT", "/Docs/f.txt", strings.NewReader("x"), "")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("PUT by other user = %d, want 201\nbody: %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -813,6 +855,12 @@ func TestMove_RenamesFile(t *testing.T) {
 	if get.Body.String() != "payload" {
 		t.Errorf("GET new = %q, want payload", get.Body.String())
 	}
+
+	// A folder cannot be moved below itself.
+	r.putFile(t, u, root, "/dir/x.txt", []byte("x"))
+	if rec := r.doMove(t, u, "/Docs/dir", "/Docs/dir/sub"); rec.Code >= 500 || rec.Code < 400 {
+		t.Errorf("MOVE into self = %d, want 4xx", rec.Code)
+	}
 }
 
 // ─── Slice 9: user isolation + authentication ────────────────────────────────
@@ -877,6 +925,24 @@ func TestAuth_Rejections(t *testing.T) {
 	r.handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Errorf("wrong password = %d, want 401", rec.Code)
+	}
+}
+
+func TestPropfind_InfiniteDepthRejected(t *testing.T) {
+	r := newRig(t)
+	u := r.makeUser(t)
+
+	rec := r.do(t, u, "PROPFIND", "/", nil, "infinity")
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("PROPFIND depth infinity = %d, want 403", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "propfind-finite-depth") {
+		t.Errorf("body missing propfind-finite-depth: %s", rec.Body.String())
+	}
+
+	// A missing Depth header is served as Depth: 1.
+	if rec := r.do(t, u, "PROPFIND", "/", nil, ""); rec.Code != http.StatusMultiStatus {
+		t.Errorf("PROPFIND without Depth = %d, want 207", rec.Code)
 	}
 }
 

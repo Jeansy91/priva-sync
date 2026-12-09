@@ -22,7 +22,7 @@ func TestRegisterPasskeyFinish_SucceedsWithValidCeremony(t *testing.T) {
 	claims := createTestUser(t, env)
 	va := newVirtualAuthenticator(t)
 
-	beginReq := reqWithClaims(http.MethodPost, "/api/v1/auth/passkey/register/begin", nil, claims)
+	beginReq := reqWithClaims(http.MethodPost, "/api/v1/auth/passkey/register/begin", pwReader(), claims)
 	beginW := httptest.NewRecorder()
 	authH.RegisterPasskeyBegin(beginW, beginReq)
 	if beginW.Code != http.StatusOK {
@@ -67,7 +67,7 @@ func TestRegisterPasskeyFinish_DefaultsNameWhenBlank(t *testing.T) {
 	claims := createTestUser(t, env)
 	va := newVirtualAuthenticator(t)
 
-	beginReq := reqWithClaims(http.MethodPost, "/api/v1/auth/passkey/register/begin", nil, claims)
+	beginReq := reqWithClaims(http.MethodPost, "/api/v1/auth/passkey/register/begin", pwReader(), claims)
 	beginW := httptest.NewRecorder()
 	authH.RegisterPasskeyBegin(beginW, beginReq)
 	var begun beginPasskeyResponse
@@ -101,7 +101,7 @@ func TestPasskeyLoginFinish_SucceedsWithValidCeremonyAndIssuesTokens(t *testing.
 	va := newVirtualAuthenticator(t)
 
 	// Register the passkey first so login has something to validate against.
-	regBeginReq := reqWithClaims(http.MethodPost, "/api/v1/auth/passkey/register/begin", nil, claims)
+	regBeginReq := reqWithClaims(http.MethodPost, "/api/v1/auth/passkey/register/begin", pwReader(), claims)
 	regBeginW := httptest.NewRecorder()
 	authH.RegisterPasskeyBegin(regBeginW, regBeginReq)
 	var regBegun beginPasskeyResponse
@@ -195,7 +195,7 @@ func TestPasskeyLoginFinish_RejectsDisabledAccount(t *testing.T) {
 	claims := createTestUser(t, env)
 	va := newVirtualAuthenticator(t)
 
-	regBeginReq := reqWithClaims(http.MethodPost, "/api/v1/auth/passkey/register/begin", nil, claims)
+	regBeginReq := reqWithClaims(http.MethodPost, "/api/v1/auth/passkey/register/begin", pwReader(), claims)
 	regBeginW := httptest.NewRecorder()
 	authH.RegisterPasskeyBegin(regBeginW, regBeginReq)
 	var regBegun beginPasskeyResponse

@@ -21,7 +21,7 @@ services:
       # dem Prefix, doppelter zwischen den Ebenen (siehe config.go).
       # ── Pflicht ─────────────────────────────────────────────────────────────
       PRIVASYNC_DATABASE__URL:          "postgres://privasync:${DB_PASSWORD}@db:5432/privasync"
-      PRIVASYNC_AUTH__JWT_SECRET:       "${JWT_SECRET}"
+      PRIVASYNC_AUTH__JWT_SECRET:       "${JWT_SECRET:?JWT_SECRET is required}"
 
       # ── Server ──────────────────────────────────────────────────────────────
       PRIVASYNC_SERVER__HOST:           "0.0.0.0"

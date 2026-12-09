@@ -3,8 +3,10 @@ package handler
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"errors"
 	"image"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,8 +43,10 @@ func decodeHEIC(s storageReader, userID uuid.UUID, rootID, filePath string) (ima
 	_ = outFile.Close()
 	defer os.Remove(outPath)
 
+	ctx, cancel := context.WithTimeout(context.Background(), thumbExecTimeout)
+	defer cancel()
 	//#nosec G702 -- args are server-generated os.CreateTemp paths, never user input
-	cmd := exec.Command(bin, "-q", "85", srcTmp.Name(), outPath)
+	cmd := exec.CommandContext(ctx, bin, "-q", "85", srcTmp.Name(), outPath)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -52,8 +56,7 @@ func decodeHEIC(s storageReader, userID uuid.UUID, rootID, filePath string) (ima
 	if err != nil {
 		return nil, err
 	}
-	img, _, err := image.Decode(bytes.NewReader(data))
-	return img, err
+	return decodeImageLimited(data)
 }
 
 // extractFirstComicImage liefert das erste Bild eines Comic-Archivs
@@ -101,8 +104,11 @@ func firstZipImage(path string) (image.Image, error) {
 		return nil, err
 	}
 	defer rc.Close()
-	img, _, err := image.Decode(rc)
-	return img, err
+	data, err := io.ReadAll(io.LimitReader(rc, thumbMaxEntryBytes))
+	if err != nil {
+		return nil, err
+	}
+	return decodeImageLimited(data)
 }
 
 func firstRarImage(path string) (image.Image, error) {
@@ -115,8 +121,10 @@ func firstRarImage(path string) (image.Image, error) {
 	}
 	// List contents, pick the natural-first image. `-tf` prints one entry per
 	// line; non-image lines fail isComicImage.
+	ctx, cancel := context.WithTimeout(context.Background(), thumbExecTimeout)
+	defer cancel()
 	//#nosec G702 -- `path` is a server-generated os.CreateTemp name, not user input
-	list := exec.Command(bin, "-tf", path)
+	list := exec.CommandContext(ctx, bin, "-tf", path)
 	var listOut bytes.Buffer
 	list.Stdout = &listOut
 	if err := list.Run(); err != nil {
@@ -138,15 +146,14 @@ func firstRarImage(path string) (image.Image, error) {
 	// stops libarchive from treating an archive entry named like `-x` as an
 	// option flag; names[0] is attacker-controlled (from the uploaded archive).
 	//#nosec G702 -- entry name is guarded by the `--` option terminator; no shell, exec.Command with a fixed binary
-	extract := exec.Command(bin, "-xOf", path, "--", names[0])
+	extract := exec.CommandContext(ctx, bin, "-xOf", path, "--", names[0])
 	var out, stderr bytes.Buffer
 	extract.Stdout = &out
 	extract.Stderr = &stderr
 	if err := extract.Run(); err != nil {
 		return nil, errors.New("bsdtar: " + stderr.String())
 	}
-	img, _, err := image.Decode(bytes.NewReader(out.Bytes()))
-	return img, err
+	return decodeImageLimited(out.Bytes())
 }
 
 func isComicImage(name string) bool {

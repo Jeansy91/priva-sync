@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import userEvent from '@testing-library/user-event'
 import { renderWithI18n } from '../../test/renderWithI18n'
+import { confirmReauth } from '../../test/reauth'
 import { apiClient } from '../../store/auth'
 import { AppPasswordSection } from './AppPasswordSection'
 
@@ -44,8 +45,9 @@ describe('AppPasswordSection — creating', () => {
     await userEvent.click(await findByText('Geräte-Passwort erzeugen'))
     await userEvent.type(getByLabelText('Für welches Gerät oder Programm?'), 'Laptop')
     await userEvent.click(getByRole('button', { name: 'Erzeugen' }))
+    await confirmReauth(userEvent.setup())
 
-    expect(create).toHaveBeenCalledWith('Laptop')
+    expect(create).toHaveBeenCalledWith('Laptop', 'secret-pw')
     expect(await findByText('abcd-efgh-ijkl-mnop')).toBeInTheDocument()
     expect(await findByText(/nur ein einziges Mal angezeigt/)).toBeInTheDocument()
   })

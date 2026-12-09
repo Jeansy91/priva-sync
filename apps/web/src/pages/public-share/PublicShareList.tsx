@@ -8,15 +8,13 @@ type Entry = PublicShareView['entries'][number]
 
 interface Props {
   entries: Entry[]
-  /** Owner-side path of the currently shown directory (used only to derive relative paths). */
-  viewPath: string
   downloadURL: (sub: string) => string
   onOpenFolder: (name: string) => void
 }
 
 const GRID = 'grid grid-cols-[1fr_40px] sm:grid-cols-[1fr_110px_44px] items-center gap-2 px-3 sm:px-4'
 
-export default function PublicShareList({ entries, viewPath, downloadURL, onOpenFolder }: Props) {
+export default function PublicShareList({ entries, downloadURL, onOpenFolder }: Props) {
   const { t } = useTranslation()
   return (
     <div role="table" aria-label={t('shares.publicLabel')} className="rounded-lg border border-border overflow-hidden">
@@ -29,9 +27,8 @@ export default function PublicShareList({ entries, viewPath, downloadURL, onOpen
         <p className="py-10 text-center text-sm text-muted-foreground">{t('shares.publicEmpty')}</p>
       )}
       {entries.map((e) => {
-        const rel = e.path.startsWith(viewPath)
-          ? e.path.slice(viewPath.length).replace(/^\//, '')
-          : e.name
+        // Entry paths are already relative to the share root.
+        const rel = e.path
         return (
           <div
             key={e.path}

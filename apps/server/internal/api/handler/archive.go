@@ -2,7 +2,6 @@ package handler
 
 import (
 	"archive/zip"
-	"bytes"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -52,16 +51,20 @@ func (h *FileHandler) ListArchive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The whole ZIP is streamed into memory: archive/zip needs an io.ReaderAt
-	// for random access. Very large archives would want a file-handle variant;
-	// this is the pragmatic middle.
-	var buf bytes.Buffer
-	if err := h.storage.ServeFile(claims.UserID, root.ID.String(), cleanPath, &buf); err != nil {
+	// archive/zip reads through the file handle's ReaderAt; nothing is buffered.
+	f, err := h.storage.Open(claims.UserID, root.ID.String(), cleanPath)
+	if err != nil {
+		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
 		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
 		return
 	}
 
-	reader, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	reader, err := zip.NewReader(f, st.Size())
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_ARCHIVE", "could not read archive")
 		return
@@ -100,13 +103,19 @@ func (h *FileHandler) MountArchive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var buf bytes.Buffer
-	if err := h.storage.ServeFile(share.UserID, share.SyncRootID.String(), cleanPath, &buf); err != nil {
+	f, err := h.storage.Open(share.UserID, share.SyncRootID.String(), cleanPath)
+	if err != nil {
+		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
 		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
 		return
 	}
 
-	reader, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	reader, err := zip.NewReader(f, st.Size())
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_ARCHIVE", "could not read archive")
 		return

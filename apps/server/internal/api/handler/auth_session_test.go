@@ -98,6 +98,20 @@ func TestLogin_RejectsDisabledAccount(t *testing.T) {
 	assertCode(t, w, ErrAccountDisabled)
 }
 
+// A wrong password must not reveal that the account is disabled.
+func TestLogin_DisabledAccountWithWrongPasswordIs401(t *testing.T) {
+	h, env := newSessionEnv(t)
+	u := seedUserWithPassword(t, env, "correct-password")
+	if err := env.users.SetActive(context.Background(), u.ID, false); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	w := postJSON(h.Login, "/auth/login", `{"username":"`+u.Username+`","password":"wrong-password"}`)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401; body=%s", w.Code, w.Body.String())
+	}
+	assertCode(t, w, ErrInvalidCredentials)
+}
+
 func TestLogin_SucceedsAndSetsRefreshCookie(t *testing.T) {
 	h, env := newSessionEnv(t)
 	u := seedUserWithPassword(t, env, "correct-password")
@@ -300,6 +314,52 @@ func TestRefresh_WithinGraceIssuesAccessTokenWithoutRotating(t *testing.T) {
 	}
 }
 
+// Presenting a retired token after its grace window ends the whole session
+// family, including the token that replaced it.
+func TestRefresh_ReuseAfterGraceRevokesNewToken(t *testing.T) {
+	h, env := newSessionEnv(t)
+	u := seedUserWithPassword(t, env, "pw")
+	old := "refresh-" + uniqueSuffix()
+	if err := env.users.CreateRefreshToken(context.Background(), u.ID, old, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("create refresh token: %v", err)
+	}
+
+	r := httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
+	r.AddCookie(&http.Cookie{Name: "refresh_token", Value: old})
+	w := httptest.NewRecorder()
+	h.Refresh(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("rotate: status = %d; body=%s", w.Code, w.Body.String())
+	}
+	var fresh *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if c.Name == "refresh_token" {
+			fresh = c
+		}
+	}
+	if fresh == nil {
+		t.Fatal("rotation set no refresh cookie")
+	}
+
+	// Simulate an elapsed grace window.
+	if _, err := env.pool.Exec(context.Background(),
+		`UPDATE refresh_tokens SET rotated_at = NOW() - INTERVAL '1 hour' WHERE user_id = $1 AND rotated_at IS NOT NULL`,
+		u.ID); err != nil {
+		t.Fatalf("age rotated_at: %v", err)
+	}
+
+	// Order matters: the old token must be presented first.
+	for _, c := range []struct{ name, tok string }{{"old", old}, {"new", fresh.Value}} {
+		r := httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
+		r.AddCookie(&http.Cookie{Name: "refresh_token", Value: c.tok})
+		w := httptest.NewRecorder()
+		h.Refresh(w, r)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("%s token: status = %d, want 401; body=%s", c.name, w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestRefresh_RejectsRotatedTokenAfterGrace(t *testing.T) {
 	h, env := newSessionEnv(t)
 	h.cfg.RefreshRotationGrace = 0
@@ -365,5 +425,41 @@ func TestRefresh_DropsRotatedTokensPastTheGraceWindow(t *testing.T) {
 
 	if _, err := env.users.FindRefreshToken(context.Background(), stale); err == nil {
 		t.Errorf("stale rotated token survived the sweep")
+	}
+}
+
+// Deactivating an account must end its sessions for good: reactivation may
+// not make an old refresh cookie valid again.
+func TestRefresh_DeactivateReactivateRevokesOldSession(t *testing.T) {
+	h, env := newSessionEnv(t)
+	u := seedUserWithPassword(t, env, "correct-password")
+	w := postJSON(h.Login, "/auth/login", `{"username":"`+u.Username+`","password":"correct-password"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("login: status = %d; body=%s", w.Code, w.Body.String())
+	}
+	var cookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if c.Name == "refresh_token" {
+			cookie = c
+		}
+	}
+	if cookie == nil {
+		t.Fatal("login set no refresh cookie")
+	}
+
+	ctx := context.Background()
+	if err := env.users.SetActive(ctx, u.ID, false); err != nil {
+		t.Fatalf("deactivate: %v", err)
+	}
+	if err := env.users.SetActive(ctx, u.ID, true); err != nil {
+		t.Fatalf("reactivate: %v", err)
+	}
+
+	r := httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
+	r.AddCookie(cookie)
+	rw := httptest.NewRecorder()
+	h.Refresh(rw, r)
+	if rw.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401; body=%s", rw.Code, rw.Body.String())
 	}
 }

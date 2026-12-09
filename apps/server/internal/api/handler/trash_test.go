@@ -2,8 +2,10 @@ package handler
 
 import (
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 
 	"github.com/google/uuid"
@@ -152,6 +154,38 @@ func TestPurgeTrash_RemovesRecord(t *testing.T) {
 	}
 	if len(remaining) != 0 {
 		t.Errorf("trash still holds %d records after purge", len(remaining))
+	}
+}
+
+func TestPurgeTrash_RemovesBytesFromDisk(t *testing.T) {
+	env := newTestEnv(t)
+	claims := createTestUser(t, env)
+	root := createTestSyncRoot(t, env, claims.UserID, "root1")
+	fileID := trashFile(t, env, claims, root, "/x.txt")
+
+	trashDir := filepath.Join(env.storDir, claims.UserID.String(), root.ID.String(), ".trash")
+	countFiles := func() (n int) {
+		_ = filepath.WalkDir(trashDir, func(_ string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				n++
+			}
+			return nil
+		})
+		return n
+	}
+	if countFiles() != 1 {
+		t.Fatalf("expected 1 file under .trash before purge, got %d", countFiles())
+	}
+
+	r := reqWithClaims(http.MethodDelete, "/sync-roots/"+root.ID.String()+"/trash/"+fileID.String(), nil, claims)
+	r = withURLParams(r, "rootID", root.ID.String(), "fileID", fileID.String())
+	w := httptest.NewRecorder()
+	env.handler.PurgeTrash(w, r)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204; body=%s", w.Code, w.Body.String())
+	}
+	if n := countFiles(); n != 0 {
+		t.Errorf("%d file(s) still on disk under .trash after purge", n)
 	}
 }
 

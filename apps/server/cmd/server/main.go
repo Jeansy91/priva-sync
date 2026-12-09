@@ -363,7 +363,7 @@ func run() error {
 	// port has no second factor and no interactive client to slow an attacker
 	// down, so the listener itself is the only brake.
 	appPasswords := repository.NewAppPasswordRepository(pool)
-	webdavHandler := webdav.NewHandler(users, appPasswords, syncRoots, files, stor, coord, cfg.Auth)
+	webdavHandler := webdav.NewHandler(users, appPasswords, syncRoots, files, stor, coord, cfg.Auth, cfg.Storage.MaxUploadSizeMB)
 	webdavTrusted, _ := httpx.ParseTrustedProxies(cfg.Server.TrustedProxies)
 	webdavRL := middleware.NewRateLimiter(webdavRateLimitPerSecond, webdavRateLimitBurst)
 
