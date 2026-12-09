@@ -31,7 +31,7 @@ pub struct OsStore {
 
 impl Default for OsStore {
     fn default() -> Self {
-        Self { service: "PrivaSync".to_string() }
+        Self { service: crate::app_id::identifier().to_string() }
     }
 }
 
@@ -132,6 +132,11 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Mutex;
+
+    #[test]
+    fn os_store_uses_app_identifier_as_service() {
+        assert_eq!(OsStore::default().service, crate::app_id::identifier());
+    }
 
     #[derive(Default)]
     struct MockStore {
