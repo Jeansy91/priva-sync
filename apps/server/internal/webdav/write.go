@@ -15,6 +15,7 @@ import (
 	"lukechampine.com/blake3"
 
 	"privasync/server/internal/repository"
+	"privasync/server/internal/storage"
 	syncpkg "privasync/server/internal/sync"
 )
 
@@ -50,6 +51,9 @@ func (d *davFS) openForWrite(ctx context.Context, name string) (gwebdav.File, er
 	}
 
 	staging, tmp, err := d.h.stor.CreateStaging(d.userID, root.ID.String(), sub)
+	if errors.Is(err, storage.ErrReservedPath) || errors.Is(err, storage.ErrInvalidUserPath) {
+		return nil, os.ErrPermission // central path rules (reserved names, limits)
+	}
 	if err != nil {
 		return nil, err
 	}

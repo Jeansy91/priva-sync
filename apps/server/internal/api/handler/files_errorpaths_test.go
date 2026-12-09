@@ -140,7 +140,7 @@ func (f fakeTrashStore) ListTrash(context.Context, uuid.UUID) ([]model.File, err
 	}
 	return nil, nil
 }
-func (f fakeTrashStore) FindTrashedByID(_ context.Context, fileID, _ uuid.UUID) (*model.File, error) {
+func (f fakeTrashStore) FindTrashedByID(_ context.Context, fileID, _, _ uuid.UUID) (*model.File, error) {
 	if e := f.errOn["FindTrashedByID"]; e != nil {
 		return nil, e
 	}

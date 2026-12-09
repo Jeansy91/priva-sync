@@ -13,6 +13,7 @@ import (
 	"privasync/server/internal/outbox"
 	"privasync/server/internal/repository"
 	sseevents "privasync/server/internal/sse/events"
+	"privasync/server/internal/storage"
 )
 
 // MoveCmd describes a rename of an existing file inside one sync root.
@@ -49,6 +50,9 @@ type MoveResult struct {
 //
 // repository.ErrNotFound is returned verbatim when the source row is gone.
 func (c *Impl) MoveFile(ctx context.Context, cmd MoveCmd) (MoveResult, error) {
+	if err := storage.ValidateUserPath(cmd.To); err != nil {
+		return MoveResult{}, err
+	}
 	if insideOrSame(cmd.From, cmd.To) {
 		return MoveResult{}, ErrDestinationInsideSource
 	}

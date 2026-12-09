@@ -14,6 +14,7 @@ import (
 	"privasync/server/internal/outbox"
 	"privasync/server/internal/repository"
 	sseevents "privasync/server/internal/sse/events"
+	"privasync/server/internal/storage"
 )
 
 // CopyCmd describes the duplication of an existing file or folder inside one
@@ -49,6 +50,9 @@ type CopyResult struct {
 // 409. quota.ErrExceeded surfaces verbatim for a 507. repository.ErrNotFound
 // is returned when neither a row nor any descendant exists at cmd.From.
 func (c *Impl) CopyFile(ctx context.Context, cmd CopyCmd) (CopyResult, error) {
+	if err := storage.ValidateUserPath(cmd.To); err != nil {
+		return CopyResult{}, err
+	}
 	if insideOrSame(cmd.From, cmd.To) {
 		return CopyResult{}, ErrDestinationInsideSource
 	}
@@ -141,6 +145,11 @@ func (c *Impl) copyDirectory(ctx context.Context, cmd CopyCmd, rootID uuid.UUID)
 		return CopyResult{}, err
 	}
 
+	entries, err := c.files.SubtreeEntries(ctx, cmd.SyncRootID, cmd.From)
+	if err != nil {
+		return CopyResult{}, err
+	}
+
 	actor := resolveActor(cmd.ActorUserID, cmd.UserID)
 	dir, err := c.files.CopyDirectory(ctx, cmd.SyncRootID, cmd.From, cmd.To, actor)
 	if errors.Is(err, repository.ErrConflict) {
@@ -153,6 +162,7 @@ func (c *Impl) copyDirectory(ctx context.Context, cmd CopyCmd, rootID uuid.UUID)
 	err = c.withMutationTx(ctx, func(tx pgx.Tx, batch *outbox.Batch) error {
 		if err := batch.Add(CopyPayload{
 			UserID: cmd.UserID, RootID: rootID, From: cmd.From, To: cmd.To,
+			Tree: true, Entries: entries,
 		}); err != nil {
 			return err
 		}

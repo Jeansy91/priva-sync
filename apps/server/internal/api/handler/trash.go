@@ -124,7 +124,7 @@ func (h *FileHandler) PurgeTrash(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	trashed, err := h.trash.FindTrashedByID(r.Context(), fileID, claims.UserID)
+	trashed, err := h.trash.FindTrashedByID(r.Context(), fileID, rootID, claims.UserID)
 	if errors.Is(err, repository.ErrNotFound) {
 		writeError(w, http.StatusNotFound, ErrTrashedNotFound, "trashed file not found")
 		return
@@ -139,7 +139,7 @@ func (h *FileHandler) PurgeTrash(w http.ResponseWriter, r *http.Request) {
 	// cleanup, FS race with the retention sweep) must not block the DB purge,
 	// otherwise the trash list would carry zombie rows the user cannot remove.
 	if trashed.TrashPath != nil && *trashed.TrashPath != "" {
-		if err := h.storage.DeleteTrash(claims.UserID, rootID.String(), *trashed.TrashPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := h.storage.DeleteTrash(claims.UserID, trashed.SyncRootID.String(), *trashed.TrashPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			slog.Warn("purge: storage delete failed", "file_id", fileID, "trash_path", *trashed.TrashPath, "error", err)
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -101,6 +102,9 @@ func (s *Service) Open(userID uuid.UUID, rootID, filePath string) (*os.File, err
 // guarded by safePath; the caller owns closing and (on failure) removing the
 // staging file.
 func (s *Service) CreateStaging(userID uuid.UUID, rootID, targetPath string) (string, *os.File, error) {
+	if err := ValidateUserPath(targetPath); err != nil {
+		return "", nil, err
+	}
 	staging := targetPath + ".staging-" + uuid.NewString()
 	root, rel, err := s.open(userID, rootID, staging)
 	if err != nil {
@@ -366,6 +370,57 @@ func (s *Service) CopyPath(userID uuid.UUID, rootID, fromPath, toPath string) er
 	})
 }
 
+// CopyEntries duplicates a folder subtree from fromPath to toPath, but only
+// the entries listed (paths relative to fromPath, directories with a trailing
+// "/"). The list comes from the database rows, so files that merely sit on
+// disk -- trash blobs, staging leftovers -- are never copied, and nothing is
+// duplicated that was not booked against quota. A listed file missing on disk
+// is skipped (crash-safe retry, same as CopyPath).
+func (s *Service) CopyEntries(userID uuid.UUID, rootID, fromPath, toPath string, entries []string) error {
+	dstRoot, err := s.safePath(userID, rootID, toPath)
+	if err != nil {
+		return fmt.Errorf("invalid destination path: %w", err)
+	}
+	if err := os.MkdirAll(dstRoot, 0755); err != nil {
+		return fmt.Errorf("creating destination directory: %w", err)
+	}
+	for _, e := range entries {
+		isDir := strings.HasSuffix(e, "/")
+		rel := strings.Trim(e, "/")
+		if rel == "" || ValidateUserPath(rel) != nil {
+			continue // reserved or malformed names are never copied
+		}
+		srcAbs, err := s.safePath(userID, rootID, path.Join(fromPath, rel))
+		if err != nil {
+			return fmt.Errorf("invalid source path: %w", err)
+		}
+		dstAbs, err := s.safePath(userID, rootID, path.Join(toPath, rel))
+		if err != nil {
+			return fmt.Errorf("invalid destination path: %w", err)
+		}
+		if isDir {
+			if err := os.MkdirAll(dstAbs, 0755); err != nil {
+				return fmt.Errorf("creating directory: %w", err)
+			}
+			continue
+		}
+		info, err := os.Lstat(srcAbs)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("stat source: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if err := copyRegularFile(srcAbs, dstAbs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // copyRegularFile streams the bytes of src into dst, creating parent
 // directories as needed. Shared by CopyFile and the directory walk in
 // CopyPath.
@@ -619,6 +674,9 @@ func (s *Service) DeleteChunkDir(sessionID fmt.Stringer) error {
 // sync feature so the on-disk tree mirrors the DB and recovery can detect it.
 // Idempotent — existing dirs are not an error.
 func (s *Service) MakeDir(userID uuid.UUID, rootID, dirPath string) error {
+	if err := ValidateUserPath(dirPath); err != nil {
+		return err
+	}
 	root, rel, err := s.open(userID, rootID, dirPath)
 	if err != nil {
 		return err

@@ -33,12 +33,17 @@ type RenamePayload struct {
 
 func (RenamePayload) Kind() outbox.Kind { return outbox.KindStorageRename }
 
-// CopyPayload copies a file's bytes to a second path (conflict-copy).
+// CopyPayload copies a file's bytes to a second path (conflict-copy) or, with
+// Tree set, a folder subtree. A tree copy duplicates exactly Entries -- the
+// rows the database booked (paths relative to From, directories with a
+// trailing "/") -- and nothing else that happens to lie on disk.
 type CopyPayload struct {
-	UserID uuid.UUID `json:"user_id"`
-	RootID uuid.UUID `json:"root_id"`
-	From   string    `json:"from"`
-	To     string    `json:"to"`
+	UserID  uuid.UUID `json:"user_id"`
+	RootID  uuid.UUID `json:"root_id"`
+	From    string    `json:"from"`
+	To      string    `json:"to"`
+	Tree    bool      `json:"tree,omitempty"`
+	Entries []string  `json:"entries,omitempty"`
 }
 
 func (CopyPayload) Kind() outbox.Kind { return outbox.KindStorageCopy }
@@ -84,6 +89,9 @@ func BuildHandlers(stor *storage.Service, hub *sse.Hub, mailer *mail.Mailer, use
 		return stor.MoveFile(p.UserID, p.RootID.String(), p.From, p.To)
 	})
 	outbox.Register(reg, func(_ context.Context, p CopyPayload) error {
+		if p.Tree {
+			return stor.CopyEntries(p.UserID, p.RootID.String(), p.From, p.To, p.Entries)
+		}
 		return stor.CopyPath(p.UserID, p.RootID.String(), p.From, p.To)
 	})
 	outbox.Register(reg, func(_ context.Context, p TrashPayload) error {
