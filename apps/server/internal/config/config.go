@@ -200,6 +200,11 @@ func validate(cfg *Config) error {
 	if isPlaceholderSecret(cfg.DocumentServer.JWTSecret) {
 		return fmt.Errorf("document_server.jwt_secret must not be a placeholder value")
 	}
+	// The secret is shared with another service; a short one is brute-forceable
+	// from a captured editor config. Empty stays legal (feature off).
+	if s := cfg.DocumentServer.JWTSecret; s != "" && len(s) < 32 {
+		return fmt.Errorf("document_server.jwt_secret must be at least 32 characters")
+	}
 	if cfg.Database.URL == "" {
 		return fmt.Errorf("database.url is required")
 	}

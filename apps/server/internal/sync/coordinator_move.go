@@ -142,6 +142,7 @@ func (c *Impl) MoveFile(ctx context.Context, cmd MoveCmd) (MoveResult, error) {
 	if err != nil {
 		return MoveResult{}, err
 	}
+	c.refreshShareSidecars(ctx, cmd.SyncRootID, cmd.To)
 	return MoveResult{File: moved}, nil
 }
 
@@ -190,6 +191,7 @@ func (c *Impl) moveDirectory(ctx context.Context, cmd MoveCmd, rootID uuid.UUID)
 	if err != nil {
 		return MoveResult{}, err
 	}
+	c.refreshShareSidecars(ctx, cmd.SyncRootID, cmd.To)
 	return MoveResult{File: moved}, nil
 }
 

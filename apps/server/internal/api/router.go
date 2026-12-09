@@ -91,11 +91,20 @@ func NewRouter(
 	// Update-feed rate limit: 1 req/s, burst 30 per IP.
 	updateRL := middleware.NewRateLimiter(1, 30)
 
+	// Anonymous share endpoints: a page view makes a handful of calls, a
+	// download one more; 2 req/s with a burst of 60 per IP leaves browsing
+	// untouched and stops bulk scraping and ZIP hammering.
+	publicShareRL := middleware.NewRateLimiter(2, 60)
+
 	// ─── Handler ─────────────────────────────────────────────────────────────
 
 	clientsRepo := repository.NewClientRepository(pool)
 	passkeysRepo := repository.NewPasskeyRepository(pool)
-	officeCfg := officedoc.Config{URL: cfg.DocumentServer.URL, JWTSecret: cfg.DocumentServer.JWTSecret}
+	officeCfg := officedoc.Config{
+		URL: cfg.DocumentServer.URL, JWTSecret: cfg.DocumentServer.JWTSecret,
+		// The save-back token gets a key of its own, derived from the auth secret.
+		CallbackSecret: officedoc.DeriveCallbackSecret(cfg.Auth.JWTSecret),
+	}
 	appPasswordsRepo := repository.NewAppPasswordRepository(pool)
 	authH := handler.NewAuthHandler(users, audits, stor, mailer, cfg.Auth, cfg.Server.BaseURL, "PrivaSync").WithClients(clientsRepo).WithPasskeys(passkeysRepo).WithAppPasswords(appPasswordsRepo)
 	fileH := handler.NewFileHandler(files, syncRoots, conflicts, trash, users, shares, audits, stor, mailer, hub, quotaSvc, coord, cfg.Server.BaseURL, cfg.Storage.MaxUploadSizeMB, officeCfg)
@@ -133,10 +142,10 @@ func NewRouter(
 		// Installer listing for the web download page (public, rate-limited).
 		r.With(updateRL.Middleware).Get("/client/downloads", updateH.ListDownloads)
 
-		r.Get("/public/shares/{token}", shareH.PublicShare)
+		r.With(publicShareRL.Middleware).Get("/public/shares/{token}", shareH.PublicShare)
 		r.With(unlockRL.Middleware).Post("/public/shares/{token}/unlock", shareH.PublicShareUnlock)
-		r.Get("/public/shares/{token}/entries", shareH.PublicShareEntries)
-		r.Get("/public/shares/{token}/download", shareH.PublicShareDownload)
+		r.With(publicShareRL.Middleware).Get("/public/shares/{token}/entries", shareH.PublicShareEntries)
+		r.With(publicShareRL.Middleware).Get("/public/shares/{token}/download", shareH.PublicShareDownload)
 
 		// Auth (public)
 		r.Route("/auth", func(r chi.Router) {

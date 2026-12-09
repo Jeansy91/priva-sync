@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	gwebdav "golang.org/x/net/webdav"
 
@@ -34,17 +35,29 @@ type Handler struct {
 	authCfg      config.AuthConfig
 	maxUpload    int64
 	locksMu      sync.Mutex
-	locks        map[string]gwebdav.LockSystem
+	locks        map[string]*userLocks
+	lastSweep    time.Time
 }
 
 // lockSystem returns the per-user lock system, so one user's locks never
 // affect another user's paths.
-func (h *Handler) lockSystem(userID string) gwebdav.LockSystem {
+func (h *Handler) lockSystem(userID string) *userLocks {
 	h.locksMu.Lock()
 	defer h.locksMu.Unlock()
+	now := time.Now()
+	// Idle lock systems are dropped on the way past, so the map follows the
+	// number of users that actually hold locks rather than every user ever seen.
+	if now.Sub(h.lastSweep) >= lockSweepInterval {
+		h.lastSweep = now
+		for id, ls := range h.locks {
+			if id != userID && ls.idle(now) {
+				delete(h.locks, id)
+			}
+		}
+	}
 	ls, ok := h.locks[userID]
 	if !ok {
-		ls = gwebdav.NewMemLS()
+		ls = newUserLocks()
 		h.locks[userID] = ls
 	}
 	return ls
@@ -69,11 +82,14 @@ func NewHandler(
 		coord:        coord,
 		authCfg:      authCfg,
 		maxUpload:    maxUploadMB * 1024 * 1024,
-		locks:        map[string]gwebdav.LockSystem{},
+		locks:        map[string]*userLocks{},
+		lastSweep:    time.Now(),
 	}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	setSecurityHeaders(w, r)
+
 	userID, err := h.authenticate(r)
 	if err != nil {
 		w.Header().Set("WWW-Authenticate", `Basic realm="PrivaSync WebDAV"`)
@@ -86,9 +102,37 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if r.Method == http.MethodPut && h.maxUpload > 0 && r.ContentLength > h.maxUpload {
-		http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
-		return
+	if r.Method == http.MethodPut {
+		if h.maxUpload > 0 && r.ContentLength > h.maxUpload {
+			http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		// The write handle learns from this whether the body arrived intact.
+		r = trackPutBody(r)
+	} else {
+		// Every other method carries a small XML document at most.
+		if r.ContentLength > maxBodyNonPut {
+			http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxBodyNonPut)
+		}
+	}
+
+	locks := h.lockSystem(userID)
+	if r.Method == "LOCK" {
+		// A LOCK on an unmapped URL creates an empty resource (RFC 4918 9.10.4,
+		// x/net/webdav does the same). Office and Finder lock the name before
+		// they PUT to it, so the empty file is kept on purpose; it is an
+		// ordinary quota-neutral zero-byte file of the caller's own tree.
+		capLockTimeoutHeader(r)
+		// A fresh lock (no If header) over budget is refused with a proper
+		// status; the lock system enforces the same bound atomically.
+		if r.Header.Get("If") == "" && locks.full(time.Now()) {
+			http.Error(w, "Too many locks", http.StatusInsufficientStorage)
+			return
+		}
 	}
 
 	// Unbounded-depth listings are refused (RFC 4918 propfind-finite-depth).
@@ -108,7 +152,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	dav := &gwebdav.Handler{
 		Prefix:     "/",
 		FileSystem: fsys,
-		LockSystem: h.lockSystem(userID),
+		LockSystem: locks,
 	}
 	dav.ServeHTTP(w, r)
 }

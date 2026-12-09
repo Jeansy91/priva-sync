@@ -227,5 +227,5 @@ func uploadResolved(w http.ResponseWriter, r *http.Request, d mutationDeps, mc M
 		return
 	}
 
-	writeUploadResult(w, d.storage, mc.Owner, rootStr, stagingPath, result)
+	writeUploadResultUnder(w, d.storage, mc.Owner, rootStr, stagingPath, result, basePath)
 }

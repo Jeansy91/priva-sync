@@ -128,6 +128,9 @@ export interface PathShareInfo {
 export interface SharedMount {
   id:         string
   name:       string
+  // Mount-relative root: the server reports "/" and no longer discloses the
+  // giver's folder layout. Older servers sent the giver-absolute path; show
+  // `name` to the user either way.
   path:       string
   is_file:    boolean
   can_write:  boolean

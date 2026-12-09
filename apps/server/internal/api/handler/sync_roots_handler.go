@@ -224,6 +224,11 @@ func (h *FileHandler) streamSyncRootZip(
 		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
 		return
 	}
+	release, ok := acquireZipStream(w, "user:"+userID.String())
+	if !ok {
+		return
+	}
+	defer release()
 	// Archive-relative naming needs one spelling of the root; the repository
 	// accepts both.
 	queryPath := strings.TrimSuffix(subtreePath, "/")

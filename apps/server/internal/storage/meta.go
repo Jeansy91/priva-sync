@@ -174,29 +174,41 @@ func (s *Service) DeleteRootMeta(rootID uuid.UUID) error {
 
 // ─── Share ────────────────────────────────────────────────────────────────────
 
+// ShareMetaVersion marks sidecars written with the dual-link layout
+// (read_token/write_token with per-link expiry). Older snapshots carry only the
+// legacy single `token`; recovery treats the two differently, because the
+// legacy field is no longer a credential in the database.
+const ShareMetaVersion = 2
+
 // ShareMeta is the on-disk JSON representation of a share.
 type ShareMeta struct {
-	ID           string  `json:"id"`
-	UserID       string  `json:"user_id"`
-	SyncRootID   *string `json:"sync_root_id,omitempty"`
-	TargetUserID *string `json:"target_user_id,omitempty"`
-	Path         string  `json:"path"`
-	ShareType    string  `json:"share_type"`
-	Token        *string `json:"token,omitempty"`
-	PasswordHash *string `json:"password_hash,omitempty"`
-	ExpiresAt    *string `json:"expires_at,omitempty"`
-	CanWrite     bool    `json:"can_write"`
-	CreatedAt    string  `json:"created_at"`
+	Version        int     `json:"version"`
+	ID             string  `json:"id"`
+	UserID         string  `json:"user_id"`
+	SyncRootID     *string `json:"sync_root_id,omitempty"`
+	TargetUserID   *string `json:"target_user_id,omitempty"`
+	Path           string  `json:"path"`
+	ShareType      string  `json:"share_type"`
+	ReadToken      *string `json:"read_token,omitempty"`
+	WriteToken     *string `json:"write_token,omitempty"`
+	PasswordHash   *string `json:"password_hash,omitempty"`
+	ExpiresAt      *string `json:"expires_at,omitempty"`
+	ReadExpiresAt  *string `json:"read_expires_at,omitempty"`
+	WriteExpiresAt *string `json:"write_expires_at,omitempty"`
+	CanWrite       bool    `json:"can_write"`
+	CreatedAt      string  `json:"created_at"`
 }
 
 // WriteShareMeta persists share configuration to /data/shares/{id}.json.
 func (s *Service) WriteShareMeta(sh *model.Share) error {
 	meta := ShareMeta{
+		Version:      ShareMetaVersion,
 		ID:           sh.ID.String(),
 		UserID:       sh.UserID.String(),
 		Path:         sh.Path,
 		ShareType:    string(sh.ShareType),
-		Token:        sh.Token,
+		ReadToken:    sh.ReadToken,
+		WriteToken:   sh.WriteToken,
 		PasswordHash: sh.PasswordHash,
 		CanWrite:     sh.CanWrite,
 		CreatedAt:    sh.CreatedAt.UTC().Format(time.RFC3339),
@@ -212,6 +224,14 @@ func (s *Service) WriteShareMeta(sh *model.Share) error {
 	if sh.ExpiresAt != nil {
 		t := sh.ExpiresAt.UTC().Format(time.RFC3339)
 		meta.ExpiresAt = &t
+	}
+	if sh.ReadExpiresAt != nil {
+		t := sh.ReadExpiresAt.UTC().Format(time.RFC3339)
+		meta.ReadExpiresAt = &t
+	}
+	if sh.WriteExpiresAt != nil {
+		t := sh.WriteExpiresAt.UTC().Format(time.RFC3339)
+		meta.WriteExpiresAt = &t
 	}
 	return writeJSONFile(s.shareMetaPath(sh.ID), meta)
 }

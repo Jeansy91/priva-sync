@@ -66,7 +66,7 @@ func (h *FileHandler) OfficeCallback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, ErrTokenRequired, "token required")
 		return
 	}
-	claims, err := officedoc.ParseCallbackToken(h.officeCfg.JWTSecret, token)
+	claims, err := officedoc.ParseCallbackToken(h.officeCfg.CallbackSecret, token)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, ErrTokenInvalid, "token invalid or expired")
 		return

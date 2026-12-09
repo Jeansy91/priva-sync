@@ -161,7 +161,7 @@ func (h *ShareHandler) MintMountDownloadToken(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
-	token := mintDownloadToken(share.UserID, *share.SyncRootID, target)
+	token := mintDownloadToken(share.UserID, *share.SyncRootID, target, mountGrantOf(r))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token":      token,
 		"expires_in": int(downloadTokenTTL.Seconds()),

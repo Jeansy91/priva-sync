@@ -107,6 +107,12 @@ Drei Stolpersteine (häufigste Fehlkonfiguration):
    niemals `localhost`, wenn der Document-Server woanders läuft.
 3. **`document_server.jwt_secret` == JWT-Secret des Document-Servers**, sonst
    lehnt dieser die Editor-Config ab. Bewusst getrennt von `auth.jwt_secret`.
+   Mindestens 32 Zeichen (`openssl rand -hex 32`); ein kürzeres Secret lässt
+   den Server nicht starten. Das Secret signiert nur die Editor-Config: Das
+   Speichern aus dem Editor läuft über einen eigenen Schlüssel, den der Server
+   aus `auth.jwt_secret` ableitet und der den Document-Server nie erreicht.
+   Beim Update von einer Version davor sind offene Editor-Sitzungen einmal neu
+   zu öffnen (alte Speicher-Tokens werden nicht mehr akzeptiert).
 
 Kurz: `document_server.url` = Browser-Blickwinkel, `server.base_url` =
 Document-Server-Blickwinkel. Die beiden zu verwechseln ist der Standardfehler.

@@ -2,9 +2,12 @@ package repository
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,6 +34,15 @@ func (r *ShareRepository) writeMeta(sh *model.Share) {
 }
 
 const shareColumns = `id, user_id, sync_root_id, target_user_id, path, share_type, token, read_token, write_token, password_hash, expires_at, read_expires_at, write_expires_at, can_write, created_at`
+
+// prefixedShareColumns is shareColumns qualified with a table alias.
+func prefixedShareColumns(alias string) string {
+	cols := strings.Split(shareColumns, ", ")
+	for i, c := range cols {
+		cols[i] = alias + "." + c
+	}
+	return strings.Join(cols, ", ")
+}
 
 func scanShare(row interface{ Scan(...any) error }, s *model.Share) error {
 	return row.Scan(
@@ -148,30 +160,104 @@ func publicTokenColumn(kind string) (string, bool) {
 	}
 }
 
-// SetPublicToken sets the read or write token on a public share (owner-scoped),
-// returning the updated row so the handler can echo both links. The expiry is
-// part of the link's identity: it is set together with the token and a
-// regenerated link without a limit drops the old one.
-func (r *ShareRepository) SetPublicToken(ctx context.Context, shareID, ownerID uuid.UUID, kind, token string, expiresAt *time.Time) (*model.Share, error) {
-	col, ok := publicTokenColumn(kind)
-	if !ok {
-		return nil, ErrNotFound
+// newShareToken returns a fresh opaque link token (same shape the handlers mint).
+func newShareToken() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
 	}
+	return hex.EncodeToString(b), nil
+}
+
+// lockPublicShareTx loads a public share aggregate for update, scoped to its
+// owner. ErrNotFound when it does not exist or belongs to someone else.
+func lockPublicShareTx(ctx context.Context, tx pgx.Tx, shareID, ownerID uuid.UUID) (*model.Share, error) {
 	var s model.Share
-	err := scanShare(r.db.QueryRow(ctx, fmt.Sprintf(
-		`UPDATE shares SET %s = $1, %s_expires_at = $2
-		 WHERE id = $3 AND user_id = $4 AND share_type = 'public'
-		 RETURNING %s`, col, kind, shareColumns),
-		token, expiresAt, shareID, ownerID,
-	), &s)
+	err := scanShare(tx.QueryRow(ctx,
+		`SELECT `+shareColumns+` FROM shares
+		 WHERE id = $1 AND user_id = $2 AND share_type = 'public' FOR UPDATE`,
+		shareID, ownerID), &s)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+// storePublicLinksTx writes the link columns of s back. The legacy `token`
+// column is always cleared: it is no longer a valid credential (see
+// FindByToken) and must not linger where a sidecar or recovery could revive it.
+func storePublicLinksTx(ctx context.Context, tx pgx.Tx, s *model.Share) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE shares
+		SET token = NULL, read_token = $2, write_token = $3,
+		    read_expires_at = $4, write_expires_at = $5
+		WHERE id = $1`,
+		s.ID, s.ReadToken, s.WriteToken, s.ReadExpiresAt, s.WriteExpiresAt)
+	return err
+}
+
+// splitIdenticalLinks keeps a revoked URL dead. Migration 026 gave a former
+// write link the same value in read_token and write_token, so revoking one
+// kind would leave the very same URL valid as the other. The counterpart gets
+// a fresh token instead (its expiry is kept) and the caller echoes it.
+func splitIdenticalLinks(s *model.Share, revoked *string, other **string) error {
+	if revoked == nil || *other == nil || **other != *revoked {
+		return nil
+	}
+	tok, err := newShareToken()
+	if err != nil {
+		return err
+	}
+	*other = &tok
+	return nil
+}
+
+// SetPublicToken sets the read or write token on a public share (owner-scoped),
+// returning the updated row so the handler can echo both links. The expiry is
+// part of the link's identity: it is set together with the token and a
+// regenerated link without a limit drops the old one. Replacing a token whose
+// old value is shared with the other kind (migration 026) also renews the other
+// kind's token, so the old URL stops working altogether.
+func (r *ShareRepository) SetPublicToken(ctx context.Context, shareID, ownerID uuid.UUID, kind, token string, expiresAt *time.Time) (*model.Share, error) {
+	if _, ok := publicTokenColumn(kind); !ok {
+		return nil, ErrNotFound
+	}
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
 		return nil, fmt.Errorf("setting public token: %w", err)
 	}
-	r.writeMeta(&s)
-	return &s, nil
+	defer tx.Rollback(ctx)
+	s, err := lockPublicShareTx(ctx, tx, shareID, ownerID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("setting public token: %w", err)
+	}
+	if kind == "read" {
+		old := s.ReadToken
+		s.ReadToken, s.ReadExpiresAt = &token, expiresAt
+		err = splitIdenticalLinks(s, old, &s.WriteToken)
+	} else {
+		old := s.WriteToken
+		s.WriteToken, s.WriteExpiresAt = &token, expiresAt
+		err = splitIdenticalLinks(s, old, &s.ReadToken)
+	}
+	if err == nil {
+		err = storePublicLinksTx(ctx, tx, s)
+	}
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("setting public token: %w", err)
+	}
+	s.Token = nil
+	r.writeMeta(s)
+	return s, nil
 }
 
 // PublicLinkParams describes the desired state of a path's single public link.
@@ -200,6 +286,7 @@ func (r *ShareRepository) UpsertPublicLink(ctx context.Context, shareID, ownerID
 		`UPDATE shares SET %[1]s_token = COALESCE(%[1]s_token, $1), %[1]s_expires_at = $2,
 		        %[2]s_token = NULL, %[2]s_expires_at = NULL,
 		        expires_at = NULL, -- legacy aggregate limit; the link's own expiry is authoritative now
+		        token = NULL,      -- the legacy credential never comes back through the sidecar
 		        password_hash = CASE WHEN $3 THEN $4 ELSE password_hash END
 		 WHERE id = $5 AND user_id = $6 AND share_type = 'public'
 		 RETURNING %[3]s`, active, other, shareColumns),
@@ -217,34 +304,57 @@ func (r *ShareRepository) UpsertPublicLink(ctx context.Context, shareID, ownerID
 
 // ClearPublicToken nulls one token on a public share. When both tokens are gone
 // the share row is deleted (returns nil, nil) so an empty public share never
-// lingers. See ADR-0015.
+// lingers. A counterpart that carried the very same token value (migration 026
+// backfill) is given a fresh token, so deleting the write link cannot leave
+// that URL valid for reading; the returned share shows the new token. See
+// ADR-0015.
 func (r *ShareRepository) ClearPublicToken(ctx context.Context, shareID, ownerID uuid.UUID, kind string) (*model.Share, error) {
-	col, ok := publicTokenColumn(kind)
-	if !ok {
+	if _, ok := publicTokenColumn(kind); !ok {
 		return nil, ErrNotFound
 	}
-	var s model.Share
-	err := scanShare(r.db.QueryRow(ctx, fmt.Sprintf(
-		`UPDATE shares SET %s = NULL, %s_expires_at = NULL
-		 WHERE id = $1 AND user_id = $2 AND share_type = 'public'
-		 RETURNING %s`, col, kind, shareColumns),
-		shareID, ownerID,
-	), &s)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("clearing public token: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	s, err := lockPublicShareTx(ctx, tx, shareID, ownerID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("clearing public token: %w", err)
+	}
+	if kind == "read" {
+		old := s.ReadToken
+		s.ReadToken, s.ReadExpiresAt = nil, nil
+		err = splitIdenticalLinks(s, old, &s.WriteToken)
+	} else {
+		old := s.WriteToken
+		s.WriteToken, s.WriteExpiresAt = nil, nil
+		err = splitIdenticalLinks(s, old, &s.ReadToken)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("clearing public token: %w", err)
 	}
 	if s.ReadToken == nil && s.WriteToken == nil {
-		if _, derr := r.db.Exec(ctx, `DELETE FROM shares WHERE id = $1`, shareID); derr != nil {
+		if _, derr := tx.Exec(ctx, `DELETE FROM shares WHERE id = $1`, shareID); derr != nil {
 			return nil, fmt.Errorf("deleting empty public share: %w", derr)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, fmt.Errorf("clearing public token: %w", err)
 		}
 		_ = r.stor.DeleteShareMeta(shareID)
 		return nil, nil
 	}
-	r.writeMeta(&s)
-	return &s, nil
+	if err := storePublicLinksTx(ctx, tx, s); err != nil {
+		return nil, fmt.Errorf("clearing public token: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("clearing public token: %w", err)
+	}
+	s.Token = nil
+	r.writeMeta(s)
+	return s, nil
 }
 
 // FindMountByGrant resolves a recipient's mount by grant id, scoped to the
@@ -259,6 +369,7 @@ func (r *ShareRepository) FindMountByGrant(ctx context.Context, grantID, targetU
 		       s.token, s.password_hash, g.expires_at, g.can_write, s.created_at
 		FROM share_grants g
 		JOIN shares s ON s.id = g.share_id
+		JOIN users o ON o.id = s.user_id AND o.is_active
 		WHERE g.id = $1 AND g.target_user_id = $2
 		  AND s.share_type = 'user' AND s.sync_root_id IS NOT NULL
 	`, grantID, targetUserID).Scan(
@@ -308,7 +419,7 @@ func (r *ShareRepository) ListMountsForTarget(ctx context.Context, targetUserID 
 		       COALESCE(f.is_dir = FALSE AND f.is_deleted = FALSE, FALSE) AS is_file
 		FROM share_grants g
 		JOIN shares s ON s.id = g.share_id
-		JOIN users u ON u.id = s.user_id
+		JOIN users u ON u.id = s.user_id AND u.is_active
 		JOIN sync_roots sr ON sr.id = s.sync_root_id
 		LEFT JOIN files f
 		       ON f.sync_root_id = s.sync_root_id
@@ -408,15 +519,16 @@ func (r *ShareRepository) FindByID(ctx context.Context, id uuid.UUID) (*model.Sh
 	return &s, err
 }
 
-// FindByToken resolves a public share by any of its tokens — the legacy/read
-// token or the write token (ADR-0015 dual-link). Callers compare the matched
-// token against share.WriteToken to decide whether the link grants write
-// access.
+// FindByToken resolves a public share by its read or write token (ADR-0015
+// dual-link; the legacy `token` column is not a credential). Callers compare
+// the matched token against share.WriteToken to decide whether the link grants
+// write access. A link whose owner is deactivated does not resolve.
 func (r *ShareRepository) FindByToken(ctx context.Context, token string) (*model.Share, error) {
 	var s model.Share
 	err := scanShare(r.db.QueryRow(ctx,
-		`SELECT `+shareColumns+` FROM shares
-		 WHERE read_token = $1 OR write_token = $1`,
+		`SELECT `+prefixedShareColumns("s")+` FROM shares s
+		 JOIN users o ON o.id = s.user_id AND o.is_active
+		 WHERE s.read_token = $1 OR s.write_token = $1`,
 		token,
 	), &s)
 	if errors.Is(err, pgx.ErrNoRows) {

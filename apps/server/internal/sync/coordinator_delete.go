@@ -104,8 +104,15 @@ func (c *Impl) DeleteFile(ctx context.Context, cmd DeleteCmd) (DeleteResult, err
 	actor := resolveActor(cmd.ActorUserID, cmd.UserID)
 
 	var deleted *model.File
+	var revoked []uuid.UUID
 	err = c.withMutationTx(ctx, func(tx pgx.Tx, batch *outbox.Batch) error {
 		var err error
+		// Shares anchored at the path die with it (no stale access for a
+		// later folder of the same name).
+		revoked, err = c.revokeSharesTx(ctx, tx, batch, cmd.SyncRootID, cmd.Path)
+		if err != nil {
+			return err
+		}
 		deleted, err = c.trash.SoftDelete(ctx, cmd.SyncRootID, cmd.Path, trashPath, actor)
 		if err != nil {
 			return err
@@ -136,6 +143,7 @@ func (c *Impl) DeleteFile(ctx context.Context, cmd DeleteCmd) (DeleteResult, err
 	if err != nil {
 		return DeleteResult{}, err
 	}
+	c.dropShareSidecars(revoked)
 	return DeleteResult{File: deleted}, nil
 }
 
@@ -149,6 +157,11 @@ func (c *Impl) DeleteSubtree(ctx context.Context, cmd DeleteSubtreeCmd) (DeleteS
 	root, err := c.syncRoots.GetSyncRoot(ctx, cmd.SyncRootID, cmd.UserID)
 	if err != nil {
 		return DeleteSubtreeResult{}, fmt.Errorf("authorize: %w", err)
+	}
+	// The shares at or below the deleted path end first, before any row is
+	// trashed, so a failure half-way never leaves a live share on a gone folder.
+	if err := c.revokeSharesUnder(ctx, cmd.SyncRootID, cmd.Path); err != nil {
+		return DeleteSubtreeResult{}, err
 	}
 	// Walked page by page rather than loaded whole: the cascade soft-deletes
 	// as it goes, so rows leave the result set behind the cursor and the

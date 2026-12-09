@@ -34,7 +34,7 @@ func mustDownload(t *testing.T, env *testEnv, claims *auth.Claims, rootID uuid.U
 
 func officeCallbackToken(t *testing.T, env *testEnv, ownerID, rootID, actorID uuid.UUID, path string, baseVersion int64) string {
 	t.Helper()
-	tok, err := officedoc.SignCallbackToken(env.handler.officeCfg.JWTSecret, officedoc.CallbackClaims{
+	tok, err := officedoc.SignCallbackToken(env.handler.officeCfg.CallbackSecret, officedoc.CallbackClaims{
 		OwnerID:     ownerID.String(),
 		RootID:      rootID.String(),
 		Path:        path,
@@ -70,7 +70,7 @@ func newOfficeEnv(t *testing.T, h http.HandlerFunc) (*testEnv, *httptest.Server)
 	t.Helper()
 	docServer := httptest.NewServer(h)
 	t.Cleanup(docServer.Close)
-	return newTestEnv(t, officedoc.Config{URL: docServer.URL, JWTSecret: testOfficeCfg.JWTSecret}), docServer
+	return newTestEnv(t, officedoc.Config{URL: docServer.URL, JWTSecret: testOfficeCfg.JWTSecret, CallbackSecret: testOfficeCfg.CallbackSecret}), docServer
 }
 
 func postOfficeCallback(t *testing.T, env *testEnv, token string, status int, url string) *httptest.ResponseRecorder {

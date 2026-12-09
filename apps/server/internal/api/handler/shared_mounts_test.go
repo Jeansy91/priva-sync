@@ -197,8 +197,10 @@ func TestListSharedMounts_ListsIncomingUserShares(t *testing.T) {
 	if m.Name != "2024" {
 		t.Fatalf("mount name should be basename(share.path): got %q want %q", m.Name, "2024")
 	}
-	if m.Path != "/2024" {
-		t.Fatalf("path mismatch: got %q want %q", m.Path, "/2024")
+	// The giver's own layout is not disclosed: the mount list reports the
+	// mount-relative root only.
+	if m.Path != "/" {
+		t.Fatalf("path mismatch: got %q want %q", m.Path, "/")
 	}
 	if m.IsFile {
 		t.Fatalf("dir-share should have is_file=false")
