@@ -951,7 +951,7 @@ func TestAuth_BearerTokenAccepted(t *testing.T) {
 	u := r.makeUser(t)
 	r.makeRoot(t, u.ID, "Docs")
 
-	token, err := auth.IssueAccessToken(r.authCfg.JWTSecret, time.Hour, u.ID, model.RoleUser)
+	token, err := auth.IssueAccessToken(r.authCfg.JWTSecret, time.Hour, u.ID, model.RoleUser, 0)
 	if err != nil {
 		t.Fatalf("issue token: %v", err)
 	}

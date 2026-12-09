@@ -26,7 +26,7 @@ const passwordResetTokenTTL = 1 * time.Hour
 // actions. It writes a 401 and returns false when the password is missing or
 // wrong, so callers just return.
 func requireCurrentPassword(w http.ResponseWriter, user *model.User, password string) bool {
-	if password == "" || auth.VerifyPassword(password, user.PasswordHash) != nil {
+	if password == "" || len(password) > maxPasswordLen || auth.VerifyPassword(password, user.PasswordHash) != nil {
 		writeError(w, http.StatusUnauthorized, ErrCurrentPasswordWrong, "current password is incorrect")
 		return false
 	}
@@ -41,6 +41,25 @@ func (h *AuthHandler) revokeAppPasswords(ctx context.Context, userID uuid.UUID) 
 	}
 	return h.appPasswords.DeleteAllByUser(ctx, userID)
 }
+
+// revokePasskeys drops every passkey of the user. Only the mailed-link reset
+// uses it: whoever recovers an account this way may not trust credentials
+// registered under the previous owner of the password. A plain password change
+// proves knowledge of the old password and keeps them. A no-op when the
+// passkey store is not wired.
+func (h *AuthHandler) revokePasskeys(ctx context.Context, userID uuid.UUID) error {
+	if h.passkeys == nil {
+		return nil
+	}
+	return h.passkeys.DeleteAllByUser(ctx, userID)
+}
+
+// passwordResetMailsPerHour caps reset/invite mails per account, so the public
+// endpoint cannot be used to flood one mailbox from many addresses.
+const (
+	passwordResetMailsPerWindow = 3
+	passwordResetMailWindow     = time.Hour
+)
 
 // PUT /api/v1/auth/password
 func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
@@ -57,8 +76,12 @@ func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, ErrPasswordResetMissing, "current_password and new_password required")
 		return
 	}
-	if len(req.NewPassword) < 12 {
-		writeError(w, http.StatusBadRequest, ErrPasswordTooShortNew, "new password must be at least 12 characters")
+	if code, msg := passwordPolicyViolation(req.NewPassword, ErrPasswordTooShortNew); code != "" {
+		writeError(w, http.StatusBadRequest, code, msg)
+		return
+	}
+	if len(req.CurrentPassword) > maxPasswordLen {
+		writeError(w, http.StatusUnauthorized, ErrCurrentPasswordWrong, "current password is incorrect")
 		return
 	}
 
@@ -124,6 +147,20 @@ func (h *AuthHandler) RequestPasswordReset(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// Per-account budget, answered exactly like a sent mail so the limit
+	// cannot be told apart from success (and cannot be used to probe accounts).
+	recent, err := h.users.CountRecentPasswordResetTokens(r.Context(), user.ID, time.Now().Add(-passwordResetMailWindow))
+	if err != nil {
+		slog.Warn("password reset: counting recent tokens failed", "user_id", user.ID, "error", err)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if recent >= passwordResetMailsPerWindow {
+		slog.Info("password reset: per-account mail limit reached", "user_id", user.ID)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
 	token, err := newSecureToken()
 	if err != nil {
 		slog.Error("password reset: token generation failed", "error", err)
@@ -172,8 +209,8 @@ func (h *AuthHandler) ConfirmPasswordReset(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, ErrPasswordResetMissing, "token and new_password required")
 		return
 	}
-	if len(req.NewPassword) < 12 {
-		writeError(w, http.StatusBadRequest, ErrPasswordTooShortNew, "new password must be at least 12 characters")
+	if code, msg := passwordPolicyViolation(req.NewPassword, ErrPasswordTooShortNew); code != "" {
+		writeError(w, http.StatusBadRequest, code, msg)
 		return
 	}
 
@@ -207,6 +244,10 @@ func (h *AuthHandler) ConfirmPasswordReset(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := h.revokeAppPasswords(r.Context(), user.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+		return
+	}
+	if err := h.revokePasskeys(r.Context(), user.ID); err != nil {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}

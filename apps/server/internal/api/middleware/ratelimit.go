@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"container/list"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -52,9 +53,21 @@ func NewRateLimiter(r rate.Limit, b int) *RateLimiter {
 	return rl
 }
 
+// rateLimitKey maps a caller address to its bucket. IPv4 addresses keep their
+// own bucket. IPv6 addresses collapse to their /64: that is the smallest block
+// an ISP hands to one subscriber, and a single host can pick any address inside
+// it, so per-address buckets would give such a caller 2^64 fresh allowances.
+func rateLimitKey(ip string) string {
+	parsed := net.ParseIP(ip)
+	if parsed == nil || parsed.To4() != nil {
+		return ip
+	}
+	return parsed.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
 func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		limiter := rl.getLimiter(httpx.ClientIP(r))
+		limiter := rl.getLimiter(rateLimitKey(httpx.ClientIP(r)))
 		if !limiter.Allow() {
 			http.Error(w, `{"error":"too many requests"}`, http.StatusTooManyRequests)
 			return

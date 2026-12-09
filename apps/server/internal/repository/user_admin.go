@@ -11,7 +11,7 @@ import (
 func (r *UserRepository) SetActive(ctx context.Context, userID uuid.UUID, active bool) error {
 	var u model.User
 	err := scanUser(r.db.QueryRow(ctx, `
-		UPDATE users SET is_active = $1, updated_at = NOW()
+		UPDATE users SET is_active = $1, token_version = token_version + 1, updated_at = NOW()
 		WHERE id = $2
 		RETURNING `+userColumns,
 		active, userID,
@@ -30,7 +30,7 @@ func (r *UserRepository) SetActive(ctx context.Context, userID uuid.UUID, active
 func (r *UserRepository) SetRole(ctx context.Context, userID uuid.UUID, role model.Role) error {
 	var u model.User
 	err := scanUser(r.db.QueryRow(ctx, `
-		UPDATE users SET role = $1, updated_at = NOW()
+		UPDATE users SET role = $1, token_version = token_version + 1, updated_at = NOW()
 		WHERE id = $2
 		RETURNING `+userColumns,
 		role, userID,

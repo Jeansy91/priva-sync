@@ -132,8 +132,20 @@ func (f fakeAuthUsers) FindRefreshToken(_ context.Context, _ string) (*model.Ref
 func (f fakeAuthUsers) MarkRefreshTokenRotated(context.Context, string) error {
 	return f.errOn["MarkRefreshTokenRotated"]
 }
-func (f fakeAuthUsers) DeleteRotatedRefreshTokens(context.Context, uuid.UUID, time.Duration) error {
-	return f.errOn["DeleteRotatedRefreshTokens"]
+func (f fakeAuthUsers) DeleteExpiredRefreshTokens(context.Context, uuid.UUID) error {
+	return f.errOn["DeleteExpiredRefreshTokens"]
+}
+func (f fakeAuthUsers) RecordSecondFactorFailure(context.Context, uuid.UUID, string) error {
+	return f.errOn["RecordSecondFactorFailure"]
+}
+func (f fakeAuthUsers) CountSecondFactorFailures(context.Context, uuid.UUID, string, time.Duration) (int, int, error) {
+	return 0, 0, f.errOn["CountSecondFactorFailures"]
+}
+func (f fakeAuthUsers) ClearSecondFactorFailures(context.Context, uuid.UUID) error {
+	return f.errOn["ClearSecondFactorFailures"]
+}
+func (f fakeAuthUsers) CountRecentPasswordResetTokens(context.Context, uuid.UUID, time.Time) (int, error) {
+	return 0, f.errOn["CountRecentPasswordResetTokens"]
 }
 func (f fakeAuthUsers) DeleteRefreshToken(context.Context, string) error {
 	return f.errOn["DeleteRefreshToken"]
@@ -193,6 +205,9 @@ func (f fakeAuthPasskeys) UpdateSignCount(context.Context, []byte, []byte) error
 func (f fakeAuthPasskeys) Delete(context.Context, uuid.UUID, uuid.UUID) error {
 	return f.errOn["Delete"]
 }
+func (f fakeAuthPasskeys) DeleteAllByUser(context.Context, uuid.UUID) error {
+	return f.errOn["DeleteAllByUser"]
+}
 
 type fakeAuthStorage struct{ errOn map[string]error }
 
@@ -238,7 +253,7 @@ func TestAuthProfile_RepoErrorsAre500(t *testing.T) {
 		{"file-tree", http.MethodPut, `{"show":true}`, "SetShowFileTree", (*AuthHandler).SetShowFileTree},
 		{"file-checkboxes", http.MethodPut, `{"show":true}`, "SetShowFileCheckboxes", (*AuthHandler).SetShowFileCheckboxes},
 		{"trash-view", http.MethodPut, `{"view":"list"}`, "SetTrashView", (*AuthHandler).SetTrashView},
-		{"username", http.MethodPut, `{"username":"neuer_name"}`, "UpdateUsername", (*AuthHandler).SetUsername},
+		{"username", http.MethodPut, `{"username":"neuer_name","current_password":"`+testPassword+`"}`, "UpdateUsername", (*AuthHandler).SetUsername},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -253,7 +268,7 @@ func TestAuthProfile_RepoErrorsAre500(t *testing.T) {
 
 func TestAuthSetUsername_Conflict(t *testing.T) {
 	h := fakeAuthHandler(fakeAuthUsers{errOn: map[string]error{"UpdateUsername": repository.ErrConflict}}, fakeAuthPasskeys{}, fakeAuthStorage{})
-	r := authErrReq(http.MethodPut, "/auth/username", `{"username":"neuer_name"}`)
+	r := authErrReq(http.MethodPut, "/auth/username", `{"username":"neuer_name","current_password":"`+testPassword+`"}`)
 	w := httptest.NewRecorder()
 	h.SetUsername(w, r)
 	if w.Code != http.StatusConflict {
@@ -357,13 +372,13 @@ func TestAuthConfirmEmailChange_ErrorsAre500(t *testing.T) {
 		assert500(t, w)
 	})
 	t.Run("update fails", func(t *testing.T) {
-		h := fakeAuthHandler(fakeAuthUsers{errOn: map[string]error{"UpdateEmail": errBoom}}, fakeAuthPasskeys{}, fakeAuthStorage{})
+		h := fakeAuthHandler(fakeAuthUsers{errOn: map[string]error{"FindByEmail": repository.ErrNotFound, "UpdateEmail": errBoom}}, fakeAuthPasskeys{}, fakeAuthStorage{})
 		w := httptest.NewRecorder()
 		h.ConfirmEmailChange(w, authErrReq(http.MethodPost, "/auth/profile/email-change/confirm", `{"token":"abc"}`))
 		assert500(t, w)
 	})
 	t.Run("update conflict is 409", func(t *testing.T) {
-		h := fakeAuthHandler(fakeAuthUsers{errOn: map[string]error{"UpdateEmail": repository.ErrConflict}}, fakeAuthPasskeys{}, fakeAuthStorage{})
+		h := fakeAuthHandler(fakeAuthUsers{errOn: map[string]error{"FindByEmail": repository.ErrNotFound, "UpdateEmail": repository.ErrConflict}}, fakeAuthPasskeys{}, fakeAuthStorage{})
 		w := httptest.NewRecorder()
 		h.ConfirmEmailChange(w, authErrReq(http.MethodPost, "/auth/profile/email-change/confirm", `{"token":"abc"}`))
 		if w.Code != http.StatusConflict {

@@ -99,6 +99,7 @@
       "editUsername": "Change username",
       "usernameRequired": "Username required",
       "usernameTaken": "Username already taken",
+      "usernameInvalid": "Username: 3–64 characters, letters, digits and . _ - only",
       "usernameSaved": "Username updated.",
       "editEmail": "Change email address",
       "newEmail": "New email address",
@@ -304,7 +305,8 @@
         "thumb_prune": "Remove orphan thumbnails",
         "orphan_user_dirs_prune": "Delete orphan user data folders",
         "directory_repair": "Restore missing directory entries",
-        "quota_recount": "Recalculate storage counters"
+        "quota_recount": "Recalculate storage counters",
+        "login_attempts_purge": "Purge old login attempts"
       },
       "colStatus": "Status",
       "colItems": "Processed",

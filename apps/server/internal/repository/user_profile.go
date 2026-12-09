@@ -78,7 +78,7 @@ func (r *UserRepository) UpdateEmail(ctx context.Context, userID uuid.UUID, emai
 func (r *UserRepository) UpdatePassword(ctx context.Context, userID uuid.UUID, hash string) error {
 	var u model.User
 	err := scanUser(r.db.QueryRow(ctx, `
-		UPDATE users SET password_hash = $1, updated_at = NOW()
+		UPDATE users SET password_hash = $1, token_version = token_version + 1, updated_at = NOW()
 		WHERE id = $2
 		RETURNING `+userColumns,
 		hash, userID,

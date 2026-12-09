@@ -1,0 +1,15 @@
+Sicherheitshinweis: fehlgeschlagene 2FA-Eingaben — PrivaSync
+
+Hallo {{.Username}},
+
+für dein Konto wurde {{.Attempts}}-mal ein falscher Code für die
+Zwei-Faktor-Authentifizierung eingegeben. Weitere Versuche sind für
+{{.WindowMinutes}} Minuten gesperrt:
+
+  Zeitpunkt:     {{.When}}
+  IP-Adresse:    {{.IPAddress}}
+
+Warst du das nicht? Jemand kennt möglicherweise dein Passwort.
+Ändere es sofort: {{.BaseURL}}/settings
+
+— PrivaSync

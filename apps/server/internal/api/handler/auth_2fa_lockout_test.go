@@ -64,6 +64,9 @@ func currentTOTP(t *testing.T, u *model.User) string {
 // password path uses.
 func TestVerify2FA_WrongCodesTripTheLockout(t *testing.T) {
 	h, cfg, u := newTOTPUser(t)
+	// This test is about the shared login counter; the per-user second-factor
+	// budget (fix #10) has its own tests and would trip first at its default.
+	h.cfg.MaxTwoFAAttempts = 1000
 
 	for i := 0; i < cfg.MaxLoginAttempts; i++ {
 		w := verify2FA(t, h, cfg, u, "totp_code", "000000")

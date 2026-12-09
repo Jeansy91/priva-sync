@@ -2,12 +2,25 @@ package middleware
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"privasync/server/internal/auth"
 	"privasync/server/internal/model"
+	"privasync/server/internal/repository"
 )
+
+// SessionStore answers, per request, whether a user may still act and in which
+// role. The signed claims alone cannot: they are frozen at issue time, so a
+// deactivated account or a demoted admin would keep working until the token
+// expired. *repository.UserRepository satisfies it with one indexed lookup.
+type SessionStore interface {
+	SessionState(ctx context.Context, userID uuid.UUID) (model.UserSession, error)
+}
 
 type contextKey string
 
@@ -20,10 +33,12 @@ const (
 // stream; the desktop client uses a normal Bearer header instead.
 const SSECookieName = "sse_token"
 
-// Authenticate validates the Bearer access token and stores the claims in the
-// context.
-func Authenticate(jwtSecret string) func(http.Handler) http.Handler {
-	return authenticateWith(func(r *http.Request) *auth.Claims {
+// Authenticate validates the Bearer access token, re-checks the account
+// against the database (active, token generation) and stores the claims in the
+// context. The role in those claims is the stored one, not the one the token
+// was issued with.
+func Authenticate(jwtSecret string, sessions SessionStore) func(http.Handler) http.Handler {
+	return authenticateWith(sessions, func(r *http.Request) *auth.Claims {
 		return parseTyped(jwtSecret, extractBearer(r), auth.TokenTypeAccess)
 	})
 }
@@ -35,8 +50,8 @@ func Authenticate(jwtSecret string) func(http.Handler) http.Handler {
 // The cookie deliberately carries its own token type: it is sent
 // automatically on every request to its path, so it must not be usable as a
 // general API credential if it ever escapes.
-func AuthenticateSSE(jwtSecret string) func(http.Handler) http.Handler {
-	return authenticateWith(func(r *http.Request) *auth.Claims {
+func AuthenticateSSE(jwtSecret string, sessions SessionStore) func(http.Handler) http.Handler {
+	return authenticateWith(sessions, func(r *http.Request) *auth.Claims {
 		if claims := parseTyped(jwtSecret, extractBearer(r), auth.TokenTypeAccess); claims != nil {
 			return claims
 		}
@@ -49,8 +64,10 @@ func AuthenticateSSE(jwtSecret string) func(http.Handler) http.Handler {
 }
 
 // authenticateWith turns a claims resolver into middleware: no claims means
-// 401, otherwise they go into the context for the handler.
-func authenticateWith(resolve func(*http.Request) *auth.Claims) func(http.Handler) http.Handler {
+// 401, otherwise the account is re-checked and the claims go into the context
+// for the handler. A deactivated or deleted account, or a token issued under an
+// older token_version (role change, password change, deactivation), is a 401.
+func authenticateWith(sessions SessionStore, resolve func(*http.Request) *auth.Claims) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			claims := resolve(r)
@@ -58,6 +75,22 @@ func authenticateWith(resolve func(*http.Request) *auth.Claims) func(http.Handle
 				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 				return
 			}
+			state, err := sessions.SessionState(r.Context(), claims.UserID)
+			if errors.Is(err, repository.ErrNotFound) {
+				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+				return
+			}
+			if err != nil {
+				slog.Error("auth: session lookup failed", "user_id", claims.UserID, "error", err)
+				http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+				return
+			}
+			if !state.IsActive || state.TokenVersion != claims.TokenVersion {
+				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+				return
+			}
+			// Authorise on the stored role; the claim only says what it was.
+			claims.Role = state.Role
 			ctx := context.WithValue(r.Context(), ContextKeyClaims, claims)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})

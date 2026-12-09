@@ -43,6 +43,28 @@ func TestLoad_ValidMinimalConfig_AppliesDefaults(t *testing.T) {
 	}
 }
 
+// Fix #10: the login lockout counts over a long window (a one-minute sliding
+// window let a guesser keep going indefinitely) and the second factor has its
+// own, smaller budget.
+func TestLoad_LockoutDefaultsUseALongWindow(t *testing.T) {
+	cfg, err := Load(writeConfigFile(t, validMinimalYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Auth.MaxLoginAttempts != 10 {
+		t.Errorf("MaxLoginAttempts = %d, want 10", cfg.Auth.MaxLoginAttempts)
+	}
+	if cfg.Auth.LoginLockoutWindow.String() != "15m0s" {
+		t.Errorf("LoginLockoutWindow = %v, want 15m", cfg.Auth.LoginLockoutWindow)
+	}
+	if cfg.Auth.MaxTwoFAAttempts != 5 {
+		t.Errorf("MaxTwoFAAttempts = %d, want 5", cfg.Auth.MaxTwoFAAttempts)
+	}
+	if cfg.Auth.TwoFALockoutWindow.String() != "15m0s" {
+		t.Errorf("TwoFALockoutWindow = %v, want 15m", cfg.Auth.TwoFALockoutWindow)
+	}
+}
+
 func TestLoad_MissingJWTSecretRejected(t *testing.T) {
 	path := writeConfigFile(t, `
 database:

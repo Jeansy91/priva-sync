@@ -54,6 +54,10 @@ type AuthConfig struct {
 	PasskeyChallengeTTL  time.Duration `mapstructure:"passkey_challenge_ttl"`
 	MaxLoginAttempts     int           `mapstructure:"max_login_attempts"`
 	LoginLockoutWindow   time.Duration `mapstructure:"login_lockout_window"`
+	// Second-factor brake: failed TOTP/backup-code attempts per user within
+	// TwoFALockoutWindow, counted apart from the login lockout above.
+	MaxTwoFAAttempts   int           `mapstructure:"max_two_fa_attempts"`
+	TwoFALockoutWindow time.Duration `mapstructure:"two_fa_lockout_window"`
 }
 
 type StorageConfig struct {
@@ -109,8 +113,10 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("auth.refresh_rotation_grace", "30s")
 	v.SetDefault("auth.two_fa_session_ttl", "5m")
 	v.SetDefault("auth.passkey_challenge_ttl", "2m")
-	v.SetDefault("auth.max_login_attempts", 20)
-	v.SetDefault("auth.login_lockout_window", "1m")
+	v.SetDefault("auth.max_login_attempts", 10)
+	v.SetDefault("auth.login_lockout_window", "15m")
+	v.SetDefault("auth.max_two_fa_attempts", 5)
+	v.SetDefault("auth.two_fa_lockout_window", "15m")
 
 	v.SetDefault("storage.data_path", "/data")
 	v.SetDefault("storage.max_upload_size_mb", 10240)

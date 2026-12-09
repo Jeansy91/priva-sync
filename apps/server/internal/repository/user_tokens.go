@@ -46,14 +46,15 @@ func (r *UserRepository) MarkRefreshTokenRotated(ctx context.Context, token stri
 	return err
 }
 
-// DeleteRotatedRefreshTokens drops this user's retired tokens once their grace
-// window has passed. Called after each rotation, so retired rows never
-// accumulate for the whole refresh-token TTL.
-func (r *UserRepository) DeleteRotatedRefreshTokens(ctx context.Context, userID uuid.UUID, grace time.Duration) error {
+// DeleteExpiredRefreshTokens drops this user's tokens that have passed their
+// expires_at. A rotated token deliberately stays until then: once its grace
+// window is over, the row is the evidence that lets a replay be recognised and
+// the whole session family revoked. Called after each rotation, so rows still
+// do not outlive the refresh-token TTL.
+func (r *UserRepository) DeleteExpiredRefreshTokens(ctx context.Context, userID uuid.UUID) error {
 	_, err := r.db.Exec(ctx,
-		`DELETE FROM refresh_tokens
-		 WHERE user_id = $1 AND rotated_at < NOW() - make_interval(secs => $2)`,
-		userID, grace.Seconds(),
+		`DELETE FROM refresh_tokens WHERE user_id = $1 AND expires_at < NOW()`,
+		userID,
 	)
 	return err
 }
