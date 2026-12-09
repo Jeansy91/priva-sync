@@ -1,0 +1,5 @@
+# Overrides for transitive dependencies of semgrep. semgrep pins older versions
+# with known advisories; these are installed instead (pip --no-deps in CI).
+# Only used by the sec-semgrep CI job, never shipped.
+mcp>=1.30.0,<2
+wcmatch>=11.2,<12

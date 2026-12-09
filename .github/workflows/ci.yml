@@ -320,8 +320,11 @@ jobs:
         with:
           python-version: '3.12.14'
 
+      # --no-deps: the lock is complete (uv pip compile) and overrides some of
+      # semgrep's exact pins (.github/overrides-semgrep.txt); pip's resolver
+      # would reject those overrides.
       - name: Install semgrep
-        run: pip install --require-hashes -r .github/requirements-semgrep.txt
+        run: pip install --require-hashes --no-deps -r .github/requirements-semgrep.txt
 
       - name: Run semgrep
         # Build scripts, generated code and tests are in .semgrepignore.
