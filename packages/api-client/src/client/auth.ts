@@ -37,7 +37,7 @@ export function makeAuthApi(http: HttpClient) {
       http.request<Me>('GET', '/auth/me'),
 
     changePassword: (currentPassword: string, newPassword: string) =>
-      http.request<void>('PUT', '/auth/password', {
+      http.request<TokenResponse>('PUT', '/auth/password', {
         body: { current_password: currentPassword, new_password: newPassword },
       }),
 

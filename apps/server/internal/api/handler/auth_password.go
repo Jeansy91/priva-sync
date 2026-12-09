@@ -115,7 +115,15 @@ func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	// Invalidate all existing refresh tokens so other sessions are logged out
 	_ = h.users.DeleteAllRefreshTokens(r.Context(), claims.UserID)
 
-	w.WriteHeader(http.StatusNoContent)
+	// The token_version bump also ended the caller's own access token. The
+	// caller proved the old password, so hand them a fresh session (access
+	// token in the body, refresh and SSE cookies) instead of logging them out.
+	fresh, err := h.users.FindByID(r.Context(), claims.UserID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+		return
+	}
+	h.issueTokenPair(w, r, fresh)
 }
 
 // POST /api/v1/auth/password/reset-request
