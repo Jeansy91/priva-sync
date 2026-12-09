@@ -78,6 +78,57 @@ pub fn reveal_dir(target: &Path, is_dir: bool) -> PathBuf {
     target.parent().map_or_else(|| target.to_path_buf(), Path::to_path_buf)
 }
 
+/// A reveal target that passed the filesystem checks: `path` is what to show,
+/// `is_dir` whether it is a real directory (a symlink is never "a directory":
+/// it is shown itself, not followed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevealTarget {
+    pub path:   PathBuf,
+    pub is_dir: bool,
+}
+
+/// [`resolve_target`] plus the filesystem checks the pure resolver cannot do:
+/// the target is inspected with `symlink_metadata` (never followed), and after
+/// canonicalisation its real location - for a file, symlink or not-yet-synced
+/// entry that is its parent directory - must lie inside the canonical sync
+/// root. A symlink inside the root pointing out of it (or a symlinked
+/// ancestor) therefore resolves to `None`.
+pub fn resolve_reveal(
+    roots: &[crate::contextmenu::RootRef],
+    req:   &RevealRequest,
+) -> Option<RevealTarget> {
+    let target = resolve_target(roots, req)?;
+    let root = roots.iter().find(|r| r.server_root_id == req.root_id)?;
+    let root_real = std::fs::canonicalize(&root.local_path).ok()?;
+
+    let is_dir = std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_dir());
+    let anchor = if is_dir {
+        target.clone()
+    } else {
+        target.parent()?.to_path_buf()
+    };
+    let anchor_real = std::fs::canonicalize(&anchor).ok()?;
+    anchor_real.starts_with(&root_real).then_some(RevealTarget { path: target, is_dir })
+}
+
+/// Invocation that *shows* `target` in the OS file manager without ever
+/// opening it, for the given `os` (`std::env::consts::OS`):
+/// - macOS: `open -R` always, so a `.app` bundle is revealed in Finder, never
+///   launched; on Windows: `explorer /select,"<path>"`, selecting the entry;
+/// - elsewhere there is no select flag in `xdg-open`, so the containing
+///   directory is opened (the directory itself for a real directory).
+///
+/// On Windows the single argument is meant for `raw_arg` (explorer parses its
+/// own command line and wants the quotes around the path).
+pub fn reveal_invocation(os: &str, target: &Path, is_dir: bool) -> (&'static str, Vec<String>) {
+    let path = target.to_string_lossy().into_owned();
+    match os {
+        "macos"   => ("open", vec!["-R".to_string(), path]),
+        "windows" => ("explorer.exe", vec![format!("/select,\"{path}\"")]),
+        _         => ("xdg-open", vec![reveal_dir(target, is_dir).to_string_lossy().into_owned()]),
+    }
+}
+
 /// Whether a second-instance argv carries a `privasync://` URL. Such a
 /// launch exists only to hand the URL over — the main window must stay
 /// hidden, unlike a plain double-click relaunch.
@@ -110,16 +161,25 @@ pub fn handle_url(db: &crate::db::LocalDb, url: &str) {
         return;
     };
     let roots = crate::contextmenu_pipe::db_root_refs(db);
-    let Some(target) = resolve_target(&roots, &req) else {
+    let Some(target) = resolve_reveal(&roots, &req) else {
         tracing::warn!(
-            "deep link dropped (unknown root or invalid path): root={} path={:?}",
+            "deep link dropped (unknown root, invalid path or target outside the root): root={} path={:?}",
             req.root_id, req.path,
         );
         return;
     };
-    let dir = reveal_dir(&target, target.is_dir());
-    let (program, args) = explorer_invocation(&dir.to_string_lossy());
-    if let Err(e) = std::process::Command::new(program).args(&args).spawn() {
+    let (program, args) = reveal_invocation(std::env::consts::OS, &target.path, target.is_dir);
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        for a in &args {
+            cmd.raw_arg(a);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    cmd.args(&args);
+    if let Err(e) = cmd.spawn() {
         tracing::warn!("deep link reveal spawn failed: {e}");
     }
 }
@@ -209,6 +269,65 @@ mod tests {
         assert!(!has_reveal_url(std::slice::from_ref(&exe)));
         assert!(!has_reveal_url(&[exe, "--flag".to_string()]));
         assert!(!has_reveal_url(&[]));
+    }
+
+    // macOS: `open` on a .app bundle would launch it. `-R` reveals instead,
+    // and it is used for every target, bundle or not.
+    #[test]
+    fn reveal_invocation_never_opens_the_target() {
+        let t = Path::new("/Users/x/Sync/Tool.app");
+        assert_eq!(
+            reveal_invocation("macos", t, true),
+            ("open", vec!["-R".to_string(), "/Users/x/Sync/Tool.app".to_string()]),
+        );
+        let (prog, args) = reveal_invocation("windows", Path::new(r"C:\Sync b\setup.exe"), false);
+        assert_eq!(prog, "explorer.exe");
+        assert_eq!(args, vec![r#"/select,"C:\Sync b\setup.exe""#.to_string()]);
+        // Linux: a file is never handed to xdg-open, only its folder.
+        let (prog, args) = reveal_invocation("linux", Path::new("/home/x/Sync/run.sh"), false);
+        assert_eq!((prog, args), ("xdg-open", vec!["/home/x/Sync".to_string()]));
+    }
+
+    #[test]
+    fn resolve_reveal_accepts_targets_inside_the_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("docs")).unwrap();
+        std::fs::write(tmp.path().join("docs/a.txt"), b"x").unwrap();
+        let roots = vec![root("srv-a", &tmp.path().to_string_lossy())];
+        let req = |p: &str| RevealRequest { root_id: "srv-a".into(), path: p.into() };
+
+        let dir = resolve_reveal(&roots, &req("/docs")).expect("dir");
+        assert!(dir.is_dir);
+        let file = resolve_reveal(&roots, &req("/docs/a.txt")).expect("file");
+        assert!(!file.is_dir);
+        // Not yet synced: the location (its parent) exists, so it is shown.
+        assert!(resolve_reveal(&roots, &req("/docs/new.txt")).is_some());
+        assert!(resolve_reveal(&roots, &req("")).is_some());
+        // Parent missing entirely: nothing to show.
+        assert_eq!(resolve_reveal(&roots, &req("/nope/new.txt")), None);
+    }
+
+    // A symlink inside the root that leads out of it must not be revealed:
+    // neither through the link as an ancestor nor as a directory.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_reveal_rejects_symlinks_leaving_the_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_dir = tmp.path().join("root");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(&outside, root_dir.join("link")).unwrap();
+
+        let roots = vec![root("srv-a", &root_dir.to_string_lossy())];
+        let req = |p: &str| RevealRequest { root_id: "srv-a".into(), path: p.into() };
+
+        assert_eq!(resolve_reveal(&roots, &req("/link/secret.txt")), None, "symlinked ancestor");
+        // The link itself is shown as an entry of the root (not followed).
+        let link = resolve_reveal(&roots, &req("/link")).expect("link as entry");
+        assert!(!link.is_dir, "a symlink is never treated as a directory");
+        assert_eq!(reveal_dir(&link.path, link.is_dir), root_dir);
     }
 
     // reveal_dir relies on Path::parent over backslash paths, which only
