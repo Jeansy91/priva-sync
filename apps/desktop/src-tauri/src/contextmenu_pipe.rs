@@ -219,16 +219,12 @@ impl DaemonBackend {
 }
 
 impl DaemonBackend {
-    /// The user's UI language (primary tag), falling back to English — same
-    /// resolution the tray uses. Drives the context-menu label localization.
+    /// The user's UI language (primary tag): the explicit choice, else the
+    /// language the UI resolved from the OS locale, else English. Shares the
+    /// tray's resolution so the menu never stays English for users who never
+    /// opened the language picker.
     fn locale(&self) -> String {
-        self.db
-            .config_get("language")
-            .ok()
-            .flatten()
-            .map(|l| l.split('-').next().unwrap_or("en").to_string())
-            .filter(|l| !l.is_empty())
-            .unwrap_or_else(|| "en".to_string())
+        crate::tray::language(&self.db)
     }
 }
 
