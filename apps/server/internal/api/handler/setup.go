@@ -51,10 +51,16 @@ func (h *SetupHandler) Complete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, ErrRegistrationFields, "username, email and password required")
 		return
 	}
-	if len(req.Password) < 8 {
-		writeError(w, http.StatusBadRequest, ErrPasswordTooShort, "password must be at least 8 characters")
+	if code, msg := passwordPolicyViolation(req.Password, ErrPasswordTooShort); code != "" {
+		writeError(w, http.StatusBadRequest, code, msg)
 		return
 	}
+	username, msg := normalizeUsername(req.Username)
+	if msg != "" {
+		writeError(w, http.StatusBadRequest, ErrUsernameInvalid, msg)
+		return
+	}
+	req.Username = username
 	if !h.state.Verify(req.Token) {
 		slog.Warn("setup: invalid token attempt")
 		writeError(w, http.StatusUnauthorized, ErrInvalidSetupToken, "invalid setup token")

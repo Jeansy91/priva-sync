@@ -53,10 +53,12 @@ export function ProfileSection() {
       setError(t('settings.profile.usernameRequired'))
       return
     }
-    setBusy(true)
     setError(null)
+    const password = await askPassword()
+    if (password === null) return
+    setBusy(true)
     try {
-      await apiClient.auth.setUsername(next)
+      await apiClient.auth.setUsername(next, password)
       const me = await apiClient.auth.me()
       setUser(me)
       setSuccess(t('settings.profile.usernameSaved'))
@@ -64,6 +66,10 @@ export function ProfileSection() {
     } catch (e) {
       if (e instanceof ApiRequestError && e.status === 409) {
         setError(t('settings.profile.usernameTaken'))
+      } else if (e instanceof ApiRequestError && e.body.code === 'CURRENT_PASSWORD_WRONG') {
+        setError(t('settings.reauth.wrong'))
+      } else if (e instanceof ApiRequestError && e.body.code === 'USERNAME_INVALID') {
+        setError(t('settings.profile.usernameInvalid'))
       } else {
         setError(t('settings.errorGeneric'))
       }

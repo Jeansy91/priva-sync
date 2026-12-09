@@ -50,7 +50,7 @@ type authUserStore interface {
 	CreateRefreshToken(ctx context.Context, userID uuid.UUID, token string, expiresAt time.Time) error
 	FindRefreshToken(ctx context.Context, token string) (*model.RefreshToken, error)
 	MarkRefreshTokenRotated(ctx context.Context, token string) error
-	DeleteRotatedRefreshTokens(ctx context.Context, userID uuid.UUID, grace time.Duration) error
+	DeleteExpiredRefreshTokens(ctx context.Context, userID uuid.UUID) error
 	DeleteRefreshToken(ctx context.Context, token string) error
 	DeleteAllRefreshTokens(ctx context.Context, userID uuid.UUID) error
 	CreatePasswordResetToken(ctx context.Context, userID uuid.UUID, token string, expiresAt time.Time) error
@@ -58,6 +58,10 @@ type authUserStore interface {
 	InvalidatePasswordResetTokens(ctx context.Context, userID uuid.UUID) error
 	CreateEmailChangeToken(ctx context.Context, userID uuid.UUID, newEmail, token string, expiresAt time.Time) error
 	ConsumeEmailChangeToken(ctx context.Context, userID uuid.UUID, token string) (*model.EmailChangeToken, error)
+	RecordSecondFactorFailure(ctx context.Context, userID uuid.UUID, sessionID string) error
+	CountSecondFactorFailures(ctx context.Context, userID uuid.UUID, sessionID string, window time.Duration) (perUser, perSession int, err error)
+	ClearSecondFactorFailures(ctx context.Context, userID uuid.UUID) error
+	CountRecentPasswordResetTokens(ctx context.Context, userID uuid.UUID, since time.Time) (int, error)
 }
 
 // authAuditStore is the audit-log slice AuthHandler needs.
@@ -78,6 +82,7 @@ type authPasskeyStore interface {
 	FindByCredentialID(ctx context.Context, credentialID []byte) (uuid.UUID, error)
 	UpdateSignCount(ctx context.Context, credentialID, credential []byte) error
 	Delete(ctx context.Context, id, userID uuid.UUID) error
+	DeleteAllByUser(ctx context.Context, userID uuid.UUID) error
 }
 
 // authAppPasswordStore is the WebDAV-credential slice AuthHandler needs.
@@ -104,7 +109,9 @@ type AuthHandler struct {
 	passkeys     authPasskeyStore
 	appPasswords authAppPasswordStore
 	webAuthn *webauthn.WebAuthn
-	cfg      config.AuthConfig
+	// challenges makes passkey challenge tokens single-use.
+	challenges usedChallenges
+	cfg        config.AuthConfig
 	baseURL  string
 	issuer   string
 }
@@ -193,7 +200,8 @@ func (h *AuthHandler) upsertClient(r *http.Request, userID uuid.UUID, p *clientP
 	}
 }
 
-func (h *AuthHandler) issueTokenPair(w http.ResponseWriter, r *http.Request, userID uuid.UUID, role model.Role) {
+func (h *AuthHandler) issueTokenPair(w http.ResponseWriter, r *http.Request, user *model.User) {
+	userID := user.ID
 	rawRefresh := make([]byte, 32)
 	if _, err := rand.Read(rawRefresh); err != nil {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
@@ -218,14 +226,14 @@ func (h *AuthHandler) issueTokenPair(w http.ResponseWriter, r *http.Request, use
 		Path:     "/api/v1/auth",
 	})
 
-	h.issueAccessToken(w, r, userID, role)
+	h.issueAccessToken(w, r, user)
 }
 
 // issueAccessToken writes the access token and the stream cookie, leaving the
 // refresh token untouched. Used on its own by a refresh inside the rotation
 // grace window, where rotating a second time is exactly what must not happen.
-func (h *AuthHandler) issueAccessToken(w http.ResponseWriter, r *http.Request, userID uuid.UUID, role model.Role) {
-	accessToken, err := auth.IssueAccessToken(h.cfg.JWTSecret, h.cfg.AccessTokenTTL, userID, role)
+func (h *AuthHandler) issueAccessToken(w http.ResponseWriter, r *http.Request, user *model.User) {
+	accessToken, err := auth.IssueAccessToken(h.cfg.JWTSecret, h.cfg.AccessTokenTTL, user.ID, user.Role, user.TokenVersion)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
@@ -236,7 +244,7 @@ func (h *AuthHandler) issueAccessToken(w http.ResponseWriter, r *http.Request, u
 	// leak it into request logs and history. Scoped to the stream
 	// path and to its own token type, and re-issued on every refresh so it
 	// never outlives the session.
-	sseToken, err := auth.IssueSSEToken(h.cfg.JWTSecret, h.cfg.AccessTokenTTL, userID, role)
+	sseToken, err := auth.IssueSSEToken(h.cfg.JWTSecret, h.cfg.AccessTokenTTL, user.ID, user.Role, user.TokenVersion)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return

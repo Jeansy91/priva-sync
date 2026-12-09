@@ -176,3 +176,48 @@ func sendTOTPDisabledMail(
 		slog.Warn("totp disabled: mail enqueue failed", "user_id", userID, "error", err)
 	}
 }
+
+// sendTwoFactorFailuresMail warns the owner that the second-factor attempt
+// budget was just used up. Transactional (always sent), like the other
+// security signals. mailer-nil is okay (tests).
+func sendTwoFactorFailuresMail(
+	mailer *mail.Mailer,
+	baseURL string,
+	user *model.User,
+	when, ip string,
+	attempts, windowMinutes int,
+) {
+	if mailer == nil {
+		return
+	}
+	if err := mailer.SendTemplate(user.Email, user.PreferredLanguage, mail.TplTwoFactorFailures, mail.TwoFactorFailuresData{
+		Common:        mail.Common{BaseURL: baseURL, Username: user.Username, OptIn: false},
+		Attempts:      attempts,
+		WindowMinutes: windowMinutes,
+		When:          when,
+		IPAddress:     ip,
+	}); err != nil {
+		slog.Warn("2fa failures: mail enqueue failed", "user_id", user.ID, "error", err)
+	}
+}
+
+// sendPasskeyRegisteredMail tells the owner a passkey was added, so one that
+// was registered by someone else with a hijacked session does not go unnoticed.
+func sendPasskeyRegisteredMail(
+	mailer *mail.Mailer,
+	baseURL string,
+	user *model.User,
+	passkeyName, when, ip string,
+) {
+	if mailer == nil {
+		return
+	}
+	if err := mailer.SendTemplate(user.Email, user.PreferredLanguage, mail.TplPasskeyRegistered, mail.PasskeyRegisteredData{
+		Common:      mail.Common{BaseURL: baseURL, Username: user.Username, OptIn: false},
+		PasskeyName: passkeyName,
+		When:        when,
+		IPAddress:   ip,
+	}); err != nil {
+		slog.Warn("passkey registered: mail enqueue failed", "user_id", user.ID, "error", err)
+	}
+}

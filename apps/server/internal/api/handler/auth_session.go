@@ -13,6 +13,7 @@ import (
 	"privasync/server/internal/audit"
 	"privasync/server/internal/auth"
 	"privasync/server/internal/httpx"
+	"privasync/server/internal/model"
 	"privasync/server/internal/repository"
 )
 
@@ -33,6 +34,13 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Username == "" || req.Password == "" {
 		writeError(w, http.StatusBadRequest, ErrMissingCredentials, "username and password required")
+		return
+	}
+	// Before the lockout bookkeeping and Argon2: neither a stored username nor
+	// an accepted password can be this long, so there is nothing to verify and
+	// nothing worth writing to login_attempts.
+	if len(req.Username) > maxLoginUsernameLen || len(req.Password) > maxPasswordLen {
+		writeError(w, http.StatusBadRequest, ErrInvalidBody, "credentials too long")
 		return
 	}
 
@@ -97,7 +105,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.upsertClient(r, user.ID, req.Client, ip)
-	h.issueTokenPair(w, r, user.ID, user.Role)
+	h.issueTokenPair(w, r, user)
 }
 
 // allowAttempt reports whether username may make another credential attempt.
@@ -147,6 +155,50 @@ func (h *AuthHandler) recordFailedAttempt(
 	return true
 }
 
+// Defaults for the second-factor brake when the config leaves them unset.
+const (
+	defaultTwoFAMaxAttempts = 5
+	defaultTwoFAWindow      = 15 * time.Minute
+)
+
+// twoFALimits returns the failed-attempt budget and its window.
+func (h *AuthHandler) twoFALimits() (int, time.Duration) {
+	max, window := h.cfg.MaxTwoFAAttempts, h.cfg.TwoFALockoutWindow
+	if max <= 0 {
+		max = defaultTwoFAMaxAttempts
+	}
+	if window <= 0 {
+		window = defaultTwoFAWindow
+	}
+	return max, window
+}
+
+// recordSecondFactorFailure books a wrong TOTP/backup code on both counters
+// (the shared login counter and the per-user 2FA one) and mails the owner when
+// this failure uses up the budget. Same contract as recordFailedAttempt: false
+// means a 500 was written because a guess could not be counted.
+func (h *AuthHandler) recordSecondFactorFailure(
+	w http.ResponseWriter,
+	r *http.Request,
+	user *model.User,
+	sessionID, ip, reason string,
+	failuresNow, maxFailures int,
+) bool {
+	if err := h.users.RecordSecondFactorFailure(r.Context(), user.ID, sessionID); err != nil {
+		slog.Error("recording failed 2fa attempt", "user_id", user.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+		return false
+	}
+	if !h.recordFailedAttempt(w, r, user.Username, ip, &user.ID, reason) {
+		return false
+	}
+	if failuresNow == maxFailures {
+		_, window := h.twoFALimits()
+		sendTwoFactorFailuresMail(h.mailer, h.baseURL, user, time.Now().UTC().Format("2006-01-02 15:04 UTC"), ip, maxFailures, int(window.Minutes()))
+	}
+	return true
+}
+
 // POST /api/v1/auth/2fa
 func (h *AuthHandler) Verify2FA(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -171,16 +223,46 @@ func (h *AuthHandler) Verify2FA(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, ErrInvalidSessionToken, "invalid session token")
 		return
 	}
+	// The session token was minted before the account may have been disabled.
+	if !user.IsActive {
+		writeError(w, http.StatusForbidden, ErrAccountDisabled, "account disabled")
+		return
+	}
 
 	if !user.TOTPEnabled || user.TOTPSecret == nil {
 		writeError(w, http.StatusBadRequest, ErrTotpNotEnabled, "2fa not enabled")
 		return
 	}
 
+	// Own brake for the second factor, counted per user and not per typed
+	// username: a six-digit code is far weaker than a password, so it gets a
+	// small budget in a long window, and the session token that has burned its
+	// share of misses is retired. Checked before the code is looked at, so a
+	// locked-out caller learns nothing from a lucky guess.
+	maxFailures, window := h.twoFALimits()
+	perUser, perSession, err := h.users.CountSecondFactorFailures(r.Context(), user.ID, claims.ID, window)
+	if err != nil {
+		slog.Error("reading 2fa failure count", "user_id", user.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+		return
+	}
+	if perSession >= maxFailures {
+		writeError(w, http.StatusUnauthorized, ErrInvalidSessionToken, "invalid session token")
+		return
+	}
+	if perUser >= maxFailures {
+		_ = h.audits.Log(r.Context(), audit.FromRequest(r, &user.ID, audit.EventLoginLockout, map[string]any{
+			"username": user.Username,
+			"factor":   "second",
+		}))
+		writeError(w, http.StatusTooManyRequests, ErrTooManyAttempts, "too many failed 2fa attempts")
+		return
+	}
+
 	// Second factor, same brake as the first. A caller who already has the
 	// password can otherwise grind six-digit codes for the whole life of the
-	// session token, and with skew 1 three of them are valid at any moment
-	//. Failures share the password path's counter, so guessing here
+	// session token, and with skew 1 three of them are valid at any moment.
+	// Failures also share the password path's counter, so guessing here
 	// locks the account exactly as guessing there does.
 	if !h.allowAttempt(w, r, user.Username) {
 		return
@@ -200,7 +282,7 @@ func (h *AuthHandler) Verify2FA(w http.ResponseWriter, r *http.Request) {
 			valid = fresh
 		}
 		if !valid {
-			if !h.recordFailedAttempt(w, r, user.Username, ip, &user.ID, "wrong_totp") {
+			if !h.recordSecondFactorFailure(w, r, user, claims.ID, ip, "wrong_totp", perUser+1, maxFailures) {
 				return
 			}
 			writeError(w, http.StatusUnauthorized, ErrInvalidTotpCode, "invalid totp code")
@@ -208,7 +290,7 @@ func (h *AuthHandler) Verify2FA(w http.ResponseWriter, r *http.Request) {
 		}
 	case req.BackupCode != "":
 		if err := h.users.ConsumeBackupCode(r.Context(), user.ID, normalizeBackupCode(req.BackupCode)); err != nil {
-			if !h.recordFailedAttempt(w, r, user.Username, ip, &user.ID, "wrong_backup_code") {
+			if !h.recordSecondFactorFailure(w, r, user, claims.ID, ip, "wrong_backup_code", perUser+1, maxFailures) {
 				return
 			}
 			writeError(w, http.StatusUnauthorized, ErrInvalidBackupCode, "invalid backup code")
@@ -219,9 +301,12 @@ func (h *AuthHandler) Verify2FA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := h.users.ClearSecondFactorFailures(r.Context(), user.ID); err != nil {
+		slog.Warn("clearing 2fa failures failed", "user_id", user.ID, "error", err)
+	}
 	_ = h.users.RecordLoginAttempt(r.Context(), user.Username, ip, true)
 	h.upsertClient(r, user.ID, req.Client, ip)
-	h.issueTokenPair(w, r, user.ID, user.Role)
+	h.issueTokenPair(w, r, user)
 }
 
 // POST /api/v1/auth/refresh
@@ -265,18 +350,19 @@ func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 	// rotating again would invalidate the cookie that client just received
 	// (ADR-0046).
 	if tokenRecord.RotatedAt != nil {
-		h.issueAccessToken(w, r, user.ID, user.Role)
+		h.issueAccessToken(w, r, user)
 		return
 	}
 
 	// Token rotation: retire the old refresh token, issue a fresh one. The
-	// retired row survives its grace window, then the sweep collects it.
+	// retired row stays until its own expires_at: past the grace window it is
+	// what lets a replay be recognised and the whole session family revoked.
 	if err := h.users.MarkRefreshTokenRotated(r.Context(), cookie.Value); err != nil {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
-	if err := h.users.DeleteRotatedRefreshTokens(r.Context(), user.ID, h.cfg.RefreshRotationGrace); err != nil {
-		slog.Warn("sweeping rotated refresh tokens failed", "user_id", user.ID, "error", err)
+	if err := h.users.DeleteExpiredRefreshTokens(r.Context(), user.ID); err != nil {
+		slog.Warn("sweeping expired refresh tokens failed", "user_id", user.ID, "error", err)
 	}
 	_ = h.audits.Log(r.Context(), audit.FromRequest(r, &user.ID, audit.EventTokenRefresh, nil))
 
@@ -309,7 +395,7 @@ func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	h.issueTokenPair(w, r, user.ID, user.Role)
+	h.issueTokenPair(w, r, user)
 }
 
 // POST /api/v1/auth/logout

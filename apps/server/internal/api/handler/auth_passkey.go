@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-webauthn/webauthn/protocol"
@@ -42,9 +43,20 @@ func (h *AuthHandler) issuePasskeyChallenge(userID *uuid.UUID, session *webauthn
 	return auth.IssuePasskeyChallengeToken(h.cfg.JWTSecret, h.cfg.PasskeyChallengeTTL, id, string(data))
 }
 
+// parsePasskeyChallenge validates a challenge token and spends it: the token is
+// stateless, so the jti is recorded server-side and a second presentation of
+// the same token is refused. A failed ceremony burns the challenge too; the
+// client simply starts a new one.
 func (h *AuthHandler) parsePasskeyChallenge(token string) (*webauthn.SessionData, *uuid.UUID, error) {
 	claims, err := auth.ParseToken(h.cfg.JWTSecret, token)
 	if err != nil || claims.TokenType != auth.TokenTypePasskeyChallenge {
+		return nil, nil, errInvalidPasskeyChallenge
+	}
+	var expires time.Time
+	if claims.ExpiresAt != nil {
+		expires = claims.ExpiresAt.Time
+	}
+	if !h.challenges.consume(claims.ID, expires) {
 		return nil, nil, errInvalidPasskeyChallenge
 	}
 	var session webauthn.SessionData
@@ -179,6 +191,9 @@ func (h *AuthHandler) RegisterPasskeyFinish(w http.ResponseWriter, r *http.Reque
 	}
 
 	_ = h.audits.Log(r.Context(), audit.FromRequest(r, &user.ID, audit.EventPasskeyRegistered, map[string]any{"name": name}))
+	// A passkey is a standing way in without the password; tell the owner so a
+	// registration made from a hijacked session does not stay invisible.
+	sendPasskeyRegisteredMail(h.mailer, h.baseURL, user, name, time.Now().UTC().Format("2006-01-02 15:04 UTC"), httpx.ClientIP(r))
 
 	writeJSON(w, http.StatusCreated, stored)
 }
@@ -279,7 +294,7 @@ func (h *AuthHandler) PasskeyLoginFinish(w http.ResponseWriter, r *http.Request)
 	_ = h.audits.Log(r.Context(), audit.FromRequest(r, &matchedUser.ID, audit.EventPasskeyLogin, nil))
 
 	h.upsertClient(r, matchedUser.ID, req.Client, ip)
-	h.issueTokenPair(w, r, matchedUser.ID, matchedUser.Role)
+	h.issueTokenPair(w, r, matchedUser)
 }
 
 // GET /api/v1/auth/passkey (protected)

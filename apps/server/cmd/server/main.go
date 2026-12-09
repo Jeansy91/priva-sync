@@ -348,6 +348,9 @@ func run() error {
 	jobRegistry.Register("directory_repair", "", func(ctx context.Context) (int, error) {
 		return jobs.RepairDirectories(ctx, files)
 	})
+	jobRegistry.Register("login_attempts_purge", "", func(ctx context.Context) (int, error) {
+		return jobs.PurgeLoginAttempts(ctx, users, cfg.Auth.LoginLockoutWindow, cfg.Auth.TwoFALockoutWindow)
+	})
 	jobRegistry.Register("quota_recount", "", func(ctx context.Context) (int, error) {
 		return jobs.RecountQuotas(ctx, users, quotaSvcMain)
 	})
@@ -421,6 +424,7 @@ func run() error {
 	go runAtMidnightEveryNDays(maintenanceCtx, jobRegistry, "thumb_prune", "weekly_midnight_utc", 7)
 	go runAtMidnightEveryNDays(maintenanceCtx, jobRegistry, "directory_repair", "weekly_midnight_utc", 7)
 	go runAtMidnightEveryNDays(maintenanceCtx, jobRegistry, "quota_recount", "weekly_midnight_utc", 7)
+	go runAtMidnightEveryNDays(maintenanceCtx, jobRegistry, "login_attempts_purge", "daily_midnight_utc", 1)
 	go runUploadSessionMaintenance(maintenanceCtx, uploads, stor)
 
 	// Graceful Shutdown

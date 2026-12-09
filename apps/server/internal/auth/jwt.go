@@ -30,6 +30,9 @@ type Claims struct {
 	UserID    uuid.UUID      `json:"uid"`
 	Role      model.Role     `json:"role"`
 	TokenType TokenType      `json:"type"`
+	// TokenVersion is the user's users.token_version at issue time. Access and
+	// SSE tokens are only honoured while it still equals the stored value.
+	TokenVersion int64 `json:"tv,omitempty"`
 	// PasskeyChallenge carries the JSON-marshaled webauthn.SessionData
 	// between a passkey ceremony's begin and finish step. Only set for
 	// TokenTypePasskeyChallenge. UserID is uuid.Nil for discoverable-login
@@ -43,7 +46,7 @@ var (
 )
 
 // IssueAccessToken erstellt ein kurzlebiges Access Token (JWT).
-func IssueAccessToken(secret string, ttl time.Duration, userID uuid.UUID, role model.Role) (string, error) {
+func IssueAccessToken(secret string, ttl time.Duration, userID uuid.UUID, role model.Role, tokenVersion int64) (string, error) {
 	return issueToken(secret, Claims{
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(ttl)),
@@ -52,6 +55,7 @@ func IssueAccessToken(secret string, ttl time.Duration, userID uuid.UUID, role m
 		},
 		UserID:    userID,
 		Role:      role,
+		TokenVersion: tokenVersion,
 		TokenType: TokenTypeAccess,
 	})
 }
@@ -59,7 +63,7 @@ func IssueAccessToken(secret string, ttl time.Duration, userID uuid.UUID, role m
 // IssueSSEToken creates a token that authorises only the event stream. It
 // shares the access token's lifetime and is re-issued alongside it, so the
 // cookie carrying it never outlives the session it belongs to.
-func IssueSSEToken(secret string, ttl time.Duration, userID uuid.UUID, role model.Role) (string, error) {
+func IssueSSEToken(secret string, ttl time.Duration, userID uuid.UUID, role model.Role, tokenVersion int64) (string, error) {
 	return issueToken(secret, Claims{
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(ttl)),
@@ -68,6 +72,7 @@ func IssueSSEToken(secret string, ttl time.Duration, userID uuid.UUID, role mode
 		},
 		UserID:    userID,
 		Role:      role,
+		TokenVersion: tokenVersion,
 		TokenType: TokenTypeSSE,
 	})
 }

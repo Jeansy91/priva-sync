@@ -13,7 +13,7 @@ const testSecret = "test-jwt-secret"
 
 func TestIssueAccessToken_ParseRoundTrip(t *testing.T) {
 	userID := uuid.New()
-	tok, err := IssueAccessToken(testSecret, time.Hour, userID, model.RoleUser)
+	tok, err := IssueAccessToken(testSecret, time.Hour, userID, model.RoleUser, 0)
 	if err != nil {
 		t.Fatalf("IssueAccessToken: %v", err)
 	}
@@ -34,7 +34,7 @@ func TestIssueAccessToken_ParseRoundTrip(t *testing.T) {
 }
 
 func TestParseToken_WrongSecretRejected(t *testing.T) {
-	tok, err := IssueAccessToken(testSecret, time.Hour, uuid.New(), model.RoleUser)
+	tok, err := IssueAccessToken(testSecret, time.Hour, uuid.New(), model.RoleUser, 0)
 	if err != nil {
 		t.Fatalf("IssueAccessToken: %v", err)
 	}
@@ -44,7 +44,7 @@ func TestParseToken_WrongSecretRejected(t *testing.T) {
 }
 
 func TestParseToken_ExpiredTokenRejected(t *testing.T) {
-	tok, err := IssueAccessToken(testSecret, -time.Minute, uuid.New(), model.RoleUser)
+	tok, err := IssueAccessToken(testSecret, -time.Minute, uuid.New(), model.RoleUser, 0)
 	if err != nil {
 		t.Fatalf("IssueAccessToken: %v", err)
 	}
@@ -54,7 +54,7 @@ func TestParseToken_ExpiredTokenRejected(t *testing.T) {
 }
 
 func TestParseToken_TamperedTokenRejected(t *testing.T) {
-	tok, err := IssueAccessToken(testSecret, time.Hour, uuid.New(), model.RoleUser)
+	tok, err := IssueAccessToken(testSecret, time.Hour, uuid.New(), model.RoleUser, 0)
 	if err != nil {
 		t.Fatalf("IssueAccessToken: %v", err)
 	}

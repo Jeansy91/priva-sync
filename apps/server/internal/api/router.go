@@ -64,9 +64,15 @@ func NewRouter(
 	trustedProxies, _ := httpx.ParseTrustedProxies(cfg.Server.TrustedProxies)
 	r.Use(trustedProxies.Middleware)
 	r.Use(chimiddleware.RequestID)
-	r.Use(chimiddleware.Logger)
+	// Own logger instead of chimiddleware.Logger: that one prints the full
+	// request URI, which carries reset/invite/e-mail-change/callback tokens in
+	// the query and share/download/media tokens in the path.
+	r.Use(middleware.RequestLogger)
 	r.Use(chimiddleware.Recoverer)
-	r.Use(middleware.SecurityHeaders)
+	r.Use(middleware.SecurityHeadersFor(cfg.Server.BaseURL, cfg.DocumentServer.URL))
+	// Caps JSON bodies (64 KiB on auth routes, 1 MiB elsewhere); file-content
+	// routes keep their own limits.
+	r.Use(middleware.BodyLimit)
 
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   cfg.Server.CORSOrigins,
@@ -150,11 +156,11 @@ func NewRouter(
 		// SSE — long-lived stream, keep-alive. Sits outside the Bearer-only
 		// group: a browser's EventSource cannot set headers, so this route
 		// also accepts the scoped sse_token cookie (ADR-0038).
-		r.With(middleware.AuthenticateSSE(cfg.Auth.JWTSecret)).Get("/events", sseH.Stream)
+		r.With(middleware.AuthenticateSSE(cfg.Auth.JWTSecret, users)).Get("/events", sseH.Stream)
 
 		// Protected routes.
 		r.Group(func(r chi.Router) {
-			r.Use(middleware.Authenticate(cfg.Auth.JWTSecret))
+			r.Use(middleware.Authenticate(cfg.Auth.JWTSecret, users))
 
 			r.Get("/auth/me", authH.Me)
 			r.Put("/auth/language", authH.SetLanguage)

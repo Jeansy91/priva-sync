@@ -49,6 +49,8 @@ const (
 	ErrCurrentPasswordWrong = "CURRENT_PASSWORD_WRONG"
 	ErrPasswordTooShort     = "PASSWORD_TOO_SHORT"
 	ErrPasswordTooShortNew  = "NEW_PASSWORD_TOO_SHORT"
+	ErrPasswordTooLong      = "PASSWORD_TOO_LONG"
+	ErrUsernameInvalid      = "USERNAME_INVALID"
 	ErrPasswordResetMissing = "PASSWORD_RESET_FIELDS_REQUIRED"
 	ErrTokenRequired        = "TOKEN_REQUIRED"
 	ErrTokenInvalid         = "TOKEN_INVALID_OR_EXPIRED"

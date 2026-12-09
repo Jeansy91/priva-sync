@@ -93,23 +93,40 @@ func (h *AuthHandler) SetTrashView(w http.ResponseWriter, r *http.Request) {
 }
 
 // PUT /api/v1/auth/profile/username — der eingeloggte Nutzer setzt seinen
-// Benutzernamen neu. Bei Konflikt mit einem bestehenden Konto liefert die
-// Funktion 409 — Sessions bleiben aktiv.
+// Benutzernamen neu. Wie die anderen sensiblen Kontoaktionen verlangt das das
+// aktuelle Passwort; der Name wird validiert und NFC-normalisiert, die
+// Eindeutigkeit gilt unabhaengig von Gross-/Kleinschreibung. Bei Konflikt mit
+// einem bestehenden Konto liefert die Funktion 409 — Sessions bleiben aktiv.
 func (h *AuthHandler) SetUsername(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
 	var req struct {
-		Username string `json:"username"`
+		Username        string `json:"username"`
+		CurrentPassword string `json:"current_password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, ErrInvalidBody, "invalid request body")
 		return
 	}
-	username := strings.TrimSpace(req.Username)
-	if username == "" {
+	if strings.TrimSpace(req.Username) == "" {
 		writeError(w, http.StatusBadRequest, ErrRegistrationFields, "username required")
 		return
 	}
-	err := h.users.UpdateUsername(r.Context(), claims.UserID, username)
+	username, msg := normalizeUsername(req.Username)
+	if msg != "" {
+		writeError(w, http.StatusBadRequest, ErrUsernameInvalid, msg)
+		return
+	}
+
+	user, err := h.users.FindByID(r.Context(), claims.UserID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, ErrUserNotFound, "user not found")
+		return
+	}
+	if !requireCurrentPassword(w, user, req.CurrentPassword) {
+		return
+	}
+
+	err = h.users.UpdateUsername(r.Context(), claims.UserID, username)
 	if errors.Is(err, repository.ErrConflict) {
 		writeError(w, http.StatusConflict, ErrUsernameTaken, "username already taken")
 		return

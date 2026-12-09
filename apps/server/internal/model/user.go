@@ -25,6 +25,7 @@ type User struct {
 	UsedBytes      int64     `db:"used_bytes"`
 	TrashBytes     int64     `db:"trash_bytes"`
 	QuotaState     string    `db:"quota_state"`
+	TokenVersion      int64     `db:"token_version"`
 	IsActive          bool      `db:"is_active"`
 	EmailNotify       bool      `db:"email_notify"`
 	AvatarPath        *string   `db:"avatar_path"`
@@ -34,6 +35,15 @@ type User struct {
 	TrashView          string    `db:"trash_view"`
 	CreatedAt         time.Time `db:"created_at"`
 	UpdatedAt         time.Time `db:"updated_at"`
+}
+
+// UserSession is the slice of a user the request authenticator re-checks on
+// every call: whether the account may act at all, with which role, and under
+// which token generation.
+type UserSession struct {
+	IsActive     bool
+	Role         Role
+	TokenVersion int64
 }
 
 type Client struct {

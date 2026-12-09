@@ -92,6 +92,12 @@ func (h *AdminHandler) CreateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, ErrRegistrationFields, "username and email required")
 		return
 	}
+	username, msg := normalizeUsername(req.Username)
+	if msg != "" {
+		writeError(w, http.StatusBadRequest, ErrUsernameInvalid, msg)
+		return
+	}
+	req.Username = username
 	if req.Role == "" {
 		req.Role = model.RoleUser
 	}

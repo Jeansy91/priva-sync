@@ -1,0 +1,15 @@
+Security alert: failed 2FA attempts — PrivaSync
+
+Hi {{.Username}},
+
+a wrong two-factor authentication code was entered {{.Attempts}} times
+for your account. Further attempts are blocked for {{.WindowMinutes}}
+minutes:
+
+  Time:        {{.When}}
+  IP address:  {{.IPAddress}}
+
+Wasn't you? Someone may know your password. Change it
+immediately: {{.BaseURL}}/settings
+
+— PrivaSync

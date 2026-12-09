@@ -1,0 +1,15 @@
+Sicherheitshinweis: neuer Passkey registriert — PrivaSync
+
+Hallo {{.Username}},
+
+für dein Konto wurde soeben ein neuer Passkey registriert. Damit ist
+eine Anmeldung ohne Passwort möglich:
+
+  Name:          {{.PasskeyName}}
+  Zeitpunkt:     {{.When}}
+  IP-Adresse:    {{.IPAddress}}
+
+Warst du das nicht? Entferne den Passkey in den Einstellungen und
+ändere sofort dein Passwort: {{.BaseURL}}/settings
+
+— PrivaSync

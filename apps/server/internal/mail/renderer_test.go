@@ -24,6 +24,8 @@ func TestRendererRendersAllTemplates(t *testing.T) {
 		{TplShareRevoked,  ShareRevokedData{Common: common, SharerName: "bob", FileName: "a.pdf"},                                    "widerrufen"},
 		{TplSyncConflict,  SyncConflictData{Common: common, FilePath: "/docs/a.md", ConflictsURL: "https://priva.test/conflicts"}, "Konflikt"},
 		{TplTOTPDisabled,  TOTPDisabledData{Common: common, When: "2026-04-19 10:00", IPAddress: "1.2.3.4"},                       "deaktiviert"},
+		{TplTwoFactorFailures, TwoFactorFailuresData{Common: common, Attempts: 5, WindowMinutes: 15, When: "2026-04-19 10:00", IPAddress: "1.2.3.4"}, "2FA"},
+		{TplPasskeyRegistered, PasskeyRegisteredData{Common: common, PasskeyName: "Laptop", When: "2026-04-19 10:00", IPAddress: "1.2.3.4"}, "Passkey"},
 		{TplQuotaWarning,  QuotaWarningData{Common: common, UsedBytes: 8_000_000_000, QuotaBytes: 10_000_000_000, Percentage: 80}, "80%"},
 	}
 

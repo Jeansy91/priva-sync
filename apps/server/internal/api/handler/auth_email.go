@@ -61,9 +61,13 @@ func (h *AuthHandler) RequestEmailChange(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Konflikt-Check: existierender Nutzer mit dieser Mail (case-insensitive).
+	// Ist die Adresse schon vergeben, antwortet die Funktion trotzdem 202 und
+	// verschickt nichts: ein 409 an dieser Stelle waere ein Orakel, mit dem
+	// jeder angemeldete Nutzer beliebige Adressen auf Existenz pruefen kann.
+	// Der Konflikt wird erst beim Bestaetigen aufgeloest -- dort hat der
+	// Anfragende bewiesen, dass die Adresse ihm gehoert.
 	if existing, err := h.users.FindByEmail(r.Context(), newEmail); err == nil && existing != nil {
-		writeError(w, http.StatusConflict, ErrEmailTaken, "email already in use")
+		w.WriteHeader(http.StatusAccepted)
 		return
 	} else if err != nil && !errors.Is(err, repository.ErrNotFound) {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
@@ -122,6 +126,15 @@ func (h *AuthHandler) ConfirmEmailChange(w http.ResponseWriter, r *http.Request)
 	oldEmail := ""
 	if user != nil {
 		oldEmail = user.Email
+	}
+	// Das UNIQUE auf users.email unterscheidet Gross-/Kleinschreibung, die
+	// Anfrage-Pruefung nicht: hier auch case-insensitiv gegen fremde Konten.
+	if other, err := h.users.FindByEmail(r.Context(), tok.NewEmail); err == nil && other != nil && other.ID != tok.UserID {
+		writeError(w, http.StatusConflict, ErrEmailTaken, "email already in use")
+		return
+	} else if err != nil && !errors.Is(err, repository.ErrNotFound) {
+		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+		return
 	}
 	if err := h.users.UpdateEmail(r.Context(), tok.UserID, tok.NewEmail); err != nil {
 		if errors.Is(err, repository.ErrConflict) {

@@ -89,6 +89,14 @@ func (r *PasskeyRepository) UpdateSignCount(ctx context.Context, credentialID, c
 	return nil
 }
 
+// DeleteAllByUser removes every credential of a user. Used when the account
+// recovers via a mailed reset link: a passkey registered by whoever held the
+// account before must not survive the recovery.
+func (r *PasskeyRepository) DeleteAllByUser(ctx context.Context, userID uuid.UUID) error {
+	_, err := r.db.Exec(ctx, `DELETE FROM passkey_credentials WHERE user_id = $1`, userID)
+	return err
+}
+
 // Delete removes a credential, scoped to its owner so a user can never
 // remove another user's passkey.
 func (r *PasskeyRepository) Delete(ctx context.Context, id, userID uuid.UUID) error {

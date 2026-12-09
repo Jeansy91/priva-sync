@@ -51,6 +51,8 @@ const (
 	TplQuotaWarning  = "quota_warning"
 	TplEmailChangeRequest = "email_change_request"
 	TplEmailChanged       = "email_changed"
+	TplTwoFactorFailures  = "two_factor_failures"
+	TplPasskeyRegistered  = "passkey_registered"
 )
 
 // Supported languages. fallbackLang kicks in when Render is called with an
@@ -72,6 +74,8 @@ var (
 		TplQuotaWarning,
 		TplEmailChangeRequest,
 		TplEmailChanged,
+		TplTwoFactorFailures,
+		TplPasskeyRegistered,
 	}
 	allLangs = []string{LangDE, LangEN}
 )
@@ -149,6 +153,24 @@ type EmailChangedData struct {
 	Common
 	OldEmail string
 	NewEmail string
+}
+
+// TwoFactorFailuresData drives the warning mail sent when the second-factor
+// attempt budget of an account is used up.
+type TwoFactorFailuresData struct {
+	Common
+	Attempts      int
+	WindowMinutes int
+	When          string
+	IPAddress     string
+}
+
+// PasskeyRegisteredData drives the notification that a passkey was added.
+type PasskeyRegisteredData struct {
+	Common
+	PasskeyName string
+	When        string
+	IPAddress   string
 }
 
 type QuotaWarningData struct {

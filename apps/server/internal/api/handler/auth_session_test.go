@@ -396,23 +396,31 @@ func TestRefresh_RejectsRotatedTokenAfterGrace(t *testing.T) {
 	}
 }
 
-// Rotated rows would otherwise pile up for the whole refresh-token TTL.
-func TestRefresh_DropsRotatedTokensPastTheGraceWindow(t *testing.T) {
+// Rotated rows must not pile up beyond the refresh-token TTL: the sweep after a
+// rotation removes rows that have passed their own expires_at -- and only those.
+func TestRefresh_SweepDropsOnlyExpiredTokens(t *testing.T) {
 	h, env := newSessionEnv(t)
 	u := seedUserWithPassword(t, env, "pw")
-	stale := "refresh-" + uniqueSuffix()
-	if err := env.users.CreateRefreshToken(context.Background(), u.ID, stale, time.Now().Add(time.Hour)); err != nil {
-		t.Fatalf("create stale token: %v", err)
+	ctx := context.Background()
+	expired := "refresh-" + uniqueSuffix()
+	if err := env.users.CreateRefreshToken(ctx, u.ID, expired, time.Now().Add(-time.Minute)); err != nil {
+		t.Fatalf("create expired token: %v", err)
 	}
-	if err := env.users.MarkRefreshTokenRotated(context.Background(), stale); err != nil {
+	retired := "refresh-" + uniqueSuffix()
+	if err := env.users.CreateRefreshToken(ctx, u.ID, retired, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("create retired token: %v", err)
+	}
+	if err := env.users.MarkRefreshTokenRotated(ctx, retired); err != nil {
 		t.Fatalf("mark rotated: %v", err)
 	}
-	if err := env.users.DeleteRotatedRefreshTokens(context.Background(), u.ID, 0); err != nil {
-		t.Fatalf("sweep: %v", err)
+	if _, err := env.pool.Exec(ctx,
+		`UPDATE refresh_tokens SET rotated_at = NOW() - INTERVAL '1 hour' WHERE user_id = $1 AND rotated_at IS NOT NULL`,
+		u.ID); err != nil {
+		t.Fatalf("age rotated_at: %v", err)
 	}
 
 	current := "refresh-" + uniqueSuffix()
-	if err := env.users.CreateRefreshToken(context.Background(), u.ID, current, time.Now().Add(time.Hour)); err != nil {
+	if err := env.users.CreateRefreshToken(ctx, u.ID, current, time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("create current token: %v", err)
 	}
 	r := httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
@@ -423,8 +431,63 @@ func TestRefresh_DropsRotatedTokensPastTheGraceWindow(t *testing.T) {
 		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
 	}
 
-	if _, err := env.users.FindRefreshToken(context.Background(), stale); err == nil {
-		t.Errorf("stale rotated token survived the sweep")
+	if _, err := env.users.FindRefreshToken(ctx, expired); err == nil {
+		t.Errorf("expired token survived the sweep")
+	}
+	if _, err := env.users.FindRefreshToken(ctx, retired); err != nil {
+		t.Errorf("retired token past grace but before expiry must be kept as reuse evidence: %v", err)
+	}
+}
+
+// Fix #20: the sweep used to delete a rotated token as soon as its grace window
+// was over, so a thief replaying it later found "unknown token" instead of
+// "reuse" and the family (including the thief's own session) lived on.
+func TestRefresh_ReplayOfSweptRotatedTokenStillRevokesTheFamily(t *testing.T) {
+	h, env := newSessionEnv(t)
+	u := seedUserWithPassword(t, env, "pw")
+	ctx := context.Background()
+	stolen := "refresh-" + uniqueSuffix()
+	if err := env.users.CreateRefreshToken(ctx, u.ID, stolen, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("create token: %v", err)
+	}
+
+	refresh := func(tok string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
+		r.AddCookie(&http.Cookie{Name: "refresh_token", Value: tok})
+		w := httptest.NewRecorder()
+		h.Refresh(w, r)
+		return w
+	}
+
+	// Victim rotates; the thief later holds the old value.
+	w := refresh(stolen)
+	if w.Code != http.StatusOK {
+		t.Fatalf("rotate: status = %d; body=%s", w.Code, w.Body.String())
+	}
+	var legit *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if c.Name == "refresh_token" {
+			legit = c
+		}
+	}
+	if legit == nil {
+		t.Fatal("rotation set no refresh cookie")
+	}
+	if _, err := env.pool.Exec(ctx,
+		`UPDATE refresh_tokens SET rotated_at = NOW() - INTERVAL '1 hour' WHERE user_id = $1 AND rotated_at IS NOT NULL`,
+		u.ID); err != nil {
+		t.Fatalf("age rotated_at: %v", err)
+	}
+	// Any later rotation by the victim's session runs the sweep.
+	if err := env.users.DeleteExpiredRefreshTokens(ctx, u.ID); err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+
+	if w := refresh(stolen); w.Code != http.StatusUnauthorized {
+		t.Fatalf("replay: status = %d, want 401", w.Code)
+	}
+	if _, err := env.users.FindRefreshToken(ctx, legit.Value); err == nil {
+		t.Errorf("replaying a rotated token must revoke the live session too")
 	}
 }
 
