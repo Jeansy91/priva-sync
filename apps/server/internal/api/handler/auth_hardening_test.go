@@ -348,7 +348,7 @@ func TestConfirmPasswordReset_RemovesPasskeysButChangePasswordKeepsThem(t *testi
 	body := `{"current_password":"` + testPassword + `","new_password":"another-long-password-1"}`
 	w := httptest.NewRecorder()
 	authH.ChangePassword(w, reqWithClaims(http.MethodPut, "/auth/password", bytes.NewBufferString(body), claims))
-	if w.Code != http.StatusNoContent {
+	if w.Code != http.StatusOK {
 		t.Fatalf("change: status = %d; body=%s", w.Code, w.Body.String())
 	}
 	rows, err := passkeys.ListByUser(t.Context(), u.ID)
@@ -372,6 +372,55 @@ func TestConfirmPasswordReset_RemovesPasskeysButChangePasswordKeepsThem(t *testi
 	}
 	if len(rows) != 0 {
 		t.Fatalf("passkeys after a mailed-link reset = %d, want 0", len(rows))
+	}
+}
+
+// A password change ends every other session but keeps the caller's own: the
+// response carries a fresh access token that passes the authenticator under
+// the bumped token_version, plus a new refresh cookie; the old refresh token
+// of another session is gone.
+func TestChangePassword_KeepsTheCallersOwnSession(t *testing.T) {
+	h, env := newAuthTestEnv(t)
+	h.cfg = authCfg()
+	u := seedUser(t, env, "own_"+uniqueSuffix(), "own_"+uniqueSuffix()+"@t.local")
+	other := "refresh-" + uniqueSuffix()
+	if err := env.users.CreateRefreshToken(t.Context(), u.ID, other, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("create refresh: %v", err)
+	}
+	oldTok, _ := auth.IssueAccessToken(h.cfg.JWTSecret, time.Hour, u.ID, u.Role, u.TokenVersion)
+
+	claims := &auth.Claims{UserID: u.ID, Role: u.Role, TokenType: auth.TokenTypeAccess}
+	body := `{"current_password":"` + testPassword + `","new_password":"another-long-password-1"}`
+	w := httptest.NewRecorder()
+	h.ChangePassword(w, reqWithClaims(http.MethodPut, "/auth/password", bytes.NewBufferString(body), claims))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d; body=%s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		AccessToken string `json:"access_token"`
+	}
+	decodeBody(t, w, &resp)
+	if resp.AccessToken == "" || !hasCookie(w, "refresh_token") || !hasCookie(w, middleware.SSECookieName) {
+		t.Fatalf("response lacks a fresh session: token=%q cookies=%v", resp.AccessToken, w.Result().Cookies())
+	}
+	// Authenticate with the new token; the pre-change one is dead.
+	h.cfg.JWTSecret = authCfg().JWTSecret
+	check := func(tok string) int {
+		next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+		rr := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		middleware.Authenticate(h.cfg.JWTSecret, env.users)(next).ServeHTTP(rr, req)
+		return rr.Code
+	}
+	if code := check(resp.AccessToken); code != http.StatusOK {
+		t.Errorf("new access token: status = %d, want 200", code)
+	}
+	if code := check(oldTok); code != http.StatusUnauthorized {
+		t.Errorf("old access token: status = %d, want 401", code)
+	}
+	if _, err := env.users.FindRefreshToken(t.Context(), other); err == nil {
+		t.Error("another session's refresh token survived the password change")
 	}
 }
 

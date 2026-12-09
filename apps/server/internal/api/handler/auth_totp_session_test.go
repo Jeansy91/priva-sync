@@ -475,8 +475,8 @@ func TestChangePassword_Success(t *testing.T) {
 	w := httptest.NewRecorder()
 	h.ChangePassword(w, r)
 
-	if w.Code != 204 {
-		t.Fatalf("status = %d, want 204; body=%s", w.Code, w.Body.String())
+	if w.Code != 200 {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
 	}
 	updated, err := env.users.FindByID(context.Background(), u.ID)
 	if err != nil {

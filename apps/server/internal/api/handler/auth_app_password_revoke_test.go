@@ -49,8 +49,8 @@ func TestPasswordResetAndChange_RevokeAppPasswords(t *testing.T) {
 		w := httptest.NewRecorder()
 		h.ChangePassword(w, reqWithClaims(http.MethodPut, "/auth/password", strings.NewReader(
 			`{"current_password":"`+testPassword+`","new_password":"brand-new-secret-1"}`), claims))
-		if w.Code != http.StatusNoContent {
-			t.Fatalf("status = %d, want 204; body=%s", w.Code, w.Body.String())
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
 		}
 		if _, err := apRepo.FindBySecret(t.Context(), secret); !errors.Is(err, repository.ErrNotFound) {
 			t.Fatalf("app password still valid after change: err=%v", err)

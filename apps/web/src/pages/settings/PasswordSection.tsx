@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { Button, Input, Label } from '@privasync/ui'
 import { useTranslation } from '@privasync/i18n'
 import { KeyRound, Loader2 } from 'lucide-react'
-import { apiClient } from '../../store/auth'
+import { apiClient, useAuthStore } from '../../store/auth'
 import { Alert, SectionCard } from './SettingsPrimitives'
 
 function makePasswordSchema(t: (k: string) => string) {
@@ -33,7 +33,9 @@ export function PasswordSection() {
   const onSubmit = async (data: PasswordForm) => {
     setStatus(null)
     try {
-      await apiClient.auth.changePassword(data.current_password, data.new_password)
+      // The server ends every other session and returns a fresh token for this one.
+      const res = await apiClient.auth.changePassword(data.current_password, data.new_password)
+      if (res?.access_token) useAuthStore.getState().setTokens(res.access_token)
       setStatus({ type: 'success', msg: t('settings.password.success') })
       form.reset()
     } catch (err: unknown) {
