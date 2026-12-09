@@ -78,15 +78,57 @@ pub(super) fn staging_path(dest: &Path) -> PathBuf {
     dest.with_file_name(format!("{name}.{}.tmp", uuid::Uuid::new_v4()))
 }
 
+/// What the server's feed promised about a file, checked against the bytes
+/// that actually arrive. The body is untrusted: a server (or anything in the
+/// path) may send more, less or other bytes than it announced.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ExpectedContent<'a> {
+    /// Announced size. More bytes than this abort the download as soon as the
+    /// limit is crossed; a different total is rejected at the end.
+    pub size:       Option<u64>,
+    /// Announced BLAKE3, lowercase/uppercase hex (the server's `content_hash`
+    /// is the hex of the 32-byte BLAKE3 digest, same as `hash_file` computes
+    /// locally). Anything that does not decode to 32 bytes is not comparable
+    /// and ignored.
+    pub blake3_hex: Option<&'a str>,
+}
+
+impl<'a> ExpectedContent<'a> {
+    pub fn from_entry(entry: &'a crate::api::ServerFileEntry) -> Self {
+        Self {
+            size:       u64::try_from(entry.size).ok(),
+            blake3_hex: entry.content_hash.as_deref(),
+        }
+    }
+
+    /// Only a hash is known (e.g. the `server_hash` of a 409 response).
+    pub fn hash_only(blake3_hex: &'a str) -> Self {
+        Self { size: None, blake3_hex: Some(blake3_hex) }
+    }
+
+    /// The announced digest, if present and a well-formed BLAKE3 (32 bytes).
+    fn digest(&self) -> Option<Vec<u8>> {
+        self.blake3_hex
+            .and_then(|h| hex::decode(h).ok())
+            .filter(|d| d.len() == 32)
+    }
+}
+
 /// Download `server_path` into a temp file next to `dest`, hashing as it goes.
 /// The destination is not touched — the caller renames the staged file onto it
 /// when it is ready to.
+///
+/// The result is only handed out when it matches `expected`: too many bytes
+/// abort the transfer, a wrong total or a BLAKE3 that differs from the feed's
+/// `content_hash` is an error. The staged temp file is then removed by the
+/// guard, so nothing unverified is ever published.
 pub(crate) async fn stage_download(
     api:         &ApiSnapshot,
     root_id:     &str,
     server_path: &str,
     is_mount:    bool,
     dest:        &Path,
+    expected:    ExpectedContent<'_>,
 ) -> Result<StagedDownload> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
@@ -105,9 +147,22 @@ pub(crate) async fn stage_download(
 
     // `sink` is declared after `staged` and so drops first: on Windows the
     // guard's `remove_file` would fail while the handle is still open.
-    let mut sink = HashingWriter::create(&tmp).await?;
+    let mut sink = HashingWriter::create(&tmp, expected.size).await?;
     let written  = stream.drain_to(&mut sink).await?;
     let hash     = sink.finish().await?;
+
+    if let Some(size) = expected.size {
+        anyhow::ensure!(
+            written == size,
+            "download of '{server_path}' has {written} bytes, the server announced {size}"
+        );
+    }
+    if let Some(digest) = expected.digest() {
+        anyhow::ensure!(
+            hash == digest,
+            "download of '{server_path}' does not match the server's content hash"
+        );
+    }
 
     staged.hash = hash;
     staged.size = written as i64;
@@ -118,15 +173,20 @@ pub(crate) async fn stage_download(
 /// write path is what collapses the old write-then-read-back-and-hash into one
 /// pass over the bytes.
 struct HashingWriter {
-    file:   tokio::fs::File,
-    hasher: blake3::Hasher,
+    file:    tokio::fs::File,
+    hasher:  blake3::Hasher,
+    /// Refuse to accept more than this many bytes in total.
+    limit:   Option<u64>,
+    written: u64,
 }
 
 impl HashingWriter {
-    async fn create(path: &Path) -> Result<Self> {
+    async fn create(path: &Path, limit: Option<u64>) -> Result<Self> {
         Ok(Self {
-            file:   tokio::fs::File::create(path).await?,
-            hasher: blake3::Hasher::new(),
+            file:    tokio::fs::File::create(path).await?,
+            hasher:  blake3::Hasher::new(),
+            limit,
+            written: 0,
         })
     }
 
@@ -145,7 +205,16 @@ impl tokio::io::AsyncWrite for HashingWriter {
         buf:      &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let this = &mut *self;
+        if let Some(limit) = this.limit {
+            if this.written.saturating_add(buf.len() as u64) > limit {
+                return std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("download exceeds the announced size of {limit} bytes"),
+                )));
+            }
+        }
         let written = std::task::ready!(std::pin::Pin::new(&mut this.file).poll_write(cx, buf))?;
+        this.written += written as u64;
         // Hash exactly what the file accepted — a short write must not put the
         // hasher ahead of the file's contents.
         this.hasher.update(&buf[..written]);
@@ -194,7 +263,7 @@ mod tests {
         let dir  = tempfile::tempdir().unwrap();
         let dest = dir.path().join("notes.txt");
 
-        let staged = stage_download(&snap_for(server.url()), "r1", "/notes.txt", false, &dest)
+        let staged = stage_download(&snap_for(server.url()), "r1", "/notes.txt", false, &dest, ExpectedContent::default())
             .await
             .expect("stage");
 
@@ -213,6 +282,96 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"server-payload");
     }
 
+    fn leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir).unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    // A server that sends more than it announced must be cut off, not
+    // buffered to disk without limit; nothing is left behind.
+    #[tokio::test]
+    async fn stage_download_aborts_when_more_bytes_arrive_than_announced() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server.mock("GET", mockito::Matcher::Any)
+            .with_status(200).with_body(b"0123456789".as_slice()).create_async().await;
+        let dir  = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("big.bin");
+
+        let expected = ExpectedContent { size: Some(4), blake3_hex: None };
+        let err = stage_download(&snap_for(server.url()), "r1", "/big.bin", false, &dest, expected)
+            .await.err().expect("must abort");
+
+        assert!(format!("{err:#}").contains("exceeds"), "unexpected error: {err:#}");
+        assert!(!dest.exists());
+        assert!(leftovers(dir.path()).is_empty(), "temp file must be removed");
+    }
+
+    #[tokio::test]
+    async fn stage_download_rejects_a_short_body() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server.mock("GET", mockito::Matcher::Any)
+            .with_status(200).with_body(b"abc".as_slice()).create_async().await;
+        let dir  = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f.bin");
+
+        let expected = ExpectedContent { size: Some(10), blake3_hex: None };
+        assert!(stage_download(&snap_for(server.url()), "r1", "/f.bin", false, &dest, expected).await.is_err());
+        assert!(leftovers(dir.path()).is_empty());
+    }
+
+    // Bytes whose BLAKE3 differs from the feed's content_hash are never
+    // published: the staged file is dropped and the destination untouched.
+    #[tokio::test]
+    async fn stage_download_rejects_content_that_does_not_match_the_feed_hash() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server.mock("GET", mockito::Matcher::Any)
+            .with_status(200).with_body(b"tampered".as_slice()).create_async().await;
+        let dir  = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f.txt");
+        std::fs::write(&dest, b"original").unwrap();
+
+        let announced = hex::encode(blake3::hash(b"genuine").as_bytes());
+        let expected = ExpectedContent { size: Some(8), blake3_hex: Some(&announced) };
+        let err = stage_download(&snap_for(server.url()), "r1", "/f.txt", false, &dest, expected)
+            .await.err().expect("must reject");
+
+        assert!(format!("{err:#}").contains("content hash"), "unexpected error: {err:#}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original", "destination must stay untouched");
+        assert_eq!(leftovers(dir.path()), vec!["f.txt".to_string()], "no staged leftovers");
+    }
+
+    #[tokio::test]
+    async fn stage_download_accepts_content_matching_size_and_hash() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server.mock("GET", mockito::Matcher::Any)
+            .with_status(200).with_body(b"genuine".as_slice()).create_async().await;
+        let dir  = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f.txt");
+
+        let announced = hex::encode(blake3::hash(b"genuine").as_bytes()).to_uppercase();
+        let expected = ExpectedContent { size: Some(7), blake3_hex: Some(&announced) };
+        let staged = stage_download(&snap_for(server.url()), "r1", "/f.txt", false, &dest, expected)
+            .await.expect("matching content");
+        staged.publish(&dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"genuine");
+    }
+
+    // A hash that is not a 32-byte digest is another algorithm/format: not
+    // comparable, so it must not reject an otherwise fine download.
+    #[tokio::test]
+    async fn stage_download_ignores_a_content_hash_of_another_format() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server.mock("GET", mockito::Matcher::Any)
+            .with_status(200).with_body(b"x".as_slice()).create_async().await;
+        let dir  = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f.txt");
+
+        let expected = ExpectedContent { size: None, blake3_hex: Some("abcd") };
+        assert!(stage_download(&snap_for(server.url()), "r1", "/f.txt", false, &dest, expected).await.is_ok());
+    }
+
     // An abandoned download must not leave a `.tmp` behind — the local walk
     // skips those, so a stray one would sit in the sync root forever.
     #[tokio::test]
@@ -228,7 +387,7 @@ mod tests {
         let dir  = tempfile::tempdir().unwrap();
         let dest = dir.path().join("notes.txt");
 
-        let staged = stage_download(&snap_for(server.url()), "r1", "/notes.txt", false, &dest)
+        let staged = stage_download(&snap_for(server.url()), "r1", "/notes.txt", false, &dest, ExpectedContent::default())
             .await
             .expect("stage");
         drop(staged);

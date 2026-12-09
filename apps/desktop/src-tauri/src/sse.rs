@@ -51,6 +51,19 @@ use tracing::{debug, info, warn};
 
 use crate::api::ApiClient;
 
+/// Upper bound for one not-yet-terminated event. The server's events are
+/// small JSON envelopes; a peer that never sends the blank line must not be
+/// able to grow this buffer without limit. Exceeding it drops the connection
+/// (the loop then reconnects).
+const MAX_EVENT_BUFFER: usize = 1024 * 1024;
+
+/// How long the stream may stay silent. The server sends a keep-alive comment
+/// every 25 s, so three missed beats mean a dead or stalled connection.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Connection setup limit; the stream itself is bounded by the idle timeout.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF:     Duration = Duration::from_secs(30);
 
@@ -148,7 +161,12 @@ async fn run_loop(app: AppHandle, api: Arc<RwLock<ApiClient>>) {
 async fn connect(api: &RwLock<ApiClient>, base_url: &str) -> Result<reqwest::Response> {
     let token = api.read().await.access_token.clone().unwrap_or_default();
     let url = format!("{base_url}/api/v1/events");
-    let res = reqwest::Client::new()
+    let res = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        // Read-idle timeout: applies to every wait for the next piece of the
+        // response (headers included), not to the stream's total lifetime.
+        .read_timeout(STREAM_IDLE_TIMEOUT)
+        .build()?
         .get(&url)
         .header("Authorization", format!("Bearer {token}"))
         .header("Accept", "text/event-stream")
@@ -162,22 +180,48 @@ async fn connect(api: &RwLock<ApiClient>, base_url: &str) -> Result<reqwest::Res
 /// genuine network/stream faults — auth is already resolved by [`connect`]
 /// before this is ever called.
 async fn consume_stream(app: &AppHandle, response: reqwest::Response) -> Result<()> {
-    let mut stream = response.bytes_stream();
-    let mut buf     = Vec::<u8>::new();
+    pump_events(response.bytes_stream(), STREAM_IDLE_TIMEOUT, MAX_EVENT_BUFFER, |text| {
+        handle_event(app, text)
+    })
+    .await
+}
 
-    while let Some(chunk) = stream.next().await {
-        let chunk: Bytes = chunk?;
+/// Split a byte stream into SSE event blocks and hand each to `on_event`.
+/// Fails (so the caller reconnects) when the stream is silent for `idle`, when
+/// a single unterminated event grows beyond `max_buffer`, or on a stream error.
+async fn pump_events<S, E>(
+    mut stream: S,
+    idle:       Duration,
+    max_buffer: usize,
+    mut on_event: impl FnMut(&str),
+) -> Result<()>
+where
+    S: futures_util::Stream<Item = std::result::Result<Bytes, E>> + Unpin,
+    E: Into<anyhow::Error>,
+{
+    let mut buf = Vec::<u8>::new();
+
+    loop {
+        let chunk = match tokio::time::timeout(idle, stream.next()).await {
+            Err(_)        => anyhow::bail!("sse: no data for {idle:?}, dropping the connection"),
+            Ok(None)      => return Ok(()),
+            Ok(Some(res)) => res.map_err(Into::into)?,
+        };
         buf.extend_from_slice(&chunk);
 
         // Events sind durch eine Leerzeile (\n\n) getrennt.
         while let Some(pos) = find_double_newline(&buf) {
             let event_block = buf.drain(..pos + 2).collect::<Vec<u8>>();
             let event_text  = String::from_utf8_lossy(&event_block);
-            handle_event(app, &event_text);
+            on_event(&event_text);
         }
-    }
 
-    Ok(())
+        // Whatever is left is one incomplete event.
+        anyhow::ensure!(
+            buf.len() <= max_buffer,
+            "sse: event larger than {max_buffer} bytes, dropping the connection"
+        );
+    }
 }
 
 fn find_double_newline(buf: &[u8]) -> Option<usize> {
@@ -424,8 +468,53 @@ fn on_conflict_resolved(app: &AppHandle, data: &Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_conflict_notification_body, unwrap_envelope, ENVELOPE_VERSION};
+    use super::{build_conflict_notification_body, pump_events, unwrap_envelope, ENVELOPE_VERSION};
+    use bytes::Bytes;
     use serde_json::json;
+    use std::time::Duration;
+
+    type Piece = Result<Bytes, std::io::Error>;
+
+    fn pieces(parts: &[&[u8]]) -> impl futures_util::Stream<Item = Piece> + Unpin {
+        futures_util::stream::iter(parts.iter().map(|p| Ok(Bytes::copy_from_slice(p))).collect::<Vec<_>>())
+    }
+
+    #[tokio::test]
+    async fn pump_events_splits_events_across_chunk_boundaries() {
+        let mut got = Vec::new();
+        pump_events(pieces(&[b"event: a\ndata: 1\n", b"\nevent: b\nda", b"ta: 2\n\n"]),
+            Duration::from_secs(5), 1024, |t| got.push(t.to_string())).await.unwrap();
+        assert_eq!(got, vec!["event: a\ndata: 1\n\n".to_string(), "event: b\ndata: 2\n\n".to_string()]);
+    }
+
+    // A peer that never terminates an event must not grow the buffer forever.
+    #[tokio::test]
+    async fn pump_events_drops_the_connection_when_an_event_never_ends() {
+        let big = vec![b'x'; 4096];
+        let mut seen = 0;
+        let err = pump_events(pieces(&[&big, &big, &big]), Duration::from_secs(5), 8192, |_| seen += 1)
+            .await.unwrap_err();
+        assert!(err.to_string().contains("larger than"), "unexpected: {err}");
+        assert_eq!(seen, 0);
+    }
+
+    // Many complete events in a row are fine: only the unterminated remainder counts.
+    #[tokio::test]
+    async fn pump_events_allows_a_long_stream_of_small_events() {
+        let one: &[u8] = b"event: a\ndata: 1\n\n";
+        let parts = vec![one; 2000];
+        let mut n = 0;
+        pump_events(pieces(&parts), Duration::from_secs(5), 1024, |_| n += 1).await.unwrap();
+        assert_eq!(n, 2000);
+    }
+
+    // A silent stream is dropped after the idle timeout instead of hanging.
+    #[tokio::test]
+    async fn pump_events_times_out_on_a_silent_stream() {
+        let stream = futures_util::stream::pending::<Piece>();
+        let err = pump_events(stream, Duration::from_millis(50), 1024, |_| {}).await.unwrap_err();
+        assert!(err.to_string().contains("no data"), "unexpected: {err}");
+    }
 
     /// A burst of conflicts must collapse into one notification body: a single
     /// conflict names the file, several are summarised by count. Guards the

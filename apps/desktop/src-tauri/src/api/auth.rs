@@ -1,6 +1,9 @@
 use anyhow::{anyhow, Result};
 use super::{ApiClient, LoginResponse, MeResponse, ServerError, TokenResponse, check_status, extract_cookie_value};
 
+/// Largest avatar the client accepts from the server.
+pub(crate) const MAX_AVATAR_BYTES: u64 = 5 * 1024 * 1024;
+
 impl ApiClient {
     pub async fn login(
         &mut self,
@@ -76,6 +79,20 @@ impl ApiClient {
         Ok((data, refresh_token))
     }
 
+    /// POST /auth/logout → revokes `refresh_token` on the server (it deletes the
+    /// token behind the cookie). Short timeout: logging out must never hang on
+    /// an unreachable server, the caller drops the token locally either way.
+    pub async fn logout_remote(&self, refresh_token: &str) -> Result<()> {
+        let res = self.http
+            .post(format!("{}/api/v1/auth/logout", self.base_url))
+            .header("Cookie", format!("refresh_token={refresh_token}"))
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await?;
+        check_status(res.status(), "logout")?;
+        Ok(())
+    }
+
     /// GET /auth/me → liefert User-Id und (optional) Avatar-URL.
     /// Wird beim Start gerufen, damit der Header das Profilbild ziehen kann.
     pub async fn me(&self) -> Result<MeResponse> {
@@ -89,8 +106,15 @@ impl ApiClient {
         Ok(res.json().await?)
     }
 
-    /// GET /auth/avatar/{userID} → PNG-Bytes oder None bei 404.
+    /// GET /auth/avatar/{userID} → PNG-Bytes oder None bei 404. Larger than
+    /// [`MAX_AVATAR_BYTES`] is an error: the server is not trusted with
+    /// unbounded memory.
     pub async fn fetch_avatar(&self, user_id: &str) -> Result<Option<Vec<u8>>> {
+        self.fetch_avatar_limited(user_id, MAX_AVATAR_BYTES).await
+    }
+
+    async fn fetch_avatar_limited(&self, user_id: &str, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+        use futures_util::StreamExt as _;
         let res = self.http
             .get(format!("{}/api/v1/auth/avatar/{}", self.base_url, user_id))
             .header("Authorization", self.bearer()?)
@@ -101,7 +125,21 @@ impl ApiClient {
         if !res.status().is_success() {
             return Err(anyhow!("fetch_avatar failed: {}", res.status()));
         }
-        Ok(Some(res.bytes().await?.to_vec()))
+        // A declared length over the limit is refused before reading anything;
+        // the running count below covers a missing or lying Content-Length.
+        if res.content_length().is_some_and(|n| n > max_bytes) {
+            return Err(anyhow!("avatar larger than {max_bytes} bytes"));
+        }
+        let mut body = Vec::new();
+        let mut stream = res.bytes_stream();
+        while let Some(piece) = stream.next().await {
+            let piece = piece?;
+            if body.len() as u64 + piece.len() as u64 > max_bytes {
+                return Err(anyhow!("avatar larger than {max_bytes} bytes"));
+            }
+            body.extend_from_slice(&piece);
+        }
+        Ok(Some(body))
     }
 
     /// Versucht das Access Token zu erneuern.
@@ -191,6 +229,37 @@ mod tests {
         assert_eq!(refresh.as_deref(), Some("abc123"));
         assert_eq!(client.access_token.as_deref(), Some("tok-1"));
         mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn logout_remote_posts_the_refresh_cookie_to_the_logout_endpoint() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/v1/auth/logout")
+            .match_header("cookie", "refresh_token=rt-1")
+            .with_status(204)
+            .create_async()
+            .await;
+
+        client_for(server.url()).logout_remote("rt-1").await.expect("logout ok");
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn fetch_avatar_refuses_a_body_over_the_limit() {
+        let mut server = mockito::Server::new_async().await;
+        server.mock("GET", mockito::Matcher::Any)
+            .with_status(200)
+            .with_body(vec![0u8; 100])
+            .create_async()
+            .await;
+        let mut client = client_for(server.url());
+        client.set_token("t");
+
+        let err = client.fetch_avatar_limited("u1", 64).await.unwrap_err();
+        assert!(err.to_string().contains("avatar larger"), "unexpected: {err}");
+        let ok = client.fetch_avatar_limited("u1", 100).await.unwrap();
+        assert_eq!(ok.map(|b| b.len()), Some(100));
     }
 
     #[tokio::test]

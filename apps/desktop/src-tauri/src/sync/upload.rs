@@ -9,7 +9,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
-use super::download::stage_download;
+use super::download::{stage_download, ExpectedContent};
 use super::failure::{
     leave_pending_on_auth_failure, materialise_conflict, record_failure,
     settle_upload_conflict_if_identical,
@@ -361,9 +361,10 @@ pub(super) async fn upload_one(
                     );
 
                     let p = &path;
+                    let sh = &server_hash;
                     let winner = api
                         .call(|snap| async move {
-                            stage_download(&snap, root_server_id, p, root_is_mount, local_path)
+                            stage_download(&snap, root_server_id, p, root_is_mount, local_path, ExpectedContent::hash_only(sh))
                                 .await
                         })
                         .await;
