@@ -1,0 +1,3 @@
+# Direct dependency of the sec-semgrep job. Lock: requirements-semgrep.txt
+# (Python 3.12, linux x86_64). Bump deliberately, in a commit that says so.
+semgrep==1.188.0

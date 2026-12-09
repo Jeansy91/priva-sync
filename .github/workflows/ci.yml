@@ -27,6 +27,12 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # One Rust toolchain for every job (Rust 1.100.1, 2026-11-25). Bump
+  # deliberately, in a commit that says so. No rust-toolchain.toml on purpose:
+  # it would also force this exact version on local development.
+  RUST_TOOLCHAIN: 1.100.1
+
 jobs:
   # ════════════════════════════ Gates: tests ════════════════════════════
   # Job names carry the block: test-* and sec-*. The workflow syntax has no
@@ -163,9 +169,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch; the toolchain itself is pinned via RUST_TOOLCHAIN
         with:
-          toolchain: stable
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
 
       # Tauri v2 links against system WebKitGTK/GTK; without these the
       # `javascriptcore-rs-sys` build script fails at pkg-config and the whole
@@ -188,7 +194,7 @@ jobs:
           workspaces: apps/desktop/src-tauri -> target
 
       - name: Install cargo-llvm-cov
-        run: cargo install cargo-llvm-cov --locked
+        run: cargo install cargo-llvm-cov --version =0.9.4 --locked
 
       # Baseline measured 2026-08-02 (Runde 5): 50.2% lines -- AC target is 60%.
       - name: Test with coverage gate (threshold, see docs/development.md)
@@ -255,9 +261,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch; the toolchain itself is pinned via RUST_TOOLCHAIN
         with:
-          toolchain: stable
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -265,7 +271,7 @@ jobs:
           workspaces: apps/desktop/src-tauri -> target
 
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        run: cargo install cargo-audit --version =0.23.0 --locked
 
       - name: Run cargo audit
         working-directory: apps/desktop/src-tauri
@@ -315,7 +321,7 @@ jobs:
           python-version: '3.12.14'
 
       - name: Install semgrep
-        run: pip install semgrep
+        run: pip install --require-hashes -r .github/requirements-semgrep.txt
 
       - name: Run semgrep
         # Build scripts, generated code and tests are in .semgrepignore.
@@ -480,9 +486,9 @@ jobs:
         with:
           version: 10.34.9
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch; the toolchain itself is pinned via RUST_TOOLCHAIN
         with:
-          toolchain: stable
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -549,9 +555,9 @@ jobs:
         with:
           version: 10.34.9
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch; the toolchain itself is pinned via RUST_TOOLCHAIN
         with:
-          toolchain: stable
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: x86_64-pc-windows-msvc
 
       - name: Rust cache
@@ -561,13 +567,13 @@ jobs:
 
       # Liefert die MSVC-CRT- und SDK-Header nach, die auf Linux fehlen.
       - name: Install cargo-xwin
-        run: cargo install cargo-xwin --locked
+        run: cargo install cargo-xwin --version =0.24.2 --locked
 
       # Bewusst die Rust-CLI statt `pnpm tauri`: das Linux-Binary der
       # npm-CLI kennt nur die Linux-Bundle-Typen und lehnt `--bundles nsis`
       # ab ("invalid value 'nsis', possible values: deb, rpm, appimage").
       - name: Install tauri-cli
-        run: cargo install tauri-cli --version "^2" --locked
+        run: cargo install tauri-cli --version =2.12.6 --locked
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -577,7 +583,15 @@ jobs:
           python-version: '3.12.14'
 
       - name: Install sparse-package tooling
-        run: python -m pip install -r apps/desktop/requirements-msix.txt
+        # Hash-locked dependencies first. openappx is not on PyPI at the
+        # pinned commit and pip rejects VCS requirements under
+        # --require-hashes, so it follows as a second step, pinned to an
+        # immutable commit SHA, without dependency resolution and without
+        # build isolation (setuptools comes from the hash-locked file).
+        run: |
+          python -m pip install --require-hashes -r apps/desktop/requirements-msix.txt
+          python -m pip install --no-deps --no-build-isolation \
+            "openappx @ git+https://github.com/gianlucamazza/openappx.git@ceaf535424c23db03d7c46e28e36c01b528ad237"
 
       - name: Verify sparse-package signing secrets
         env:
@@ -651,9 +665,9 @@ jobs:
         with:
           version: 10.34.9
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch; the toolchain itself is pinned via RUST_TOOLCHAIN
         with:
-          toolchain: stable
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
 
       - name: Rust cache

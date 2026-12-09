@@ -1,0 +1,10 @@
+# Direct dependencies of the sparse-package build. Lock: requirements-msix.txt.
+#
+# openappx[sign] needs `cryptography`; the build backend needs `setuptools`.
+# openappx itself is NOT listed here: pip refuses VCS requirements under
+# --require-hashes, and the pinned commit is not on PyPI (0.7.0 on PyPI is an
+# older tree). CI installs it in a second step, pinned to an immutable commit
+# SHA (see the "Install sparse-package tooling" step in ci.yml), with
+# --no-deps --no-build-isolation so that nothing unhashed is fetched.
+cryptography>=43.0
+setuptools>=77
