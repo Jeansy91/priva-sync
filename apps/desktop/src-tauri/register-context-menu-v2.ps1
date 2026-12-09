@@ -1,8 +1,21 @@
 param(
     [Parameter(Mandatory = $true)]
     [ValidateSet("Install", "PrepareInstall", "Remove")]
-    [string] $Action
+    [string] $Action,
+
+    # Set by the installer on the second pass, after it ran (or the user
+    # declined) the elevated certificate step. The script never elevates itself.
+    [switch] $ElevationDone
 )
+
+# Exit codes with a meaning for installer-hooks.nsh (any other non-zero = failure):
+#   10 = Install: the signing certificate is not trusted yet; run the elevated
+#        InstallCertificate step, then call Install again with -ElevationDone.
+#   20 = Remove: succeeded; run the elevated RemoveCertificateIfUnused step.
+#   21 = Install failed after the certificate was added; run the elevated
+#        RemoveCertificateIfUnused step, then abort.
+# The elevated PowerShell command lines are compiled into the installer; no code
+# from the (user-writable) install directory ever runs elevated.
 
 $ErrorActionPreference = "Stop"
 $packageName = "PrivaSync.Shell"
@@ -11,7 +24,6 @@ $installDir = [System.IO.Path]::GetFullPath($PSScriptRoot)
 $shellDll = Join-Path $installDir "privasync_shell.dll"
 $packagePath = Join-Path $installDir "privasync-identity.msix"
 $certificatePath = Join-Path $installDir "privasync-package.cer"
-$elevatedScript = Join-Path $installDir "register-context-menu-elevated.ps1"
 
 function Get-MachineTrustedPeopleStore([bool] $ReadOnly) {
     $store = [System.Security.Cryptography.X509Certificates.X509Store]::new(
@@ -66,50 +78,6 @@ function Test-InstallerOwnedCertificate {
     return $false
 }
 
-function Invoke-ElevatedCertificateAction([string] $ElevatedAction) {
-    $powerShell = if (
-        [Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess
-    ) {
-        # The elevated ShellExecute broker cannot resolve the Sysnative alias.
-        Join-Path $env:WINDIR "SysWOW64\WindowsPowerShell\v1.0\powershell.exe"
-    } else {
-        Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
-    }
-    $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Action {1}' `
-        -f $elevatedScript, $ElevatedAction
-    # The installer runs this script hidden (nsExec), but the elevated child is
-    # started via ShellExecute and would open its own console window. Keep it
-    # hidden; failures are reported through register-context-menu-elevated.log.
-    try {
-        $process = Start-Process `
-            -FilePath $powerShell `
-            -ArgumentList $arguments `
-            -Verb RunAs `
-            -WindowStyle Hidden `
-            -Wait `
-            -PassThru
-    } catch {
-        $exception = $_.Exception
-        while ($exception -and $exception.NativeErrorCode -ne 1223) {
-            $exception = $exception.InnerException
-        }
-        if ($exception) {
-            return $false
-        }
-        throw "Administrator approval is required to manage the PrivaSync MSIX signing certificate: $($_.Exception.Message)"
-    }
-    if ($process.ExitCode -ne 0) {
-        $failureLog = Join-Path $installDir "register-context-menu-elevated.log"
-        $detail = if (Test-Path -LiteralPath $failureLog) {
-            (Get-Content -LiteralPath $failureLog -Raw).Trim()
-        } else {
-            "No detailed error was returned."
-        }
-        throw "Elevated certificate action '$ElevatedAction' failed with exit code $($process.ExitCode): $detail"
-    }
-    return $true
-}
-
 function Invoke-ShellRegistration([bool] $Unregister) {
     $regsvr32 = if (
         [Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess
@@ -129,6 +97,7 @@ function Invoke-ShellRegistration([bool] $Unregister) {
     }
 }
 
+$certificateCleanupNeeded = $false
 $build = [int](Get-ItemProperty `
     "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion").CurrentBuildNumber
 
@@ -181,10 +150,11 @@ if ($Action -eq "Install") {
         $store.Close()
     }
     if ($trusted.Count -eq 0) {
-        if (-not (Invoke-ElevatedCertificateAction "InstallCertificate")) {
-            Write-Warning "The PrivaSync app will be installed without the Windows 11 Explorer context menu because administrator approval was declined."
-            exit 0
+        if (-not $ElevationDone) {
+            exit 10
         }
+        Write-Warning "The PrivaSync app will be installed without the Windows 11 Explorer context menu because the signing certificate could not be trusted (administrator approval declined or certificate mismatch)."
+        exit 0
     }
 
     try {
@@ -194,12 +164,9 @@ if ($Action -eq "Install") {
             -ForceUpdateFromAnyVersion
     } catch {
         $deploymentError = $_.Exception.Message
-        try {
-            if (Test-InstallerOwnedCertificate) {
-                Invoke-ElevatedCertificateAction "RemoveCertificateIfUnused"
-            }
-        } catch {
-            throw "Could not register the PrivaSync Explorer package: $deploymentError. Certificate cleanup also failed: $($_.Exception.Message)"
+        if (Test-InstallerOwnedCertificate) {
+            Write-Output "Could not register the PrivaSync Explorer package: $deploymentError"
+            exit 21
         }
         throw "Could not register the PrivaSync Explorer package: $deploymentError"
     }
@@ -214,11 +181,7 @@ if ($build -ge 22000) {
     if (Test-Path -LiteralPath $shellDll -PathType Leaf) {
         Invoke-ShellRegistration $true
     }
-    if (Test-InstallerOwnedCertificate) {
-        if (-not (Invoke-ElevatedCertificateAction "RemoveCertificateIfUnused")) {
-            Write-Warning "The PrivaSync Explorer signing certificate remains in the machine store because administrator approval was declined."
-        }
-    }
+    $certificateCleanupNeeded = Test-InstallerOwnedCertificate
 } elseif (Test-Path -LiteralPath $shellDll -PathType Leaf) {
     Invoke-ShellRegistration $true
 }
@@ -246,6 +209,10 @@ if ($legacyMarker.CertificateOwned -and $legacyMarker.CertificateThumbprint) {
         $legacyStore.Close()
     }
     Remove-Item -Path $legacyMarkerPath -Recurse -Force -ErrorAction Stop
+}
+
+if ($certificateCleanupNeeded) {
+    exit 20
 }
 
 exit 0
