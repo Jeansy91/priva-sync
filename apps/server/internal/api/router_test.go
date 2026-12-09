@@ -18,8 +18,8 @@ import (
 
 	"privasync/server/internal/api"
 	"privasync/server/internal/assembler"
-	"privasync/server/internal/auth"
 	"privasync/server/internal/audit"
+	"privasync/server/internal/auth"
 	"privasync/server/internal/bootstrap"
 	"privasync/server/internal/bus"
 	"privasync/server/internal/config"
