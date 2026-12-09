@@ -340,6 +340,15 @@ pub async fn login(
         ));
     }
 
+    // A different server must never inherit the previous server's session:
+    // revoke it where it was issued, then drop both tokens before this client
+    // is pointed anywhere else (also from memory, or the old access token
+    // would ride along to the new host).
+    let previous = db.config_get("server_url").ok().flatten().unwrap_or_default();
+    if server_changed(&previous, &url) {
+        end_session(&db, &api).await;
+    }
+
     {
         let mut client = api.write().await;
         client.base_url = url.clone();
@@ -365,7 +374,7 @@ pub async fn login(
 
     // Persist refresh token (comes from the Set-Cookie header)
     if let Some(rt) = refresh_token {
-        db.config_set("refresh_token", &rt).map_err(|e| e.to_string())?;
+        db.store_refresh_token(&rt, &url).map_err(|e| e.to_string())?;
     }
 
     crate::updater::start_polling(app, Some(url), true);
@@ -400,7 +409,8 @@ pub async fn verify_totp(
     db.config_set("access_token", &token).map_err(|e| e.to_string())?;
 
     if let Some(rt) = refresh_token {
-        db.config_set("refresh_token", &rt).map_err(|e| e.to_string())?;
+        let issuer = api.read().await.base_url.clone();
+        db.store_refresh_token(&rt, &issuer).map_err(|e| e.to_string())?;
     }
 
     // server_url was already persisted by the preceding login() call that
@@ -411,14 +421,120 @@ pub async fn verify_totp(
     Ok(())
 }
 
+/// Whether logging in to `new_url` leaves the server the stored session
+/// belongs to (`previous` is the persisted `server_url`, empty on a fresh
+/// install). Both are compared in normalised form.
+fn server_changed(previous: &str, new_url: &str) -> bool {
+    crate::public_url::normalize_public_url(previous) != crate::public_url::normalize_public_url(new_url)
+}
+
+/// End the current session: revoke the refresh token at the server that
+/// issued it (best effort, short timeout; skipped when the token belongs to a
+/// different server than the client currently points at), then drop both
+/// tokens locally and from memory, whether or not the server could be reached.
+pub(crate) async fn end_session(db: &LocalDb, api: &RwLock<ApiClient>) {
+    {
+        let client = api.read().await;
+        if let Some(rt) = db.refresh_token_for(&client.base_url) {
+            if let Err(e) = client.logout_remote(&rt).await {
+                tracing::warn!("server-side logout failed (token is dropped locally anyway): {e:#}");
+            }
+        }
+    }
+    api.write().await.clear_token();
+    db.clear_session_tokens();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::TransferStats;
+
+    fn test_db() -> LocalDb {
+        let dir = std::env::temp_dir().join(format!("priva-sync-state-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        LocalDb::open(dir.join("db.sqlite")).unwrap()
+    }
+
+    fn client_for(url: String) -> RwLock<ApiClient> {
+        let mut c = ApiClient::new(url, Arc::new(TransferStats::default()));
+        c.set_token("access-1");
+        RwLock::new(c)
+    }
+
+    // Logout must revoke the refresh token server-side and delete it locally,
+    // so the next start cannot sign back in.
+    #[tokio::test]
+    async fn logout_revokes_and_deletes_the_refresh_token() {
+        let mut server = mockito::Server::new_async().await;
+        let revoke = server
+            .mock("POST", "/api/v1/auth/logout")
+            .match_header("cookie", "refresh_token=rt-1")
+            .with_status(204)
+            .expect(1)
+            .create_async()
+            .await;
+        let db = test_db();
+        db.config_set("access_token", "access-1").unwrap();
+        db.store_refresh_token("rt-1", &server.url()).unwrap();
+        let api = client_for(server.url());
+
+        end_session(&db, &api).await;
+
+        revoke.assert_async().await;
+        assert!(db.config_get("refresh_token").unwrap().unwrap_or_default().is_empty());
+        assert!(db.config_get("access_token").unwrap().unwrap_or_default().is_empty());
+        assert!(db.refresh_token_for(&server.url()).is_none());
+        assert!(api.read().await.access_token.is_none());
+    }
+
+    // The tokens are gone locally even when the server cannot be reached.
+    #[tokio::test]
+    async fn logout_deletes_tokens_even_when_the_server_is_unreachable() {
+        let db = test_db();
+        db.store_refresh_token("rt-1", "http://127.0.0.1:9").unwrap();
+        let api = client_for("http://127.0.0.1:9".to_string());
+
+        end_session(&db, &api).await;
+
+        assert!(db.refresh_token_for("http://127.0.0.1:9").is_none());
+    }
+
+    // A refresh token issued by server A must never be sent to server B, not
+    // even to revoke it there.
+    #[tokio::test]
+    async fn refresh_token_is_never_sent_to_a_different_server() {
+        let mut other = mockito::Server::new_async().await;
+        let hit = other.mock("POST", mockito::Matcher::Any).with_status(204).expect(0).create_async().await;
+        let db = test_db();
+        db.store_refresh_token("rt-a", "https://a.example.org").unwrap();
+        assert_eq!(db.refresh_token_for("https://a.example.org/").as_deref(), Some("rt-a"));
+        assert!(db.refresh_token_for(&other.url()).is_none());
+
+        let api = client_for(other.url());
+        end_session(&db, &api).await;
+
+        hit.assert_async().await;
+        assert!(db.refresh_token_for("https://a.example.org").is_none(), "tokens are dropped regardless");
+    }
+
+    #[test]
+    fn switching_the_server_url_is_detected() {
+        assert!(server_changed("https://a.example.org", "https://b.example.org"));
+        assert!(server_changed("", "https://b.example.org"));
+        assert!(!server_changed("https://a.example.org/", "a.example.org"));
+    }
+}
+
 #[tauri::command]
 pub async fn logout(
     app: AppHandle,
     db:  tauri::State<'_, Arc<LocalDb>>,
     api: tauri::State<'_, Arc<RwLock<ApiClient>>>,
 ) -> Result<(), String> {
-    api.write().await.clear_token();
-    db.config_set("access_token", "").map_err(|e| e.to_string())?;
+    // Revoke the refresh token on the server and delete both tokens locally;
+    // otherwise the next start would sign straight back in.
+    end_session(&db, &api).await;
     // Reset the tray icon to the PrivaSync logo: the sync engine will
     // emit "unauthenticated" shortly itself, but set it here explicitly so
     // the tray doesn't only switch on the next run() tick.
@@ -467,9 +583,7 @@ pub async fn wipe_account_local(
         }
     }
 
-    api.write().await.clear_token();
-    let _ = db.config_set("access_token", "");
-    let _ = db.config_set("refresh_token", "");
+    end_session(&db, &api).await;
 
     let _ = app.emit("sync_status_changed", serde_json::json!({
         "status":         "unauthenticated",

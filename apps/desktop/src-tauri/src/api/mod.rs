@@ -613,7 +613,8 @@ where
                 return op().await;
             }
 
-            let stored_rt = db.config_get("refresh_token").ok().flatten();
+            // Only a token this very server issued is ever sent to it.
+            let stored_rt = db.refresh_token_for(&c.base_url);
             let ident = crate::client_id::current(db);
             let refresh_result = c.refresh_token(stored_rt.as_deref(), Some(&ident)).await;
             let new_rt = match refresh_result {
@@ -632,10 +633,11 @@ where
                     return Err(anyhow::Error::new(SessionExpired));
                 }
             };
+            let base_url = c.base_url.clone();
             let new_token = c.access_token.clone().unwrap_or_default();
             let _ = db.config_set("access_token", &new_token);
             if let Some(rt) = new_rt {
-                let _ = db.config_set("refresh_token", &rt);
+                let _ = db.store_refresh_token(&rt, &base_url);
             }
             drop(c);
 
@@ -832,7 +834,7 @@ mod tests {
         let client = AsyncLock::new(test_client(server.url()));
         let db = test_db();
         db.config_set("access_token", "old-token").unwrap();
-        db.config_set("refresh_token", "stored-refresh").unwrap();
+        db.store_refresh_token("stored-refresh", &server.url()).unwrap();
         let expired = std::cell::Cell::new(false);
 
         let result = with_auth_retry(&client, &db, || expired.set(true), || async {
@@ -867,7 +869,7 @@ mod tests {
 
         let client = AsyncLock::new(test_client(server.url()));
         let db = test_db();
-        db.config_set("refresh_token", "stale-refresh").unwrap();
+        db.store_refresh_token("stale-refresh", &server.url()).unwrap();
         let calls = std::cell::Cell::new(0u32);
 
         let result = with_auth_retry(&client, &db, || {}, || {
@@ -908,7 +910,7 @@ mod tests {
 
         let client = AsyncLock::new(test_client(server.url()));
         let db = test_db();
-        db.config_set("refresh_token", "stored-refresh").unwrap();
+        db.store_refresh_token("stored-refresh", &server.url()).unwrap();
         let expired = std::cell::Cell::new(false);
 
         // Both ops report 401 before either is allowed to refresh — that is the
