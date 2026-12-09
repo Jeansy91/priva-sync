@@ -103,22 +103,42 @@ impl DaemonBackend {
         }
     }
 
-    /// Open a URL in the user's default browser via a detached process — the
-    /// same approach the tray uses, since the shell plugin's `open` blocks
-    /// while the webview is hidden.
+    /// Open an http(s) URL in the user's default browser without blocking
+    /// (the shell plugin's `open` blocks while the webview is hidden). Other
+    /// schemes are rejected. On Windows this uses `ShellExecuteW` directly, so
+    /// there is no cmd.exe (no console flash, no `%`/`&`/`^` interpretation);
+    /// macOS uses `open`, Linux `xdg-open`.
     fn open_url(&self, url: &str) -> Result<(), String> {
-        #[cfg(target_os = "windows")]
-        let (cmd, args) = ("cmd", vec!["/C".into(), "start".into(), "".into(), url.to_string()]);
-        #[cfg(target_os = "macos")]
-        let (cmd, args) = ("open", vec![url.to_string()]);
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let (cmd, args) = ("xdg-open", vec![url.to_string()]);
+        let url = browser_url(url)?;
 
-        std::process::Command::new(cmd)
-            .args(&args)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("open url: {e}"))
+        #[cfg(target_os = "windows")]
+        {
+            use windows::core::{w, HSTRING};
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+            let url = HSTRING::from(url);
+            // SAFETY: all string arguments are valid null-terminated UTF-16
+            // that outlive the call.
+            let h = unsafe { ShellExecuteW(None, w!("open"), &url, None, None, SW_SHOWNORMAL) };
+            let code = h.0 as isize;
+            if code <= 32 {
+                return Err(format!("open url: ShellExecuteW failed ({code})"));
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            #[cfg(target_os = "macos")]
+            let cmd = "open";
+            #[cfg(not(target_os = "macos"))]
+            let cmd = "xdg-open";
+            std::process::Command::new(cmd)
+                .arg(url)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("open url: {e}"))
+        }
     }
 
     fn server_url(&self) -> Result<String, String> {
@@ -419,9 +439,28 @@ async fn serve_connection(
     }
 }
 
+/// Accept only absolute http(s) URLs for opening in a browser.
+fn browser_url(url: &str) -> Result<&str, String> {
+    let parsed = url::Url::parse(url).map_err(|e| format!("open url: invalid url: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => Ok(url),
+        other => Err(format!("open url: scheme `{other}` not allowed")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_url_scheme_check() {
+        assert!(browser_url("http://example.com/files").is_ok());
+        assert!(browser_url("https://example.com/a?b=1&c=%20").is_ok());
+        assert!(browser_url("file:///C:/Windows/notepad.exe").is_err());
+        assert!(browser_url("javascript:alert(1)").is_err());
+        assert!(browser_url("not a url").is_err());
+        assert!(browser_url("").is_err());
+    }
 
     fn root(path: &str) -> RootRef {
         RootRef {
