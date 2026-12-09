@@ -151,7 +151,7 @@ describe('SetupPage', () => {
     await waitFor(() => expect(onLogin).toHaveBeenCalled())
   })
 
-  it('debounces the instance check and shows a success icon, then checks for an update once', async () => {
+  it('debounces the instance check and shows a success icon without starting an update', async () => {
     verifyInstance.mockResolvedValue(true)
     renderWithI18n(<SetupPage onOpenSettings={vi.fn()} onLogin={vi.fn()} initialServerUrl="" initialUsername="" />)
 
@@ -164,18 +164,10 @@ describe('SetupPage', () => {
 
     await waitFor(() => expect(verifyInstance).toHaveBeenCalledWith('https://sync.example.com'), { timeout: 1000 })
     await waitFor(() => expect(screen.getByTitle('PrivaSync-Instanz gefunden')).toBeInTheDocument())
-    await waitFor(() => expect(startAutoUpdateFor).toHaveBeenCalledWith('https://sync.example.com'))
 
-    // Re-checking the exact same (already-validated) URL must not re-trigger
-    // the update check.
-    startAutoUpdateFor.mockClear()
-    fireEvent.change(screen.getByPlaceholderText('https://sync.example.com'), {
-      target: { value: 'https://sync.example.com/' },
-    })
-    fireEvent.change(screen.getByPlaceholderText('https://sync.example.com'), {
-      target: { value: 'https://sync.example.com' },
-    })
-    await new Promise((r) => setTimeout(r, 600))
+    // A server that is only being typed is not paired: it must never be asked
+    // for an update that would be installed without confirmation.
+    await new Promise((r) => setTimeout(r, 100))
     expect(startAutoUpdateFor).not.toHaveBeenCalled()
   })
 

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { CheckCircle2, Loader2, Lock, Server, Settings, User, XCircle } from "lucide-react";
 import { Button, Input, OtpInput } from "@privasync/ui";
 import { useTranslation } from "@privasync/i18n";
@@ -56,11 +56,9 @@ export default function SetupPage({ onLogin, initialServerUrl, initialUsername, 
   const [error, setError]         = useState("");
   const [loading, setLoading]     = useState(false);
 
-  // Instance check on the server-URL field: debounced so it doesn't fire on
-  // every keystroke, and cached per validated URL so re-focusing the field
-  // without changing its value doesn't re-trigger the update check below.
+  // Instance check on the server-URL field, debounced so it doesn't fire on
+  // every keystroke.
   const [checkState, setCheckState] = useState<"idle" | "checking" | "ok" | "invalid">("idle");
-  const updateCheckedUrlRef = useRef<string | null>(null);
 
   // Set once the server reports the account has 2FA enabled — the login
   // command deliberately withholds the access token until verifyTotp
@@ -83,11 +81,10 @@ export default function SetupPage({ onLogin, initialServerUrl, initialUsername, 
     const timer = setTimeout(() => {
       cmd.verifyInstance(trimmed)
         .then((ok) => {
+          // No update run from here: the URL being typed belongs to a server
+          // this client is not paired with (yet) and must not get to install
+          // software. Updates are checked for the paired server only.
           setCheckState(ok ? "ok" : "invalid");
-          if (ok && updateCheckedUrlRef.current !== trimmed) {
-            updateCheckedUrlRef.current = trimmed;
-            void cmd.startAutoUpdateFor(trimmed);
-          }
         })
         .catch(() => setCheckState("invalid"));
     }, 500);
