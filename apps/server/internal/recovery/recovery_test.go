@@ -275,7 +275,7 @@ func TestRecover_ShareRoundTrip_PreservesTargetUser(t *testing.T) {
 		TargetUserID: &target.ID,
 		Path:         "/Shared/file.txt",
 		ShareType:    model.ShareTypeUser,
-		Token:        &tok,
+		ReadToken:    &tok,
 		ExpiresAt:    &exp,
 		CanWrite:     true,
 	}

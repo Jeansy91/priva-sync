@@ -239,6 +239,10 @@ func (r *FileRepository) MoveDirectory(ctx context.Context, syncRootID uuid.UUID
 	if _, err := tx.Exec(ctx, `RESET app.suppress_seq_bump`); err != nil {
 		return nil, fmt.Errorf("resetting seq bump suppression: %w", err)
 	}
+	// Shares anchored in the moved subtree travel with it.
+	if err := RewriteSharePathsTx(ctx, tx, syncRootID, fromPath, toPath); err != nil {
+		return nil, err
+	}
 
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO move_events (sync_root_id, old_prefix, new_prefix, seq)
@@ -374,12 +378,21 @@ func (r *FileRepository) MoveFile(ctx context.Context, syncRootID uuid.UUID, fro
 	if err == nil && !existing.IsDeleted {
 		return nil, ErrConflict
 	}
-	if err := ensureAncestors(ctx, r.db, syncRootID, toPath); err != nil {
+
+	// One transaction for the row and for the shares anchored at its path, so a
+	// shared file or folder never stays behind at the old name.
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	if err := ensureAncestors(ctx, tx, syncRootID, toPath); err != nil {
 		return nil, fmt.Errorf("materialising directories above %s: %w", toPath, err)
 	}
 
 	var out model.File
-	err = scanFile(r.db.QueryRow(ctx, `
+	err = scanFile(tx.QueryRow(ctx, `
 		WITH tombstone AS (
 			INSERT INTO files (user_id, sync_root_id, path, size, mtime, content_hash,
 			                   is_deleted, is_dir, updated_at, deleted_at, last_modifier_user_id)
@@ -404,6 +417,12 @@ func (r *FileRepository) MoveFile(ctx context.Context, syncRootID uuid.UUID, fro
 			return nil, ErrConflict
 		}
 		return nil, fmt.Errorf("moving file: %w", err)
+	}
+	if err := RewriteSharePathsTx(ctx, tx, syncRootID, fromPath, toPath); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
 	}
 	return &out, nil
 }
