@@ -131,6 +131,8 @@ const (
 	ErrDeltaNoBase    = "DELTA_NO_BASE"
 	ErrDeltaInvalidOp = "DELTA_INVALID_OP"
 	ErrDeltaFailed    = "DELTA_RECONSTRUCTION_FAILED"
+	ErrDeltaTooLarge  = "DELTA_PLAN_TOO_LARGE"
+	ErrDeltaBusy      = "DELTA_BUSY"
 
 	// Versions
 	ErrInvalidVersion = "INVALID_VERSION"

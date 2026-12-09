@@ -1,10 +1,12 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -18,6 +20,9 @@ import (
 // Trash entries under:  {dataPath}/{userID}/{syncRootID}/.trash/{path}/{deletedAt}/{basename}
 type Service struct {
 	dataPath string
+
+	// chunkWrites tracks chunk writes in flight so assembly can wait for them.
+	chunkWrites chunkGate
 }
 
 func NewService(dataPath string) *Service {
@@ -101,6 +106,9 @@ func (s *Service) Open(userID uuid.UUID, rootID, filePath string) (*os.File, err
 // guarded by safePath; the caller owns closing and (on failure) removing the
 // staging file.
 func (s *Service) CreateStaging(userID uuid.UUID, rootID, targetPath string) (string, *os.File, error) {
+	if err := ValidateUserPath(targetPath); err != nil {
+		return "", nil, err
+	}
 	staging := targetPath + ".staging-" + uuid.NewString()
 	root, rel, err := s.open(userID, rootID, staging)
 	if err != nil {
@@ -366,6 +374,57 @@ func (s *Service) CopyPath(userID uuid.UUID, rootID, fromPath, toPath string) er
 	})
 }
 
+// CopyEntries duplicates a folder subtree from fromPath to toPath, but only
+// the entries listed (paths relative to fromPath, directories with a trailing
+// "/"). The list comes from the database rows, so files that merely sit on
+// disk -- trash blobs, staging leftovers -- are never copied, and nothing is
+// duplicated that was not booked against quota. A listed file missing on disk
+// is skipped (crash-safe retry, same as CopyPath).
+func (s *Service) CopyEntries(userID uuid.UUID, rootID, fromPath, toPath string, entries []string) error {
+	dstRoot, err := s.safePath(userID, rootID, toPath)
+	if err != nil {
+		return fmt.Errorf("invalid destination path: %w", err)
+	}
+	if err := os.MkdirAll(dstRoot, 0755); err != nil {
+		return fmt.Errorf("creating destination directory: %w", err)
+	}
+	for _, e := range entries {
+		isDir := strings.HasSuffix(e, "/")
+		rel := strings.Trim(e, "/")
+		if rel == "" || ValidateUserPath(rel) != nil {
+			continue // reserved or malformed names are never copied
+		}
+		srcAbs, err := s.safePath(userID, rootID, path.Join(fromPath, rel))
+		if err != nil {
+			return fmt.Errorf("invalid source path: %w", err)
+		}
+		dstAbs, err := s.safePath(userID, rootID, path.Join(toPath, rel))
+		if err != nil {
+			return fmt.Errorf("invalid destination path: %w", err)
+		}
+		if isDir {
+			if err := os.MkdirAll(dstAbs, 0755); err != nil {
+				return fmt.Errorf("creating directory: %w", err)
+			}
+			continue
+		}
+		info, err := os.Lstat(srcAbs)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("stat source: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if err := copyRegularFile(srcAbs, dstAbs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // copyRegularFile streams the bytes of src into dst, creating parent
 // directories as needed. Shared by CopyFile and the directory walk in
 // CopyPath.
@@ -495,6 +554,12 @@ func (s *Service) FinalizeChunks(
 	if err != nil {
 		return 0, nil, fmt.Errorf("invalid final path: %w", err)
 	}
+	// The session no longer admits chunks (its status left "open" before we
+	// got here); let the writes that were admitted earlier finish, so what is
+	// hashed below is what ends up stored.
+	if err := s.WaitChunkWrites(context.Background(), sessionID); err != nil {
+		return 0, nil, fmt.Errorf("waiting for chunk writes: %w", err)
+	}
 	if err := os.MkdirAll(filepath.Dir(absPath), 0755); err != nil {
 		return 0, nil, fmt.Errorf("creating destination directories: %w", err)
 	}
@@ -593,14 +658,30 @@ func (s *Service) PurgeStagingFor(userID uuid.UUID, rootID, targetPath string) (
 	if err != nil {
 		return 0, err
 	}
-	matches, err := filepath.Glob(absPath + ".staging-*")
+	// The target path is user-chosen and may contain glob metacharacters
+	// (* ? [), so the directory is read and names are compared literally:
+	// only "<basename>.staging-<uuid>" qualifies.
+	dir, base := filepath.Split(absPath)
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
 	if err != nil {
-		return 0, fmt.Errorf("globbing staging files: %w", err)
+		return 0, fmt.Errorf("listing staging files: %w", err)
 	}
 
+	prefix := base + stagingMarker
 	removed := 0
-	for _, m := range matches {
-		if err := os.Remove(m); err != nil && !errors.Is(err, os.ErrNotExist) {
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		suffix := name[len(prefix):]
+		if _, perr := uuid.Parse(suffix); perr != nil || len(suffix) != 36 {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return removed, fmt.Errorf("removing staging file: %w", err)
 		}
 		removed++
@@ -619,6 +700,9 @@ func (s *Service) DeleteChunkDir(sessionID fmt.Stringer) error {
 // sync feature so the on-disk tree mirrors the DB and recovery can detect it.
 // Idempotent — existing dirs are not an error.
 func (s *Service) MakeDir(userID uuid.UUID, rootID, dirPath string) error {
+	if err := ValidateUserPath(dirPath); err != nil {
+		return err
+	}
 	root, rel, err := s.open(userID, rootID, dirPath)
 	if err != nil {
 		return err

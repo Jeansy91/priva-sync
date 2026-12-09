@@ -67,7 +67,7 @@ type fileConflictStore interface {
 
 type fileTrashStore interface {
 	ListTrash(ctx context.Context, syncRootID uuid.UUID) ([]model.File, error)
-	FindTrashedByID(ctx context.Context, fileID, userID uuid.UUID) (*model.File, error)
+	FindTrashedByID(ctx context.Context, fileID, rootID, userID uuid.UUID) (*model.File, error)
 	PurgeTrashRecord(ctx context.Context, fileID uuid.UUID) error
 }
 
@@ -164,7 +164,11 @@ func (h *FileHandler) ListFiles(w http.ResponseWriter, r *http.Request) {
 	if prefix == "" {
 		prefix = "/"
 	}
-	prefix = path.Clean("/" + strings.TrimLeft(prefix, "/"))
+	prefix, err = sanitizePath(prefix)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, ErrInvalidPath, "invalid path")
+		return
+	}
 
 	limit := listLimitDefault
 	if s := r.URL.Query().Get("limit"); s != "" {
@@ -264,7 +268,11 @@ func (h *FileHandler) DirectoryStats(w http.ResponseWriter, r *http.Request) {
 	if dirPath == "" {
 		dirPath = "/"
 	}
-	dirPath = path.Clean("/" + strings.TrimLeft(dirPath, "/"))
+	dirPath, err = sanitizePath(dirPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, ErrInvalidPath, "invalid path")
+		return
+	}
 
 	stats, err := h.files.DirectoryStats(r.Context(), rootID, dirPath)
 	if err != nil {
@@ -539,8 +547,21 @@ func contentDispositionAttachment(name string) string {
 // separate traversal check needed. A prior substring check for ".." here
 // false-positived on legitimate filenames that merely contain it (e.g.
 // "Super Mario Bros..nes").
+//
+// It also enforces the central path limits (total length, segment length,
+// depth, no control characters/NUL) and refuses the names the storage layer
+// reserves for itself (.trash, *.staging-<uuid>, .tmp-*). The error is
+// storage.ErrInvalidUserPath or storage.ErrReservedPath; callers answer 400.
 func sanitizePath(p string) (string, error) {
-	return path.Clean("/" + strings.TrimLeft(p, "/")), nil
+	// Bound the raw input first so Clean never works on a huge string.
+	if len(p) > storage.MaxPathBytes*2 {
+		return "", storage.ErrInvalidUserPath
+	}
+	clean := path.Clean("/" + strings.TrimLeft(p, "/"))
+	if err := storage.ValidateUserPath(clean); err != nil {
+		return "", err
+	}
+	return clean, nil
 }
 
 func sanitizeName(name string) string {

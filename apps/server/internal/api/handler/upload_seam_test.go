@@ -26,15 +26,11 @@ type fakeUploadStore struct {
 	session   *model.UploadSession
 }
 
-func (f fakeUploadStore) CreateSession(_ context.Context, s *model.UploadSession) (*model.UploadSession, error) {
+func (f fakeUploadStore) CreateSessionLimited(_ context.Context, s *model.UploadSession, _ int) (*model.UploadSession, error) {
 	if f.createErr != nil {
 		return nil, f.createErr
 	}
 	return s, nil
-}
-
-func (f fakeUploadStore) OpenUsage(_ context.Context, _ uuid.UUID) (int, int64, error) {
-	return 0, 0, nil
 }
 
 func (f fakeUploadStore) GetSession(_ context.Context, _, _ uuid.UUID) (*model.UploadSession, error) {

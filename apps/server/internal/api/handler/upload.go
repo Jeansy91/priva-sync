@@ -31,11 +31,10 @@ const maxChunkLength int64 = 256 * 1024 * 1024 // 256 MiB
 // A narrow role interface (ADR-0029) — accepting it instead of the concrete
 // repo lets tests inject session-store failures to exercise the 500 paths.
 type uploadStore interface {
-	CreateSession(ctx context.Context, s *model.UploadSession) (*model.UploadSession, error)
+	CreateSessionLimited(ctx context.Context, s *model.UploadSession, maxOpen int) (*model.UploadSession, error)
 	GetSession(ctx context.Context, sessionID, userID uuid.UUID) (*model.UploadSession, error)
 	AddRange(ctx context.Context, sessionID uuid.UUID, offset, length int64) (*model.UploadSession, error)
 	MarkQueued(ctx context.Context, sessionID uuid.UUID, ifMatch *int64) (*model.UploadSession, error)
-	OpenUsage(ctx context.Context, userID uuid.UUID) (count int, bytes int64, err error)
 }
 
 // maxOpenUploadSessions caps unfinished sessions per user.
@@ -120,26 +119,15 @@ func (h *UploadHandler) InitUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	openCount, openBytes, err := h.uploads.OpenUsage(r.Context(), claims.UserID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
-		return
-	}
-	if openCount >= maxOpenUploadSessions {
-		writeError(w, http.StatusTooManyRequests, ErrTooManyUploadSessions, "too many open upload sessions")
-		return
-	}
-
 	// Both limits are checked before a single byte moves. The quota is
 	// re-checked at commit, which is where correctness lives — this is the
 	// early, honest "no" that saves the client from pushing a whole file
 	// across the wire and the server from parking it on disk until the
-	// session expires. Sizes already promised by the user's open sessions
-	// count against the headroom; the commit-time check stays authoritative.
-	if err := h.quota.CheckHeadroom(r.Context(), claims.UserID, req.TotalSize+openBytes); err != nil {
-		writeError(w, http.StatusInsufficientStorage, ErrQuotaExceeded, "storage quota exceeded")
-		return
-	}
+	// session expires. The session count, the headroom (sizes already
+	// promised by the user's open sessions count against it) and the insert
+	// happen atomically in CreateSessionLimited below, so parallel inits
+	// cannot each see room and all get through.
+	//
 	// A quota is an accounting limit; the volume is a physical one. An
 	// unreadable disk is not a reason to refuse an upload, so only a definite
 	// answer counts against the request.
@@ -160,7 +148,7 @@ func (h *UploadHandler) InitUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sess, err := h.uploads.CreateSession(r.Context(), &model.UploadSession{
+	sess, err := h.uploads.CreateSessionLimited(r.Context(), &model.UploadSession{
 		UserID:      claims.UserID,
 		SyncRootID:  rootID,
 		Path:        cleanPath,
@@ -168,7 +156,15 @@ func (h *UploadHandler) InitUpload(w http.ResponseWriter, r *http.Request) {
 		ContentHash: contentHash,
 		MTime:       mtime,
 		IfMatch:     req.IfMatch,
-	})
+	}, maxOpenUploadSessions)
+	if errors.Is(err, repository.ErrTooManyUploadSessions) {
+		writeError(w, http.StatusTooManyRequests, ErrTooManyUploadSessions, "too many open upload sessions")
+		return
+	}
+	if errors.Is(err, repository.ErrUploadQuotaHeadroom) {
+		writeError(w, http.StatusInsufficientStorage, ErrQuotaExceeded, "storage quota exceeded")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
@@ -206,6 +202,13 @@ func (h *UploadHandler) UploadChunk(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, ErrChunkTooLarge, "chunk exceeds the maximum chunk length")
 		return
 	}
+
+	// Register the write BEFORE looking at the session status. The assembler
+	// waits for registered writes before it hashes, and a chunk that arrives
+	// after a complete was accepted sees the closed status below and is
+	// refused -- so no write can slip in underneath the assembly.
+	endWrite := h.storage.BeginChunkWrite(uploadID)
+	defer endWrite()
 
 	sess, err := h.uploads.GetSession(r.Context(), uploadID, claims.UserID)
 	if errors.Is(err, repository.ErrNotFound) {

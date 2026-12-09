@@ -94,7 +94,7 @@ func NewRouter(
 	authH := handler.NewAuthHandler(users, audits, stor, mailer, cfg.Auth, cfg.Server.BaseURL, "PrivaSync").WithClients(clientsRepo).WithPasskeys(passkeysRepo).WithAppPasswords(appPasswordsRepo)
 	fileH := handler.NewFileHandler(files, syncRoots, conflicts, trash, users, shares, audits, stor, mailer, hub, quotaSvc, coord, cfg.Server.BaseURL, cfg.Storage.MaxUploadSizeMB, officeCfg)
 	uploadH := handler.NewUploadHandler(syncRoots, uploads, stor, quotaSvc, assemblyQueue)
-	deltaH := handler.NewDeltaHandler(files, syncRoots, stor, coord, cfg.Storage.MaxUploadSizeMB)
+	deltaH := handler.NewDeltaHandler(files, syncRoots, stor, coord, cfg.Storage.MaxUploadSizeMB, quotaSvc)
 	shareH := handler.NewShareHandler(shares, files, syncRoots, users, conflicts, audits, stor, mailer, hub, quotaSvc, coord, cfg.Server.BaseURL, cfg.Storage.MaxUploadSizeMB, officeCfg, []byte(cfg.Auth.JWTSecret))
 	adminH := handler.NewAdminHandler(users, audits, mailer, quotaSvc, cfg.Auth, cfg.Server.BaseURL)
 	statsH := handler.NewAdminStatsHandler(users, pool, cfg.Storage.DataPath, cfg.Auth)

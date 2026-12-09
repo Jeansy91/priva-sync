@@ -361,6 +361,41 @@ func (r *FileRepository) CopyDirectory(ctx context.Context, syncRootID uuid.UUID
 	return out, nil
 }
 
+// SubtreeEntries lists the live rows below dirPath (not dirPath itself) as
+// paths relative to dirPath; directories carry a trailing "/". The folder copy
+// uses it so storage only duplicates bytes that are booked in the database --
+// never stray files that merely sit on disk.
+func (r *FileRepository) SubtreeEntries(ctx context.Context, syncRootID uuid.UUID, dirPath string) ([]string, error) {
+	self, lo, hi := subtreeRange(dirPath)
+	rows, err := r.db.Query(ctx, `
+		SELECT substring(path FROM length($2) + 2), is_dir
+		FROM files
+		WHERE sync_root_id = $1
+		  AND is_deleted = FALSE
+		  AND path ~>=~ $3 AND path ~<~ $4
+		ORDER BY path`, syncRootID, self, lo, hi)
+	if err != nil {
+		return nil, fmt.Errorf("listing subtree: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var rel string
+		var isDir bool
+		if err := rows.Scan(&rel, &isDir); err != nil {
+			return nil, err
+		}
+		if rel == "" {
+			continue
+		}
+		if isDir {
+			rel += "/"
+		}
+		out = append(out, rel)
+	}
+	return out, rows.Err()
+}
+
 // MoveFile relocates a file entry from fromPath to toPath within the same sync root.
 // Returns the updated entry. ErrConflict is returned when toPath already exists.
 // actor records who triggered the move into last_modifier_user_id (ADR-0013).
