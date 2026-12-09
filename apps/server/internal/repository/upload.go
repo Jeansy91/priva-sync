@@ -76,16 +76,75 @@ func (r *UploadRepository) CreateSession(ctx context.Context, s *model.UploadSes
 	return &out, nil
 }
 
-// OpenUsage returns how many unexpired, unfinished sessions the user holds and
-// the sum of their declared sizes.
-func (r *UploadRepository) OpenUsage(ctx context.Context, userID uuid.UUID) (count int, bytes int64, err error) {
-	err = r.db.QueryRow(ctx, `
+var (
+	// ErrTooManyUploadSessions: the user already holds the maximum of
+	// unfinished sessions.
+	ErrTooManyUploadSessions = errors.New("too many open upload sessions")
+	// ErrUploadQuotaHeadroom: the declared size does not fit the user's quota
+	// together with what their open sessions have already promised.
+	ErrUploadQuotaHeadroom = errors.New("upload does not fit the quota headroom")
+)
+
+// CreateSessionLimited counts the user's unfinished sessions, checks the quota
+// headroom against their declared sizes and inserts the new session as one
+// atomic step. A per-user advisory lock serialises concurrent inits, so
+// parallel requests cannot all observe "below the limit" and then all insert.
+//
+// Sessions past their expiry that the maintenance sweep has not removed yet
+// still count: their chunk files are still on disk.
+func (r *UploadRepository) CreateSessionLimited(ctx context.Context, s *model.UploadSession, maxOpen int) (*model.UploadSession, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("creating upload session: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx,
+		`SELECT pg_advisory_xact_lock(hashtextextended('upload_sessions:' || $1::text, 0))`,
+		s.UserID); err != nil {
+		return nil, fmt.Errorf("locking upload sessions: %w", err)
+	}
+
+	var count int
+	var openBytes int64
+	if err := tx.QueryRow(ctx, `
 		SELECT COUNT(*), COALESCE(SUM(total_size), 0)::bigint
 		  FROM upload_sessions
-		 WHERE user_id = $1 AND status IN ($2, $3, $4) AND expires_at > NOW()`,
-		userID, model.UploadSessionOpen, model.UploadSessionQueued, model.UploadSessionRunning,
-	).Scan(&count, &bytes)
-	return count, bytes, err
+		 WHERE user_id = $1 AND status IN ($2, $3, $4)`,
+		s.UserID, model.UploadSessionOpen, model.UploadSessionQueued, model.UploadSessionRunning,
+	).Scan(&count, &openBytes); err != nil {
+		return nil, fmt.Errorf("counting upload sessions: %w", err)
+	}
+	if count >= maxOpen {
+		return nil, ErrTooManyUploadSessions
+	}
+
+	// Same rule as quota.Service.CheckHeadroom, read inside this transaction;
+	// the commit-time check stays authoritative.
+	var quotaBytes, usedBytes, trashBytes int64
+	if err := tx.QueryRow(ctx,
+		`SELECT quota_bytes, used_bytes, trash_bytes FROM users WHERE id = $1`, s.UserID,
+	).Scan(&quotaBytes, &usedBytes, &trashBytes); err != nil {
+		return nil, fmt.Errorf("reading quota: %w", err)
+	}
+	if quotaBytes > 0 && usedBytes+trashBytes+openBytes+s.TotalSize > quotaBytes {
+		return nil, ErrUploadQuotaHeadroom
+	}
+
+	var out model.UploadSession
+	if err := scanSession(tx.QueryRow(ctx, `
+		INSERT INTO upload_sessions
+			(user_id, sync_root_id, path, total_size, content_hash, mtime, if_match)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		RETURNING `+sessionColumns,
+		s.UserID, s.SyncRootID, s.Path, s.TotalSize, s.ContentHash, s.MTime, s.IfMatch,
+	), &out); err != nil {
+		return nil, fmt.Errorf("creating upload session: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("creating upload session: %w", err)
+	}
+	return &out, nil
 }
 
 // GetSession returns a session by ID, scoped to a user.

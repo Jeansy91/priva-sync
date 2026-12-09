@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,9 @@ import (
 // Trash entries under:  {dataPath}/{userID}/{syncRootID}/.trash/{path}/{deletedAt}/{basename}
 type Service struct {
 	dataPath string
+
+	// chunkWrites tracks chunk writes in flight so assembly can wait for them.
+	chunkWrites chunkGate
 }
 
 func NewService(dataPath string) *Service {
@@ -550,6 +554,12 @@ func (s *Service) FinalizeChunks(
 	if err != nil {
 		return 0, nil, fmt.Errorf("invalid final path: %w", err)
 	}
+	// The session no longer admits chunks (its status left "open" before we
+	// got here); let the writes that were admitted earlier finish, so what is
+	// hashed below is what ends up stored.
+	if err := s.WaitChunkWrites(context.Background(), sessionID); err != nil {
+		return 0, nil, fmt.Errorf("waiting for chunk writes: %w", err)
+	}
 	if err := os.MkdirAll(filepath.Dir(absPath), 0755); err != nil {
 		return 0, nil, fmt.Errorf("creating destination directories: %w", err)
 	}
@@ -648,14 +658,30 @@ func (s *Service) PurgeStagingFor(userID uuid.UUID, rootID, targetPath string) (
 	if err != nil {
 		return 0, err
 	}
-	matches, err := filepath.Glob(absPath + ".staging-*")
+	// The target path is user-chosen and may contain glob metacharacters
+	// (* ? [), so the directory is read and names are compared literally:
+	// only "<basename>.staging-<uuid>" qualifies.
+	dir, base := filepath.Split(absPath)
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
 	if err != nil {
-		return 0, fmt.Errorf("globbing staging files: %w", err)
+		return 0, fmt.Errorf("listing staging files: %w", err)
 	}
 
+	prefix := base + stagingMarker
 	removed := 0
-	for _, m := range matches {
-		if err := os.Remove(m); err != nil && !errors.Is(err, os.ErrNotExist) {
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		suffix := name[len(prefix):]
+		if _, perr := uuid.Parse(suffix); perr != nil || len(suffix) != 36 {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return removed, fmt.Errorf("removing staging file: %w", err)
 		}
 		removed++
