@@ -286,28 +286,61 @@ pub fn spawn_pipe_server(backend: Arc<DaemonBackend>) {
             return;
         };
         info!("context-menu pipe server listening on {pipe_name}");
+        use std::time::Duration;
         // Only the very first instance must be the one that creates the pipe,
-        // so another process cannot pre-create it under our name.
-        let mut first = true;
-        loop {
-            let server = match create_instance(&pipe_name, &sid, first) {
-                Ok(s) => {
-                    first = false;
-                    s
-                }
+        // so another process cannot pre-create it under our name. Back off
+        // (2 s doubling to 60 s) if that keeps failing, e.g. name already taken.
+        let mut delay = Duration::from_secs(2);
+        let mut server = loop {
+            match create_instance(&pipe_name, &sid, true) {
+                Ok(s) => break s,
                 Err(e) => {
-                    warn!("named pipe create failed: {e}; retrying shortly");
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    continue;
+                    warn!("named pipe create failed: {e}; retrying in {delay:?}");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(60));
                 }
-            };
+            }
+        };
+        loop {
             // Block until a client (the shell extension) connects.
             if let Err(e) = server.connect().await {
                 warn!("named pipe connect failed: {e}");
+                // Drop the broken instance and replace it.
+                server = loop {
+                    match create_instance(&pipe_name, &sid, false) {
+                        Ok(s) => break s,
+                        Err(e) => {
+                            warn!("named pipe create failed: {e}; retrying shortly");
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                    }
+                };
                 continue;
             }
+            // Create the next instance before handing off the connected one,
+            // so the name never has zero instances.
+            let connected = match create_instance(&pipe_name, &sid, false) {
+                Ok(next) => std::mem::replace(&mut server, next),
+                Err(e) => {
+                    // Still serve the connected client, then recreate below.
+                    warn!("named pipe create failed: {e}; retrying shortly");
+                    let connected = server;
+                    let backend = backend.clone();
+                    tauri::async_runtime::spawn(async move {
+                        serve_connection(connected, backend).await
+                    });
+                    server = loop {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        match create_instance(&pipe_name, &sid, false) {
+                            Ok(s) => break s,
+                            Err(e) => warn!("named pipe create failed: {e}; retrying shortly"),
+                        }
+                    };
+                    continue;
+                }
+            };
             let backend = backend.clone();
-            tauri::async_runtime::spawn(async move { serve_connection(server, backend).await });
+            tauri::async_runtime::spawn(async move { serve_connection(connected, backend).await });
         }
     });
 }
