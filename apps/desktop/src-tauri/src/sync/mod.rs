@@ -425,6 +425,12 @@ pub(crate) fn adopt_server_files(
         if entry.is_deleted || entry.is_dir {
             continue;
         }
+        // Only canonical, safe paths are ever joined onto the local base.
+        if paths::canonicalize_server_path(&entry.path).as_deref() != Some(entry.path.as_str())
+            || !paths::is_safe_server_path(&entry.path)
+        {
+            continue;
+        }
         let server_hash_hex = match entry.content_hash.as_deref() {
             Some(h) if !h.is_empty() => h,
             _ => continue,

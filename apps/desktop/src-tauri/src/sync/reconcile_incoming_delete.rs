@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use crate::db::LocalDb;
 use super::{mark_server_initiated_remove, remove_local_entry, ServerRemoves};
-use super::paths::make_conflict_path;
+use super::paths::{canonicalize_server_path, make_conflict_path};
 use super::transfer::bulk_delete_should_trigger;
 
 /// What a pull cycle should do about its currently-staged
@@ -75,6 +75,13 @@ pub(super) fn flush_incoming_deletes(
     let staged = db.list_pending_incoming_deletes(root_id)?;
     let mut outcome = FlushOutcome { applied_paths: Vec::new(), rescued: Vec::new() };
     for row in staged {
+        // A row addressing the root (or spelled non-canonically) must never
+        // reach `remove_local_entry`: it would resolve to the whole sync
+        // folder. Drop the row, leave the disk alone.
+        if canonicalize_server_path(&row.path).as_deref() != Some(row.path.as_str()) {
+            db.delete_file_record(root_id, &row.path)?;
+            continue;
+        }
         mark_server_initiated_remove(removes, root_id, &row.path);
         let abs = local_path.join(row.path.trim_start_matches('/'));
         if row.is_dir {
@@ -194,6 +201,26 @@ mod tests {
         assert!(db.get_file("r1", "/a.txt").unwrap().is_none(), "flush must remove the DB row");
         assert!(is_server_initiated_remove(&removes, "r1", "/a.txt"),
             "flush must suppress the watcher for the path it just removed");
+    }
+
+    /// Audit #2: even a staged row that names the root (legacy or hostile
+    /// data) must never turn into a removal of the whole sync folder.
+    #[test]
+    fn flush_incoming_deletes_never_removes_the_sync_root() {
+        let tmp = TempDir::new();
+        let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/a.txt"), b"a").unwrap();
+        db.upsert_dir("r1", "/", "pending_incoming_delete").unwrap();
+        db.upsert_dir("r1", "//docs/", "pending_incoming_delete").unwrap();
+
+        let removes: ServerRemoves = std::sync::Mutex::new(std::collections::HashMap::new());
+        let outcome = flush_incoming_deletes(&db, &removes, "r1", &root).unwrap();
+
+        assert!(outcome.applied_paths.is_empty());
+        assert!(root.join("docs/a.txt").exists(), "nothing on disk may be removed");
+        assert!(db.get_file("r1", "/").unwrap().is_none(), "the bogus rows are dropped");
     }
 
     /// A staged directory takes local work inside its subtree with it

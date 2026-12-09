@@ -17,14 +17,82 @@ pub(super) fn find_root<'a>(roots: &'a [SyncRootEntry], path: &Path) -> Option<&
 const WINDOWS_INVALID_CHARS: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
 
 /// Returns `true` if `component` is a reserved Windows device name
-/// (CON, PRN, AUX, NUL, COM1-9, LPT1-9), case-insensitive, with or without
-/// an extension.
+/// (CON, PRN, AUX, NUL, CONIN$, CONOUT$, COM1-9, LPT1-9 and the superscript
+/// forms COM¹-³ / LPT¹-³), case-insensitive, with or without an extension.
+///
+/// Windows resolves the device name from the part before the first dot after
+/// stripping trailing spaces and dots, so `NUL .txt`, `nul.` and `Aux  .tar`
+/// are all the device. The stem is therefore trimmed before comparing.
 fn is_reserved_windows_name(component: &str) -> bool {
-    let stem = component.split('.').next().unwrap_or("").to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+    let stem = component.split('.').next().unwrap_or("");
+    let stem = stem.trim_end_matches([' ', '.']).to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    let mut chars = stem.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    if prefix != "COM" && prefix != "LPT" {
+        return false;
+    }
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('1'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}'), None)
+    )
+}
+
+/// Canonical form of a server path: exactly one leading `/`, no empty
+/// segments, no trailing `/`. Returns `None` for the root and for the empty
+/// path (`""`, `"/"`, `"//"`), which must never be the target of a tombstone,
+/// rename or download — they would address the whole sync folder.
+///
+/// Every server-supplied path goes through this before it is looked up in the
+/// DB or joined onto the local base, so `//a`, `/a/` and `/a` can neither miss
+/// the DB row nor slip past the "no DB row" branch as a different spelling.
+pub(super) fn canonicalize_server_path(p: &str) -> Option<String> {
+    let mut out = String::with_capacity(p.len() + 1);
+    for seg in p.split('/').filter(|s| !s.is_empty()) {
+        out.push('/');
+        out.push_str(seg);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Whether every component of `rel` (a canonical server path) exists in
+/// `base` with exactly this spelling. On a case-insensitive filesystem
+/// (Windows, macOS) `base/A` resolves to an existing `base/a`, so a path that
+/// merely differs in case must not be treated as the same entry.
+pub(super) fn exists_with_exact_case(base: &Path, rel: &str) -> bool {
+    let mut dir = base.to_path_buf();
+    for comp in rel.split('/').filter(|s| !s.is_empty()) {
+        let Ok(entries) = std::fs::read_dir(&dir) else { return false };
+        if !entries.filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy() == comp) {
+            return false;
+        }
+        dir.push(comp);
+    }
+    true
+}
+
+/// Whether the local filesystem treats names case-insensitively.
+pub(super) const CASE_INSENSITIVE_FS: bool = cfg!(any(target_os = "windows", target_os = "macos"));
+
+/// Removes a single *regular file* that has no DB row. Never recursive:
+/// directories, symlinks and anything else are left alone, so a server
+/// tombstone for an untracked path cannot delete a tree. On case-insensitive
+/// filesystems the name must match on disk exactly. Returns `true` if a file
+/// was removed.
+pub(super) fn remove_untracked_file(base: &Path, rel: &str) -> bool {
+    if canonicalize_server_path(rel).as_deref() != Some(rel) {
+        return false;
+    }
+    if CASE_INSENSITIVE_FS && !exists_with_exact_case(base, rel) {
+        return false;
+    }
+    let abs = base.join(rel.trim_start_matches('/'));
+    match std::fs::symlink_metadata(&abs) {
+        Ok(m) if m.file_type().is_file() => std::fs::remove_file(&abs).is_ok(),
+        _ => false,
+    }
 }
 
 /// Returns `true` if the server path is safe to join onto a local base on any
@@ -112,42 +180,60 @@ impl PathIssue {
 /// then the NTFS ceiling ([`WINDOWS_LONG_PATH_LIMIT`]) instead of
 /// [`WINDOWS_PATH_LIMIT`].
 pub(super) fn check_server_path(base: &Path, server_path: &str, long_paths: bool) -> Option<PathIssue> {
+    check_server_path_on(base, server_path, long_paths, cfg!(target_os = "windows"))
+}
+
+/// [`check_server_path`] with the platform made explicit, so the Windows rules
+/// are testable on every host.
+pub(super) fn check_server_path_on(
+    base: &Path, server_path: &str, long_paths: bool, windows: bool,
+) -> Option<PathIssue> {
     // Unsafe segments are rejected on every platform. Blocking.
     if !is_safe_server_path(server_path) {
         return Some(PathIssue::InvalidChars);
     }
+    if !windows {
+        return None;
+    }
 
-    // Windows-invalid characters — only a problem on Windows. Blocking.
-    #[cfg(target_os = "windows")]
+    // Windows-invalid characters and device names. Blocking.
     if has_windows_invalid_chars(server_path) {
         return Some(PathIssue::InvalidChars);
     }
 
-    // Case-sensitivity collision — only a problem on Windows (case-insensitive FS).
-    #[cfg(target_os = "windows")]
-    {
-        let mut dir = base.to_path_buf();
-        for component in server_path.split('/').filter(|s| !s.is_empty()) {
-            if case_collision(&dir, component) {
-                return Some(PathIssue::CaseCollision);
-            }
-            dir.push(component);
+    // Case-sensitivity collision (case-insensitive FS). Blocking.
+    let mut dir = base.to_path_buf();
+    for component in server_path.split('/').filter(|s| !s.is_empty()) {
+        if case_collision(&dir, component) {
+            return Some(PathIssue::CaseCollision);
         }
+        dir.push(component);
     }
 
     // Path length — MAX_PATH is a Windows concern. Non-blocking.
-    #[cfg(target_os = "windows")]
-    {
-        let limit = if long_paths { WINDOWS_LONG_PATH_LIMIT } else { WINDOWS_PATH_LIMIT };
-        if let Some(len) = exceeds_path_limit(base, server_path, limit) {
-            return Some(PathIssue::TooLong { len, limit });
-        }
+    let limit = if long_paths { WINDOWS_LONG_PATH_LIMIT } else { WINDOWS_PATH_LIMIT };
+    if let Some(len) = exceeds_path_limit(base, server_path, limit) {
+        return Some(PathIssue::TooLong { len, limit });
     }
 
-    // Unused on non-Windows builds; silence lints.
-    let _ = (base, server_path, long_paths);
-
     None
+}
+
+/// Single gate for every server-supplied path that is about to be applied
+/// (feed entries including tombstones, rename sources and targets, prefix
+/// moves): canonicalises, rejects root/empty, and runs the platform checks.
+/// Returns the canonical path, or `None` when the path must not be applied.
+/// Non-blocking issues (path length) pass.
+pub(super) fn vet_server_path(base: &Path, raw: &str, long_paths: bool) -> Option<String> {
+    vet_server_path_on(base, raw, long_paths, cfg!(target_os = "windows"))
+}
+
+pub(super) fn vet_server_path_on(base: &Path, raw: &str, long_paths: bool, windows: bool) -> Option<String> {
+    let canon = canonicalize_server_path(raw)?;
+    match check_server_path_on(base, &canon, long_paths, windows) {
+        Some(issue) if issue.blocking() => None,
+        _ => Some(canon),
+    }
 }
 
 /// Convert a local filesystem path to a server-relative path string.
@@ -284,6 +370,102 @@ mod tests {
         for p in ["/console", "/COM0", "/COM10", "/a/lpt.txt"] {
             assert!(!has_windows_invalid_chars(p), "must be allowed: {p}");
         }
+    }
+
+    // Audit #46: the device-name list is wider than CON/PRN/AUX/NUL/COM1-9/LPT1-9,
+    // and Windows strips trailing spaces/dots before it decides.
+    #[test]
+    fn reserved_windows_names_cover_console_superscripts_and_trailing_blanks() {
+        for p in [
+            "/CONIN$", "/conout$", "/CONOUT$.txt",
+            "/COM\u{b9}", "/com\u{b2}.log", "/LPT\u{b3}", "/lpt\u{b9}.txt",
+            "/NUL .txt", "/nul  .tar.gz", "/Aux .x", "/com1 ", "/a/PRN .",
+        ] {
+            assert!(has_windows_invalid_chars(p), "must be reserved: {p:?}");
+        }
+        for p in ["/CONIN", "/COM\u{b9}0", "/COM\u{b9}\u{b2}", "/NULL.txt", "/xNUL .txt", "/CON-1"] {
+            assert!(!has_windows_invalid_chars(p), "must be allowed: {p:?}");
+        }
+    }
+
+    // Audit #46: tombstones, renames and moves go through the same gate as
+    // downloads, so a name that cannot be created cannot be deleted/moved to.
+    #[test]
+    fn windows_name_rules_apply_to_every_kind_of_server_path() {
+        let base = Path::new("/base");
+        for p in ["/NUL .txt", "/a/CONOUT$", "/COM\u{b2}/x", "/dir./f", "/f:x"] {
+            assert_eq!(vet_server_path_on(base, p, false, true), None, "windows must refuse {p:?}");
+        }
+        assert_eq!(vet_server_path_on(base, "/NUL .txt", false, false).as_deref(), Some("/NUL .txt"));
+    }
+
+    // Audit #2: spellings of the root or of an empty path never survive.
+    #[test]
+    fn canonicalize_server_path_normalises_and_refuses_root() {
+        for p in ["/", "", "//", "///"] {
+            assert_eq!(canonicalize_server_path(p), None, "{p:?} addresses the sync root");
+            for windows in [false, true] {
+                assert_eq!(vet_server_path_on(Path::new("/base"), p, false, windows), None);
+            }
+        }
+        assert_eq!(canonicalize_server_path("//a").as_deref(), Some("/a"));
+        assert_eq!(canonicalize_server_path("/a/").as_deref(), Some("/a"));
+        assert_eq!(canonicalize_server_path("/a//b/").as_deref(), Some("/a/b"));
+        assert_eq!(canonicalize_server_path("a/b").as_deref(), Some("/a/b"));
+        assert_eq!(canonicalize_server_path("/A").as_deref(), Some("/A"), "case is preserved");
+        assert_eq!(vet_server_path_on(Path::new("/base"), "/a/../b", false, false), None);
+    }
+
+    // Audit #2: a tombstone without DB row removes at most one plain file;
+    // directories (the whole sync folder included) are never removed.
+    #[test]
+    fn untracked_tombstone_removes_at_most_a_single_regular_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        std::fs::create_dir_all(base.join("dir/sub")).unwrap();
+        std::fs::write(base.join("dir/sub/keep.txt"), b"k").unwrap();
+        std::fs::write(base.join("a"), b"a").unwrap();
+        std::fs::write(base.join("file.txt"), b"f").unwrap();
+
+        for p in ["/", "", "//", "//a", "/a/", "/dir", "/dir/sub", "/dir/", "/nope"] {
+            assert!(!remove_untracked_file(base, p), "must not remove {p:?}");
+        }
+        assert!(base.join("a").exists(), "//a and /a/ must not reach /a as a different spelling");
+        assert!(base.join("dir/sub/keep.txt").exists(), "directories must survive");
+        assert!(base.exists());
+
+        assert!(remove_untracked_file(base, "/file.txt"));
+        assert!(!base.join("file.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untracked_tombstone_does_not_follow_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("root");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("x"), b"x").unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("link")).unwrap();
+
+        assert!(!remove_untracked_file(&base, "/link"));
+        assert!(outside.join("x").exists());
+    }
+
+    // Audit #2: on case-insensitive filesystems `/A` resolves to `/a`; a
+    // tombstone spelled differently must not match the existing entry.
+    #[test]
+    fn exact_case_check_distinguishes_spellings() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("a")).unwrap();
+        std::fs::write(tmp.path().join("a/f.txt"), b"x").unwrap();
+        assert!(exists_with_exact_case(tmp.path(), "/a/f.txt"));
+        assert!(!exists_with_exact_case(tmp.path(), "/A/f.txt"));
+        assert!(!exists_with_exact_case(tmp.path(), "/a/F.txt"));
+        // The Windows gate refuses the differently-spelled tombstone outright.
+        assert_eq!(vet_server_path_on(tmp.path(), "/A/f.txt", false, true), None);
+        assert_eq!(vet_server_path_on(tmp.path(), "/a/f.txt", false, true).as_deref(), Some("/a/f.txt"));
     }
 
     #[test]

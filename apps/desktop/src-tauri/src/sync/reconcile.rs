@@ -12,13 +12,14 @@ use tauri::Emitter;
 
 use crate::cloud_files::{self, PlaceholderInfo};
 use crate::db::SyncRootEntry;
-use super::{LocalChange, SyncEngine, adopt_server_files, apply_server_dir_entry, hash_file, remove_local_entry, TransferOp, CHANGES_PAGE_LIMIT, RETRY_STAT_BATCH_SIZE};
+use super::{LocalChange, SyncEngine, adopt_server_files, apply_server_dir_entry, hash_file, TransferOp, CHANGES_PAGE_LIMIT, RETRY_STAT_BATCH_SIZE};
 use super::engine_placeholders::record_dirty_dirs;
 use super::predicates::{detect_renames, merge_prefix_moves, RenamePlan};
 use super::retry::{compute_next_retry, with_retry};
-use super::paths::{check_server_path, is_safe_server_path};
+use super::paths::{canonicalize_server_path, check_server_path, remove_untracked_file, vet_server_path};
+use super::ignore::IgnoreMatcher;
 use super::failure::{record_failure, materialise_conflict};
-use super::download::stage_download;
+use super::download::{stage_download, ExpectedContent};
 use super::reconcile_decide::{decide_server_change, is_own_echo, LocalState, ServerChangeAction};
 use super::transfer_decide::{probe_local, LocalPresence};
 use super::reconcile_incoming_delete::{
@@ -329,11 +330,14 @@ impl SyncEngine {
     /// and left for the normal download+tombstone path on the next cycle.
     fn apply_renames(&self, root: &SyncRootEntry, plan: &RenamePlan) {
         let base = Path::new(&root.local_path);
+        let matcher = IgnoreMatcher::from_patterns(&self.db.get_ignore_patterns().unwrap_or_default());
+        let long_paths = crate::long_paths::enabled();
         for (old, new) in &plan.renames {
-            if !is_safe_server_path(old) || !is_safe_server_path(new) {
-                warn!("rename skipped: unsafe path");
+            let Some((old, new)) = vet_rename(&self.db, root, &matcher, old, new, long_paths) else {
+                warn!("rename skipped: untracked, ignored or unsafe path");
                 continue;
-            }
+            };
+            let (old, new) = (&old, &new);
             let old_abs = base.join(old.trim_start_matches('/'));
             let new_abs = base.join(new.trim_start_matches('/'));
 
@@ -454,19 +458,31 @@ impl SyncEngine {
     ) -> Result<()> {
         let base = Path::new(&root.local_path);
 
-        // Validate before touching the filesystem. Blocking issues (illegal
-        // characters, case-collision) skip the file; a non-blocking length
-        // warning still falls through and is synced — it may succeed with the
-        // Windows Long Path option enabled. Stays an early guard
-        // in the executor (not part of `decide_server_change`) so a blocked
-        // entry never reaches the fallible local hash below — see
-        // reconcile_decide.rs module docs.
-        // Unsafe paths are skipped for tombstones too.
-        if entry.is_deleted && !is_safe_server_path(&entry.path) {
-            warn!("skipping change with unsafe path");
+        // Canonicalise first: every later DB lookup, join and decision works
+        // on the canonical spelling, and the root/empty path is refused for
+        // every kind of entry (a tombstone for `/` would otherwise address the
+        // whole sync folder).
+        let Some(canon) = canonicalize_server_path(&entry.path) else {
+            warn!("skipping change with empty or root path");
             return Ok(());
-        }
-        if !entry.is_deleted {
+        };
+        let canon_entry;
+        let entry = if canon == entry.path {
+            entry
+        } else {
+            canon_entry = crate::api::ServerFileEntry { path: canon, ..entry.clone() };
+            &canon_entry
+        };
+
+        // Validate before touching the filesystem. Blocking issues (illegal
+        // characters, reserved Windows names, case-collision) skip the file —
+        // tombstones included, so deletes cannot reach names that downloads
+        // are refused; a non-blocking length warning still falls through and
+        // is synced — it may succeed with the Windows Long Path option
+        // enabled. Stays an early guard in the executor (not part of
+        // `decide_server_change`) so a blocked entry never reaches the
+        // fallible local hash below — see reconcile_decide.rs module docs.
+        {
             // Read live so a manual registry change is picked up without restart.
             let long_paths = crate::long_paths::enabled();
             if let Some(issue) = check_server_path(base, &entry.path, long_paths) {
@@ -474,13 +490,16 @@ impl SyncEngine {
                     "path warning '{}': {} (blocking={})",
                     entry.path, issue.code(), issue.blocking(),
                 );
-                self.app.emit("sync:path_warning", serde_json::json!({
-                    "root_id":  root.id,
-                    "path":     entry.path,
-                    "code":     issue.code(),
-                    "params":   issue.params(),
-                    "blocking": issue.blocking(),
-                })).ok();
+                // Tombstones have no file to warn the user about.
+                if !entry.is_deleted {
+                    self.app.emit("sync:path_warning", serde_json::json!({
+                        "root_id":  root.id,
+                        "path":     entry.path,
+                        "code":     issue.code(),
+                        "params":   issue.params(),
+                        "blocking": issue.blocking(),
+                    })).ok();
+                }
                 if issue.blocking() {
                     return Ok(());
                 }
@@ -596,7 +615,16 @@ impl SyncEngine {
                         warn!("failed to stage incoming delete for '{}': {e:#}", entry.path);
                     }
                 } else {
-                    let _ = remove_local_entry(&local_path);
+                    // No DB row: at most one plain file, and never something
+                    // the user's ignore patterns keep out of sync. Never
+                    // recursive — a directory here would bypass staging and
+                    // the bulk-delete guard.
+                    let matcher = IgnoreMatcher::from_patterns(
+                        &self.db.get_ignore_patterns().unwrap_or_default(),
+                    );
+                    if !matcher.is_ignored_db_path(&entry.path, false) {
+                        remove_untracked_file(base, &entry.path);
+                    }
                 }
                 Ok(())
             }
@@ -700,7 +728,7 @@ impl SyncEngine {
             if outcome == cloud_files::PlaceholderOutcome::NeedsFullDownload {
                 let ep = entry.path.clone();
                 let lp = local_path.to_path_buf();
-                with_retry(&ep, || self.download_file(root, &ep, &lp)).await?;
+                with_retry(&ep, || self.download_file(root, &ep, &lp, ExpectedContent::from_entry(entry))).await?;
                 return Ok(());
             }
 
@@ -765,7 +793,7 @@ impl SyncEngine {
         } else {
             let ep = entry.path.clone();
             let lp = local_path.to_path_buf();
-            with_retry(&ep, || self.download_file(root, &ep, &lp)).await?;
+            with_retry(&ep, || self.download_file(root, &ep, &lp, ExpectedContent::from_entry(entry))).await?;
         }
         Ok(())
     }
@@ -775,13 +803,14 @@ impl SyncEngine {
         root: &SyncRootEntry,
         server_path: &str,
         local_path: &Path,
+        expected: ExpectedContent<'_>,
     ) -> Result<()> {
         // A snapshot rather than the locked client: the transfer can run for
         // minutes, and nothing else should have to wait behind it for the API
         // lock.
         let staged = self.api
             .call(|snap| async move {
-                stage_download(&snap, &root.server_root_id, server_path, root.is_mount(), local_path).await
+                stage_download(&snap, &root.server_root_id, server_path, root.is_mount(), local_path, expected).await
             })
             .await?;
 
@@ -817,7 +846,7 @@ impl SyncEngine {
     ) -> Result<()> {
         let winner = self.api
             .call(|snap| async move {
-                stage_download(&snap, &root.server_root_id, &server_entry.path, root.is_mount(), local_path).await
+                stage_download(&snap, &root.server_root_id, &server_entry.path, root.is_mount(), local_path, ExpectedContent::from_entry(server_entry)).await
             })
             .await?;
 
@@ -848,6 +877,38 @@ impl SyncEngine {
 
         Ok(())
     }
+}
+
+/// Decide whether a server-announced rename/move may touch the local disk.
+/// Both ends are canonicalised and vetted like any feed path (root/empty and
+/// platform-invalid names are refused), the source must be a tracked,
+/// synchronised DB row (so an untracked or still-uploading local file can
+/// never be relocated on the server's say-so), and neither end may be matched
+/// by the ignore patterns. Returns the canonical `(old, new)` pair.
+fn vet_rename(
+    db:         &crate::db::LocalDb,
+    root:       &SyncRootEntry,
+    matcher:    &IgnoreMatcher,
+    old:        &str,
+    new:        &str,
+    long_paths: bool,
+) -> Option<(String, String)> {
+    let base = Path::new(&root.local_path);
+    let old = vet_server_path(base, old, long_paths)?;
+    let new = vet_server_path(base, new, long_paths)?;
+    if old == new || new.starts_with(&format!("{old}/")) {
+        return None;
+    }
+    let row = db.get_file(&root.id, &old).ok().flatten()?;
+    // `pending_incoming_delete` is the staged near side of a rename that the
+    // tombstone arrived for first; `rename_file` clears it again.
+    if !matches!(row.sync_status.as_str(), "synced" | "pending_incoming_delete") {
+        return None;
+    }
+    if matcher.is_ignored_db_path(&old, row.is_dir) || matcher.is_ignored_db_path(&new, row.is_dir) {
+        return None;
+    }
+    Some((old, new))
 }
 
 /// Given the current cursor and a freshly fetched page, compute the next
@@ -891,6 +952,53 @@ mod tests {
             is_dir:         false,
             seq,
         }
+    }
+
+    fn rename_fixture() -> (tempfile::TempDir, crate::db::LocalDb, SyncRootEntry) {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = SyncRootEntry {
+            id:             "r1".to_string(),
+            name:           "n".to_string(),
+            local_path:     tmp.path().join("root").to_string_lossy().into_owned(),
+            server_root_id: "srv".to_string(),
+            download_mode:  "on_demand".to_string(),
+            read_only:      false,
+            paused:         false,
+            kind:           crate::db::ROOT_KIND_OWNED.to_string(),
+        };
+        (tmp, db, root)
+    }
+
+    // Audit #19: a server-announced rename is only applied to tracked,
+    // synchronised, non-ignored sources, and never from/to the root.
+    #[test]
+    fn vet_rename_only_allows_tracked_synced_non_ignored_paths() {
+        let (_tmp, db, root) = rename_fixture();
+        db.upsert_file("r1", "/tracked.txt", 1, 1, b"h", "synced", Some(b"h")).unwrap();
+        db.upsert_file("r1", "/queued.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/secret.bak", 1, 1, b"h", "synced", Some(b"h")).unwrap();
+        db.upsert_dir("r1", "/dir", "synced").unwrap();
+        db.upsert_dir("r1", "/secrets", "synced").unwrap();
+        let matcher = IgnoreMatcher::from_patterns("*.bak\nsecrets/\n");
+        let vet = |old: &str, new: &str| vet_rename(&db, &root, &matcher, old, new, false);
+
+        assert_eq!(vet("/tracked.txt", "/moved.txt"), Some(("/tracked.txt".into(), "/moved.txt".into())));
+        assert_eq!(vet("//tracked.txt/", "/sub//moved.txt"), Some(("/tracked.txt".into(), "/sub/moved.txt".into())));
+        assert_eq!(vet("/dir", "/dir2"), Some(("/dir".into(), "/dir2".into())));
+
+        assert_eq!(vet("/untracked.txt", "/x"), None, "no DB row");
+        assert_eq!(vet("/queued.txt", "/x"), None, "not synchronised yet");
+        assert_eq!(vet("/secret.bak", "/pub.txt"), None, "ignored source");
+        assert_eq!(vet("/secrets", "/pub"), None, "ignored source directory");
+        assert_eq!(vet("/tracked.txt", "/x.bak"), None, "ignored target");
+        assert_eq!(vet("/", "/x"), None, "root as source");
+        assert_eq!(vet("", "/x"), None, "empty source");
+        assert_eq!(vet("/tracked.txt", "/"), None, "root as target");
+        assert_eq!(vet("/tracked.txt", ""), None, "empty target");
+        assert_eq!(vet("/tracked.txt", "/tracked.txt"), None, "no-op");
+        assert_eq!(vet("/dir", "/dir/inside"), None, "into itself");
+        assert_eq!(vet("/tracked.txt", "/../escape"), None, "unsafe target");
     }
 
     #[test]
