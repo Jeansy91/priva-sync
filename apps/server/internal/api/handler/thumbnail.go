@@ -41,7 +41,119 @@ const (
 
 	// thumbMaxEntryBytes caps a single archive entry read into memory.
 	thumbMaxEntryBytes = 100 << 20
+
+	// Source-size caps per format, checked against the booked file size before
+	// any byte is read. Plain images and meshes are decoded in memory, the rest
+	// goes through a temp copy and an external tool.
+	thumbMaxImageBytes = 100 << 20
+	thumbMaxHEICBytes  = 100 << 20
+	thumbMaxPDFBytes   = 200 << 20
+	thumbMaxComicBytes = 512 << 20
+	thumbMax3MFBytes   = 256 << 20
+	thumbMaxMeshBytes  = 100 << 20
+	thumbMaxVideoBytes = 2 << 30
+
+	// thumbMaxToolOutput caps what an external converter may write to
+	// stdout/stderr that we keep in memory; thumbMaxListing caps a `bsdtar -tf`
+	// listing.
+	thumbMaxToolOutput = thumbMaxEntryBytes
+	thumbMaxListing    = 4 << 20
+	thumbMaxStderr     = 64 << 10
+
+	// thumbMaxConcurrent bounds thumbnail jobs that decode or render at once,
+	// server-wide; thumbQueueWait is how long a request waits for a slot.
+	thumbMaxConcurrent = 4
+	thumbQueueWait     = 15 * time.Second
 )
+
+// thumbSlots is the global semaphore for thumbnail rendering.
+var thumbSlots = make(chan struct{}, thumbMaxConcurrent)
+
+// acquireThumbSlot waits for a rendering slot; false means the caller gave up
+// (context done) or the queue wait elapsed.
+func acquireThumbSlot(ctx context.Context) bool {
+	select {
+	case thumbSlots <- struct{}{}:
+		return true
+	default:
+	}
+	t := time.NewTimer(thumbQueueWait)
+	defer t.Stop()
+	select {
+	case thumbSlots <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return false
+	}
+}
+
+func releaseThumbSlot() { <-thumbSlots }
+
+// errOutputTooLarge is returned by capWriter once its limit is exceeded.
+var errOutputTooLarge = errors.New("tool output exceeds limit")
+
+// capWriter buffers up to max bytes and fails the write beyond that, which
+// makes exec abort the copy and report an error instead of growing without
+// bound.
+type capWriter struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *capWriter) Write(p []byte) (int, error) {
+	if c.buf.Len()+len(p) > c.max {
+		return 0, errOutputTooLarge
+	}
+	return c.buf.Write(p)
+}
+
+func (c *capWriter) Bytes() []byte  { return c.buf.Bytes() }
+func (c *capWriter) String() string { return c.buf.String() }
+func (c *capWriter) Len() int       { return c.buf.Len() }
+func (c *capWriter) Reset()         { c.buf.Reset() }
+
+// thumbSourceLimit returns the largest source (by booked size) the given
+// format may have, or 0 for formats that are not rendered from bytes.
+func thumbSourceLimit(isImage, isVideo, isHEIC, isComic, isPDF, is3MF, isMesh bool) int64 {
+	switch {
+	case isImage:
+		return thumbMaxImageBytes
+	case isHEIC:
+		return thumbMaxHEICBytes
+	case isPDF:
+		return thumbMaxPDFBytes
+	case isComic:
+		return thumbMaxComicBytes
+	case is3MF:
+		return thumbMax3MFBytes
+	case isMesh:
+		return thumbMaxMeshBytes
+	case isVideo:
+		return thumbMaxVideoBytes
+	}
+	return 0
+}
+
+// decodeImageStream decodes an image from r without buffering the whole file:
+// DecodeConfig sees at most limit bytes (some decoders slurp their reader), the
+// dimensions are checked, and only then is the image decoded from a rewound,
+// equally limited reader.
+func decodeImageStream(f io.ReadSeeker, limit int64) (image.Image, error) {
+	cfg, _, err := image.DecodeConfig(io.LimitReader(f, limit))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > thumbMaxPixels {
+		return nil, errors.New("image dimensions exceed limit")
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	img, _, err := image.Decode(io.LimitReader(f, limit))
+	return img, err
+}
 
 // decodeImageLimited decodes data only if its declared dimensions are within
 // thumbMaxPixels.
@@ -227,6 +339,68 @@ func (h *FileHandler) serveThumbnail(w http.ResponseWriter, r *http.Request, use
 	if f := strings.ToLower(r.URL.Query().Get("fit")); f == "contain" {
 		fit = "contain"
 	}
+
+	// The output format (PNG with alpha, JPEG otherwise) depends on the decoded
+	// pixels, so the cache and the ETag are probed for both variants -- before
+	// any decoding or rendering happens.
+	hashHex := hex.EncodeToString(dbFile.ContentHash)
+	cacheDir := filepath.Join(h.storage.DataPath(), "thumbs", "v2", userID.String(), rootID.String())
+	variants := []struct{ ext, mime string }{{"png", "image/png"}, {"jpg", "image/jpeg"}}
+	// ETag bindet content-hash + size + fit + mime — Browser revalidieren so
+	// bei jedem Parameter-Wechsel statt eine veraltete Antwort aus dem disk
+	// cache zu liefern.
+	etagFor := func(outExt string) string {
+		return `"` + hashHex + "-" + strconv.Itoa(size) + "-" + fit + "-" + outExt + `"`
+	}
+	if inm := r.Header.Get("If-None-Match"); inm != "" {
+		for _, v := range variants {
+			if inm == etagFor(v.ext) {
+				w.Header().Set("ETag", inm)
+				w.Header().Set("Cache-Control", "private, max-age=0, must-revalidate")
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
+	}
+	// cachePath/cacheDir are built only from hex(content-hash), the caller's
+	// uuid, an int size and a whitelisted fit/ext — no user-supplied path
+	// segment reaches them, so the G703 taint below is a false positive.
+	for _, v := range variants {
+		cachePath := filepath.Join(cacheDir, hashHex+"_"+strconv.Itoa(size)+"_"+fit+"."+v.ext)
+		f, err := os.Open(cachePath) //#nosec G703
+		if err != nil {
+			continue
+		}
+		var hdr [8]byte
+		n, _ := f.Read(hdr[:])
+		if matchesMagic(v.mime, hdr[:n]) {
+			if _, err := f.Seek(0, io.SeekStart); err == nil {
+				w.Header().Set("Content-Type", v.mime)
+				w.Header().Set("ETag", etagFor(v.ext))
+				w.Header().Set("Cache-Control", "private, max-age=0, must-revalidate")
+				_, _ = io.Copy(w, f)
+				_ = f.Close()
+				return
+			}
+		}
+		_ = f.Close()
+		_ = os.Remove(cachePath) //#nosec G703 -- see cachePath note above
+	}
+
+	// Cache miss: bound the source by its booked size, then take a rendering
+	// slot so only a few decodes/renders run at once.
+	if limit := thumbSourceLimit(isImage, isVideo, isHEIC, isComic, isPDF, is3MF, isMesh); dbFile.Size > limit {
+		writeError(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_THUMB_FORMAT",
+			"source too large for a thumbnail")
+		return
+	}
+	if !acquireThumbSlot(r.Context()) {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, ErrInternal, "thumbnail renderer busy")
+		return
+	}
+	defer releaseThumbSlot()
+
 	// Source dekodieren — output-Format hängt vom dekodierten Bild ab
 	// (echte Alpha-Pixel -> PNG, sonst JPEG), nicht von der Datei-Endung.
 	var src image.Image
@@ -281,12 +455,13 @@ func (h *FileHandler) serveThumbnail(w http.ResponseWriter, r *http.Request, use
 		}
 		src = img
 	} else {
-		var buf bytes.Buffer
-		if err := h.storage.ServeFile(userID, rootID.String(), cleanPath, &buf); err != nil {
+		f, err := h.storage.Open(userID, rootID.String(), cleanPath)
+		if err != nil {
 			writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
 			return
 		}
-		decoded, err := decodeImageLimited(buf.Bytes())
+		decoded, err := decodeImageStream(f, thumbMaxImageBytes)
+		_ = f.Close()
 		if err != nil {
 			writeError(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_THUMB_FORMAT",
 				"image decode failed")
@@ -309,39 +484,10 @@ func (h *FileHandler) serveThumbnail(w http.ResponseWriter, r *http.Request, use
 		outMime = "image/png"
 	}
 
-	hashHex := hex.EncodeToString(dbFile.ContentHash)
-	cacheDir := filepath.Join(h.storage.DataPath(), "thumbs", "v2", userID.String(), rootID.String())
 	cachePath := filepath.Join(cacheDir, hashHex+"_"+strconv.Itoa(size)+"_"+fit+"."+outExt)
-
-	// ETag bindet content-hash + size + fit + mime — Browser revalidieren so
-	// bei jedem Parameter-Wechsel statt eine veraltete Antwort aus dem disk
-	// cache zu liefern.
-	etag := `"` + hashHex + "-" + strconv.Itoa(size) + "-" + fit + "-" + outExt + `"`
 	w.Header().Set("Content-Type", outMime)
-	w.Header().Set("ETag", etag)
+	w.Header().Set("ETag", etagFor(outExt))
 	w.Header().Set("Cache-Control", "private, max-age=0, must-revalidate")
-
-	if inm := r.Header.Get("If-None-Match"); inm != "" && inm == etag {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-
-	// cachePath/cacheDir are built only from hex(content-hash), the caller's
-	// uuid, an int size and a whitelisted fit/ext — no user-supplied path
-	// segment reaches them, so the G703 taint below is a false positive.
-	if f, err := os.Open(cachePath); err == nil { //#nosec G703
-		var hdr [8]byte
-		n, _ := f.Read(hdr[:])
-		if matchesMagic(outMime, hdr[:n]) {
-			if _, err := f.Seek(0, io.SeekStart); err == nil {
-				defer f.Close()
-				_, _ = io.Copy(w, f)
-				return
-			}
-		}
-		_ = f.Close()
-		_ = os.Remove(cachePath) //#nosec G703 -- see cachePath note above
-	}
 
 	if err := os.MkdirAll(cacheDir, 0o755); err == nil { //#nosec G703 -- see cachePath note above
 		if cf, err := os.Create(cachePath); err == nil { //#nosec G703 -- see cachePath note above
@@ -400,9 +546,10 @@ func extractVideoFrame(s storageReader, userID uuid.UUID, rootID, filePath strin
 		"-vcodec", "png",
 		"-",
 	)
-	var out, stderr bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &stderr
+	out := &capWriter{max: thumbMaxToolOutput}
+	stderr := &capWriter{max: thumbMaxStderr}
+	cmd.Stdout = out
+	cmd.Stderr = stderr
 	// A video shorter than 0.5s yields no frame at the seek point; depending
 	// on the ffmpeg version that is either a non-zero exit or exit 0 with
 	// empty output. Both cases retry from the start.
@@ -416,8 +563,8 @@ func extractVideoFrame(s storageReader, userID uuid.UUID, rootID, filePath strin
 			"-",
 		)
 		out.Reset()
-		cmd2.Stdout = &out
-		cmd2.Stderr = &stderr
+		cmd2.Stdout = out
+		cmd2.Stderr = stderr
 		if err := cmd2.Run(); err != nil {
 			return nil, errors.New("ffmpeg: " + stderr.String())
 		}
@@ -461,16 +608,33 @@ func extractPDFFirstPage(s storageReader, userID uuid.UUID, rootID, filePath str
 		srcTmp.Name(),
 		outPrefix,
 	)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := &capWriter{max: thumbMaxStderr}
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		return nil, errors.New("pdftoppm: " + stderr.String())
 	}
-	data, err := os.ReadFile(outPrefix + ".jpg")
+	data, err := readFileCapped(outPrefix+".jpg", thumbMaxToolOutput)
 	if err != nil {
 		return nil, err
 	}
 	return decodeImageLimited(data)
+}
+
+// readFileCapped reads a converter's output file, refusing anything above max.
+func readFileCapped(name string, max int64) ([]byte, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > max {
+		return nil, errOutputTooLarge
+	}
+	return data, nil
 }
 
 type storageReader interface {

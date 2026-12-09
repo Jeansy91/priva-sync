@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"errors"
 	"image"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -62,8 +63,16 @@ func extractZipThumb(s storageReader, userID uuid.UUID, rootID, filePath string)
 		return nil, err
 	}
 	defer rc.Close()
-	img, _, err := image.Decode(rc)
-	return img, err
+	// Bound the decompressed entry like the CBZ path does, then apply the
+	// pixel limit before the real decode.
+	data, err := io.ReadAll(io.LimitReader(rc, thumbMaxEntryBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > thumbMaxEntryBytes {
+		return nil, errors.New("embedded thumbnail exceeds limit")
+	}
+	return decodeImageLimited(data)
 }
 
 // renderMesh3D rendert STL/OBJ/PLY via fauxgl (pure-Go Software-Rasterizer)
