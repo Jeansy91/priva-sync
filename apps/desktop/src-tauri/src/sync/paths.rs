@@ -57,44 +57,6 @@ pub(super) fn canonicalize_server_path(p: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Whether every component of `rel` (a canonical server path) exists in
-/// `base` with exactly this spelling. On a case-insensitive filesystem
-/// (Windows, macOS) `base/A` resolves to an existing `base/a`, so a path that
-/// merely differs in case must not be treated as the same entry.
-pub(super) fn exists_with_exact_case(base: &Path, rel: &str) -> bool {
-    let mut dir = base.to_path_buf();
-    for comp in rel.split('/').filter(|s| !s.is_empty()) {
-        let Ok(entries) = std::fs::read_dir(&dir) else { return false };
-        if !entries.filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy() == comp) {
-            return false;
-        }
-        dir.push(comp);
-    }
-    true
-}
-
-/// Whether the local filesystem treats names case-insensitively.
-pub(super) const CASE_INSENSITIVE_FS: bool = cfg!(any(target_os = "windows", target_os = "macos"));
-
-/// Removes a single *regular file* that has no DB row. Never recursive:
-/// directories, symlinks and anything else are left alone, so a server
-/// tombstone for an untracked path cannot delete a tree. On case-insensitive
-/// filesystems the name must match on disk exactly. Returns `true` if a file
-/// was removed.
-pub(super) fn remove_untracked_file(base: &Path, rel: &str) -> bool {
-    if canonicalize_server_path(rel).as_deref() != Some(rel) {
-        return false;
-    }
-    if CASE_INSENSITIVE_FS && !exists_with_exact_case(base, rel) {
-        return false;
-    }
-    let abs = base.join(rel.trim_start_matches('/'));
-    match std::fs::symlink_metadata(&abs) {
-        Ok(m) if m.file_type().is_file() => std::fs::remove_file(&abs).is_ok(),
-        _ => false,
-    }
-}
-
 /// Returns `true` if the server path is safe to join onto a local base on any
 /// platform: no `.`/`..` segments and no segment containing a backslash, ':'
 /// or NUL. Empty segments (from `//`) are ignored.
@@ -416,54 +378,13 @@ mod tests {
         assert_eq!(vet_server_path_on(Path::new("/base"), "/a/../b", false, false), None);
     }
 
-    // Audit #2: a tombstone without DB row removes at most one plain file;
-    // directories (the whole sync folder included) are never removed.
+    // Audit #2: on case-insensitive filesystems `/A` resolves to `/a`; the
+    // Windows gate refuses a tombstone spelled differently from what exists.
     #[test]
-    fn untracked_tombstone_removes_at_most_a_single_regular_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path();
-        std::fs::create_dir_all(base.join("dir/sub")).unwrap();
-        std::fs::write(base.join("dir/sub/keep.txt"), b"k").unwrap();
-        std::fs::write(base.join("a"), b"a").unwrap();
-        std::fs::write(base.join("file.txt"), b"f").unwrap();
-
-        for p in ["/", "", "//", "//a", "/a/", "/dir", "/dir/sub", "/dir/", "/nope"] {
-            assert!(!remove_untracked_file(base, p), "must not remove {p:?}");
-        }
-        assert!(base.join("a").exists(), "//a and /a/ must not reach /a as a different spelling");
-        assert!(base.join("dir/sub/keep.txt").exists(), "directories must survive");
-        assert!(base.exists());
-
-        assert!(remove_untracked_file(base, "/file.txt"));
-        assert!(!base.join("file.txt").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn untracked_tombstone_does_not_follow_symlinks() {
-        let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path().join("root");
-        let outside = tmp.path().join("outside");
-        std::fs::create_dir_all(&base).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("x"), b"x").unwrap();
-        std::os::unix::fs::symlink(&outside, base.join("link")).unwrap();
-
-        assert!(!remove_untracked_file(&base, "/link"));
-        assert!(outside.join("x").exists());
-    }
-
-    // Audit #2: on case-insensitive filesystems `/A` resolves to `/a`; a
-    // tombstone spelled differently must not match the existing entry.
-    #[test]
-    fn exact_case_check_distinguishes_spellings() {
+    fn differently_spelled_path_is_refused_on_windows() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("a")).unwrap();
         std::fs::write(tmp.path().join("a/f.txt"), b"x").unwrap();
-        assert!(exists_with_exact_case(tmp.path(), "/a/f.txt"));
-        assert!(!exists_with_exact_case(tmp.path(), "/A/f.txt"));
-        assert!(!exists_with_exact_case(tmp.path(), "/a/F.txt"));
-        // The Windows gate refuses the differently-spelled tombstone outright.
         assert_eq!(vet_server_path_on(tmp.path(), "/A/f.txt", false, true), None);
         assert_eq!(vet_server_path_on(tmp.path(), "/a/f.txt", false, true).as_deref(), Some("/a/f.txt"));
     }

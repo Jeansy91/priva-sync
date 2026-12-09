@@ -16,7 +16,7 @@ use super::{LocalChange, SyncEngine, adopt_server_files, apply_server_dir_entry,
 use super::engine_placeholders::record_dirty_dirs;
 use super::predicates::{detect_renames, merge_prefix_moves, RenamePlan};
 use super::retry::{compute_next_retry, with_retry};
-use super::paths::{canonicalize_server_path, check_server_path, remove_untracked_file, vet_server_path};
+use super::paths::{canonicalize_server_path, check_server_path, vet_server_path};
 use super::ignore::IgnoreMatcher;
 use super::failure::{record_failure, materialise_conflict};
 use super::download::{stage_download, ExpectedContent};
@@ -607,25 +607,10 @@ impl SyncEngine {
                 // time the real unlink happens.
                 //
                 // A path with no tracked row isn't part of what the guard
-                // counts (there is nothing for the outbound watcher path to
-                // stage against either, so no suppression is needed) — clean
-                // up any stray disk copy directly, same as before this split.
-                if self.db.get_file(&root.id, &entry.path)?.is_some() {
-                    if let Err(e) = self.db.mark_pending_incoming_delete(&root.id, &entry.path) {
-                        warn!("failed to stage incoming delete for '{}': {e:#}", entry.path);
-                    }
-                } else {
-                    // No DB row: at most one plain file, and never something
-                    // the user's ignore patterns keep out of sync. Never
-                    // recursive — a directory here would bypass staging and
-                    // the bulk-delete guard.
-                    let matcher = IgnoreMatcher::from_patterns(
-                        &self.db.get_ignore_patterns().unwrap_or_default(),
-                    );
-                    if !matcher.is_ignored_db_path(&entry.path, false) {
-                        remove_untracked_file(base, &entry.path);
-                    }
-                }
+                // counts: it is left untouched on disk (it may be a new local file;
+                // there is nothing for the outbound watcher path to
+                // stage against either, so no suppression is needed).
+                stage_tombstone(&self.db, &root.id, &entry.path)?;
                 Ok(())
             }
             ServerChangeAction::CreateLocalDir => apply_server_dir_entry(&self.db, root, entry),
@@ -879,6 +864,21 @@ impl SyncEngine {
     }
 }
 
+/// Stage a server tombstone for the inbound bulk-delete guard. Only a path
+/// with a tracked DB row is staged; a path without one is left completely
+/// alone (no disk access at all): an untracked file may be a new local file
+/// that was not uploaded yet, and a tombstone must never remove it - nor
+/// anything recursively. Returns whether a row was staged.
+fn stage_tombstone(db: &crate::db::LocalDb, root_id: &str, path: &str) -> Result<bool> {
+    if db.get_file(root_id, path)?.is_none() {
+        return Ok(false);
+    }
+    if let Err(e) = db.mark_pending_incoming_delete(root_id, path) {
+        warn!("failed to stage incoming delete for '{path}': {e:#}");
+    }
+    Ok(true)
+}
+
 /// Decide whether a server-announced rename/move may touch the local disk.
 /// Both ends are canonicalised and vetted like any feed path (root/empty and
 /// platform-invalid names are refused), the source must be a tracked,
@@ -999,6 +999,29 @@ mod tests {
         assert_eq!(vet("/tracked.txt", "/tracked.txt"), None, "no-op");
         assert_eq!(vet("/dir", "/dir/inside"), None, "into itself");
         assert_eq!(vet("/tracked.txt", "/../escape"), None, "unsafe target");
+    }
+
+    // Audit #2: a tombstone without DB row deletes nothing locally - not a
+    // file, not a directory, whatever the spelling of the path.
+    #[test]
+    fn untracked_tombstone_deletes_nothing() {
+        let (tmp, db, root) = rename_fixture();
+        let base = std::path::PathBuf::from(&root.local_path);
+        std::fs::create_dir_all(base.join("dir/sub")).unwrap();
+        std::fs::write(base.join("dir/sub/keep.txt"), b"k").unwrap();
+        std::fs::write(base.join("new.txt"), b"not uploaded yet").unwrap();
+        db.upsert_file("r1", "/tracked.txt", 1, 1, b"h", "synced", Some(b"h")).unwrap();
+
+        for p in ["/", "", "//", "//new.txt", "/new.txt/", "/new.txt", "/dir", "/dir/sub"] {
+            assert!(!stage_tombstone(&db, "r1", p).unwrap(), "{p:?} has no row");
+        }
+        assert!(base.join("new.txt").exists());
+        assert!(base.join("dir/sub/keep.txt").exists());
+        assert!(base.exists());
+
+        assert!(stage_tombstone(&db, "r1", "/tracked.txt").unwrap(), "tracked rows are still staged");
+        assert_eq!(db.get_file("r1", "/tracked.txt").unwrap().unwrap().sync_status, "pending_incoming_delete");
+        drop(tmp);
     }
 
     #[test]
