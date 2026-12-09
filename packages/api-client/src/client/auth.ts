@@ -37,7 +37,7 @@ export function makeAuthApi(http: HttpClient) {
       http.request<Me>('GET', '/auth/me'),
 
     changePassword: (currentPassword: string, newPassword: string) =>
-      http.request<void>('PUT', '/auth/password', {
+      http.request<TokenResponse>('PUT', '/auth/password', {
         body: { current_password: currentPassword, new_password: newPassword },
       }),
 
@@ -133,8 +133,10 @@ export function makeAuthApi(http: HttpClient) {
     setTrashView: (view: 'list' | 'tree') =>
       http.request<void>('PUT', '/auth/preferences/trash-view', { body: { view } }),
 
-    setUsername: (username: string) =>
-      http.request<void>('PUT', '/auth/profile/username', { body: { username } }),
+    setUsername: (username: string, currentPassword: string) =>
+      http.request<void>('PUT', '/auth/profile/username', {
+        body: { username, current_password: currentPassword },
+      }),
 
     requestEmailChange: (newEmail: string, currentPassword: string) =>
       http.request<void>('POST', '/auth/profile/email-change', {

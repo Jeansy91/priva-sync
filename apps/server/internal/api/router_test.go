@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"privasync/server/internal/api"
 	"privasync/server/internal/assembler"
 	"privasync/server/internal/audit"
+	"privasync/server/internal/auth"
 	"privasync/server/internal/bootstrap"
 	"privasync/server/internal/bus"
 	"privasync/server/internal/config"
@@ -231,4 +233,81 @@ func TestRouter_TwoFactorEndpointIsRateLimited(t *testing.T) {
 		}
 	}
 	t.Fatalf("12 requests all got through (last status %d), want 429 — /auth/2fa is unmetered", lastCode)
+}
+
+// Fix #9: an unauthenticated caller must not be able to make the server buffer
+// an arbitrarily large login body.
+func TestRouter_OversizedAuthBodyIs413(t *testing.T) {
+	h := newTestRouter(t)
+	body := `{"username":"` + strings.Repeat("a", 128<<10) + `","password":"x"}`
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	r.RemoteAddr = "203.0.113.50:40000"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status %d, want 413, body=%s", w.Code, w.Body.String())
+	}
+}
+
+// Fix #6 through the real router: a still-valid access token stops working the
+// moment its account is deactivated.
+func TestRouter_DeactivatedUsersAccessTokenIsRejected(t *testing.T) {
+	h := newTestRouter(t)
+	pool := getPool(t)
+	users := repository.NewUserRepository(pool, storage.NewService(t.TempDir()))
+	name := "rt_" + strings.ReplaceAll(time.Now().Format("150405.000000"), ".", "")
+	u, err := users.Create(context.Background(), name, name+"@t.local", "x", "user")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, u.ID) })
+
+	tok, err := auth.IssueAccessToken("router-test-secret-at-least-32-bytes-long", time.Hour, u.ID, u.Role, u.TokenVersion)
+	if err != nil {
+		t.Fatalf("issue token: %v", err)
+	}
+	get := func() int {
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	if code := get(); code != http.StatusOK {
+		t.Fatalf("active user: status %d, want 200", code)
+	}
+	if err := users.SetActive(context.Background(), u.ID, false); err != nil {
+		t.Fatalf("deactivate: %v", err)
+	}
+	if code := get(); code != http.StatusUnauthorized {
+		t.Fatalf("deactivated user: status %d, want 401", code)
+	}
+}
+
+// The anonymous share endpoints are metered per IP: a normal page view stays
+// far below the limit, a scraper or ZIP hammer runs into it.
+func TestRouter_PublicShareEndpointsAreRateLimited(t *testing.T) {
+	h := newTestRouter(t)
+
+	for i, suffix := range []string{"", "/entries", "/download"} {
+		// One bucket per client address, shared by the three routes: a fresh
+		// address per route keeps them independent.
+		addr := "203.0.113." + strconv.Itoa(60+i) + ":40000"
+		sent, limited := 0, false
+		for sent < 200 && !limited {
+			r := httptest.NewRequest(http.MethodGet, "/api/v1/public/shares/does-not-exist"+suffix, nil)
+			r.RemoteAddr = addr
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			sent++
+			limited = w.Code == http.StatusTooManyRequests
+		}
+		if !limited {
+			t.Fatalf("/public/shares/{token}%s: %d requests from one address were never limited", suffix, sent)
+		}
+		if sent < 20 {
+			t.Fatalf("/public/shares/{token}%s: limited after only %d requests, a normal page view must fit", suffix, sent)
+		}
+	}
 }

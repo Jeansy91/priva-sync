@@ -63,8 +63,9 @@ describe('SettingsPage — Benutzername ändern', () => {
     await u.clear(input)
     await u.type(input, 'bob')
     await u.click(getByRole('button', { name: 'Speichern' }))
+    await confirmReauth(u)
 
-    await vi.waitFor(() => expect(setUsername).toHaveBeenCalledWith('bob'))
+    await vi.waitFor(() => expect(setUsername).toHaveBeenCalledWith('bob', 'secret-pw'))
     await vi.waitFor(() => expect(useAuthStore.getState().user?.username).toBe('bob'))
   })
 
@@ -79,7 +80,38 @@ describe('SettingsPage — Benutzername ändern', () => {
     await u.clear(input)
     await u.type(input, 'taken_name')
     await u.click(getByRole('button', { name: 'Speichern' }))
+    await confirmReauth(u)
     expect(await findByText('Benutzername bereits vergeben')).toBeInTheDocument()
+  })
+
+  it('verlangt das aktuelle Passwort und zeigt ein falsches Passwort lokalisiert an', async () => {
+    vi.spyOn(apiClient.auth, 'setUsername').mockRejectedValue(
+      new ApiRequestError(401, { error: 'wrong', code: 'CURRENT_PASSWORD_WRONG' })
+    )
+    const u = userEvent.setup()
+    const { findByRole, getByRole, findByText } = renderWithI18n(<SettingsPage />, { lang: 'de' })
+    await u.click(await findByRole('button', { name: 'Benutzernamen ändern' }))
+    const input = getByRole('textbox', { name: 'Benutzername' })
+    await u.clear(input)
+    await u.type(input, 'carol')
+    await u.click(getByRole('button', { name: 'Speichern' }))
+    await confirmReauth(u, 'falsch')
+    expect(await findByText('Aktuelles Passwort ist falsch.')).toBeInTheDocument()
+  })
+
+  it('zeigt eine Meldung bei ungültigem Benutzernamen (USERNAME_INVALID)', async () => {
+    vi.spyOn(apiClient.auth, 'setUsername').mockRejectedValue(
+      new ApiRequestError(400, { error: 'invalid', code: 'USERNAME_INVALID' })
+    )
+    const u = userEvent.setup()
+    const { findByRole, getByRole, findByText } = renderWithI18n(<SettingsPage />, { lang: 'de' })
+    await u.click(await findByRole('button', { name: 'Benutzernamen ändern' }))
+    const input = getByRole('textbox', { name: 'Benutzername' })
+    await u.clear(input)
+    await u.type(input, 'a b')
+    await u.click(getByRole('button', { name: 'Speichern' }))
+    await confirmReauth(u)
+    expect(await findByText(/3–64 Zeichen/)).toBeInTheDocument()
   })
 })
 

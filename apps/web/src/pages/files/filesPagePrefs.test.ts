@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import type { SharedMount } from '@privasync/api-client'
-import { nextMountSelection } from './filesPagePrefs'
+import { nextMountSelection, mountFileRowPath, buildMountSelection } from './filesPagePrefs'
 import type { DetailSelection } from './FileDetailPanel'
 
 function mount(over: Partial<SharedMount> = {}): SharedMount {
@@ -64,5 +64,21 @@ describe('nextMountSelection', () => {
     const next = nextMountSelection(loaded, mount({ id: 'm-1', can_write: true }))
     expect(next.mount?.can_write).toBe(true)
     if (next.kind === 'dir') expect(next.itemCount).toBe(42)
+  })
+})
+
+describe('mountFileRowPath', () => {
+  it('benennt die Zeile nach dem Mount, wenn der Server nur "/" meldet', () => {
+    expect(mountFileRowPath(mount({ is_file: true, name: 'report.pdf', path: '/' }))).toBe('/report.pdf')
+  })
+
+  it('behaelt den absoluten Pfad eines aelteren Servers', () => {
+    expect(mountFileRowPath(mount({ is_file: true, name: 'report.pdf', path: '/Docs/report.pdf' }))).toBe('/Docs/report.pdf')
+  })
+
+  it('liefert fuer die Detail-Auswahl eines Datei-Mounts einen Namen statt "/"', () => {
+    const sel = buildMountSelection(mount({ is_file: true, name: 'report.pdf', path: '/' }))
+    expect(sel.kind).toBe('file')
+    if (sel.kind === 'file') expect(sel.file.path).toBe('/report.pdf')
   })
 })

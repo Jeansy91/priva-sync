@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -29,8 +30,29 @@ type DeltaHandler struct {
 	syncRoots   *repository.SyncRootRepository
 	storage     *storage.Service
 	coordinator syncpkg.Coordinator
+	quota       *quota.Service
 	maxBytes    int64 // upper bound for a reconstructed file
+
+	// maxBody bounds the JSON plan. Literal data rides inside it, so this is
+	// also the ceiling for the literal payload of one apply call.
+	maxBody int64
+	maxOps  int
+
+	mu     sync.Mutex
+	active map[uuid.UUID]int // in-flight applies per user
 }
+
+const (
+	// deltaMaxBodyBytes caps a delta-apply body. The desktop client limits its
+	// literal payload to 10 MiB (~14 MiB base64) and coalesces copy ops, so
+	// real plans are far below this; anything bigger falls back to a chunked
+	// upload on the client.
+	deltaMaxBodyBytes = 64 << 20
+	// deltaMaxOps caps the number of ops in one plan.
+	deltaMaxOps = 100_000
+	// deltaMaxConcurrentPerUser bounds simultaneous reconstructions per user.
+	deltaMaxConcurrentPerUser = 2
+)
 
 func NewDeltaHandler(
 	files *repository.FileRepository,
@@ -38,8 +60,58 @@ func NewDeltaHandler(
 	stor *storage.Service,
 	coord syncpkg.Coordinator,
 	maxUploadMB int64,
+	q *quota.Service,
 ) *DeltaHandler {
-	return &DeltaHandler{files: files, syncRoots: syncRoots, storage: stor, coordinator: coord, maxBytes: maxUploadMB * 1024 * 1024}
+	return &DeltaHandler{
+		files: files, syncRoots: syncRoots, storage: stor, coordinator: coord, quota: q,
+		maxBytes: maxUploadMB * 1024 * 1024,
+		maxBody:  deltaMaxBodyBytes, maxOps: deltaMaxOps,
+		active: make(map[uuid.UUID]int),
+	}
+}
+
+// acquire reserves one reconstruction slot for the user; false means the
+// per-user limit is reached.
+func (h *DeltaHandler) acquire(userID uuid.UUID) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.active[userID] >= deltaMaxConcurrentPerUser {
+		return false
+	}
+	h.active[userID]++
+	return true
+}
+
+func (h *DeltaHandler) release(userID uuid.UUID) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.active[userID] <= 1 {
+		delete(h.active, userID)
+		return
+	}
+	h.active[userID]--
+}
+
+// plannedSize returns the size the plan would produce, or ok=false when a
+// range is negative or the sum exceeds limit (overflow-safe).
+func plannedSize(ops []delta.Op, limit int64) (total int64, ok bool) {
+	for _, op := range ops {
+		var n int64
+		switch o := op.(type) {
+		case delta.Copy:
+			if o.Length < 0 || o.SrcOffset < 0 {
+				return 0, false
+			}
+			n = o.Length
+		case delta.Data:
+			n = int64(len(o.Bytes))
+		}
+		if n > limit-total {
+			return 0, false
+		}
+		total += n
+	}
+	return total, true
 }
 
 // GET /api/v1/sync-roots/{rootID}/files/delta?path=/foo.bin
@@ -176,11 +248,30 @@ func (h *DeltaHandler) DeltaApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !h.acquire(claims.UserID) {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusTooManyRequests, ErrDeltaBusy, "too many concurrent delta requests")
+		return
+	}
+	defer h.release(claims.UserID)
+
 	var req deltaApplyRequest
-	// Literal data is base64 (4/3 overhead); leave headroom for the JSON envelope.
-	r.Body = http.MaxBytesReader(w, r.Body, h.maxBytes*2+(1<<20))
+	bodyLimit := h.maxBody
+	if lim := h.maxBytes*2 + (1 << 20); lim < bodyLimit {
+		bodyLimit = lim
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, bodyLimit)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeError(w, http.StatusRequestEntityTooLarge, ErrDeltaTooLarge, "delta plan too large")
+			return
+		}
 		writeError(w, http.StatusBadRequest, ErrInvalidBody, "invalid request body")
+		return
+	}
+	if len(req.Ops) > h.maxOps {
+		writeError(w, http.StatusUnprocessableEntity, ErrDeltaTooLarge, "too many delta ops")
 		return
 	}
 	cleanPath, err := sanitizePath(req.Path)
@@ -210,6 +301,28 @@ func (h *DeltaHandler) DeltaApply(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
+	}
+
+	// Size the result before any byte is rebuilt: it must fit the upload
+	// maximum and, net of the version it replaces, the user's quota headroom.
+	target, ok := plannedSize(ops, h.maxBytes)
+	if !ok {
+		writeError(w, http.StatusUnprocessableEntity, ErrDeltaFailed, "reconstruction failed")
+		return
+	}
+	if h.quota != nil {
+		add := target - base.Size
+		if add < 0 {
+			add = 0
+		}
+		if err := h.quota.CheckHeadroom(r.Context(), claims.UserID, add); err != nil {
+			if errors.Is(err, quota.ErrExceeded) {
+				writeError(w, http.StatusInsufficientStorage, ErrQuotaExceeded, "storage quota exceeded")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+			return
+		}
 	}
 
 	oldFile, err := h.storage.Open(claims.UserID, root.ID.String(), cleanPath)

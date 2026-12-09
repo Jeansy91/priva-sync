@@ -61,6 +61,74 @@ const POLL_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// the UI is waiting on it.
 const POLL_GRACE: Duration = Duration::from_secs(2);
 
+/// Config key of the highest client version this installation has ever run or
+/// installed. Updates never go below it (downgrade protection).
+const MIN_VERSION_KEY: &str = "min_client_version";
+
+/// Base of every client release asset URL. Must equal
+/// `clientrelease.RepoURL + "/releases/download/v"` in
+/// `apps/server/internal/clientrelease/clientrelease.go` (a constant there as
+/// well, ADR-0088): the update feed comes from the server, but the bytes may
+/// only come from this repository's release for exactly the announced version.
+const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/Jeansy91/priva-sync/releases/download/v";
+
+fn parse_version(v: &str) -> Result<semver::Version, String> {
+    semver::Version::parse(v.trim().trim_start_matches('v'))
+        .map_err(|e| format!("invalid version '{v}': {e}"))
+}
+
+/// Decide whether an update announced by the server may be downloaded and
+/// installed. All of these must hold:
+/// - the announced version is strictly greater than the running version and
+///   than the persisted minimum (`stored_min`, the highest version ever seen),
+/// - the download URL starts exactly with
+///   `https://github.com/Jeansy91/priva-sync/releases/download/v<version>/`
+///   followed by a plain asset name (no path separators, query, fragment or
+///   percent escapes).
+///
+/// The updater signature check stays on top of this: a genuine signature on an
+/// old release is exactly what this guards against.
+fn vet_update(current: &str, stored_min: Option<&str>, version: &str, url: &str) -> Result<(), String> {
+    let announced = parse_version(version)?;
+    let mut floor = parse_version(current)?;
+    if let Some(stored) = stored_min.and_then(|s| parse_version(s).ok()) {
+        if stored > floor {
+            floor = stored;
+        }
+    }
+    if announced <= floor {
+        return Err(format!("update {announced} is not newer than {floor}; refusing"));
+    }
+
+    let prefix = format!("{RELEASE_DOWNLOAD_BASE}{}/", version.trim().trim_start_matches('v'));
+    let Some(asset) = url.strip_prefix(&prefix) else {
+        return Err("update download URL is outside the release of the announced version".into());
+    };
+    if asset.is_empty()
+        || asset == "."
+        || asset == ".."
+        || asset.contains(['/', '\\', '?', '#', '%'])
+    {
+        return Err("update download URL is not a plain release asset".into());
+    }
+    Ok(())
+}
+
+/// Raise the persisted minimum version to at least `version`.
+fn raise_min_version(db: &LocalDb, version: &str) {
+    let Ok(new) = parse_version(version) else { return };
+    let stored = db.config_get(MIN_VERSION_KEY).ok().flatten().and_then(|s| parse_version(&s).ok());
+    if stored.is_none_or(|s| new > s) {
+        let _ = db.config_set(MIN_VERSION_KEY, &new.to_string());
+    }
+}
+
+/// Whether `typed` addresses the server this client is already paired with.
+fn is_paired_server(typed: &str, persisted: Option<&str>) -> bool {
+    let persisted = persisted.map(crate::public_url::normalize_public_url).unwrap_or_default();
+    !persisted.is_empty() && crate::public_url::normalize_public_url(typed) == persisted
+}
+
 /// Build an `Updater` whose endpoint is derived from the server the client is
 /// currently paired with. `override_url` takes priority (used while the user
 /// is still typing the server URL on the login screen, before anything is
@@ -116,7 +184,17 @@ async fn fetch_update(app: &AppHandle, server_url: Option<String>) -> Result<Opt
     let Some(updater) = build_updater(app, server_url)? else {
         return Ok(None);
     };
-    updater.check().await.map_err(|e| e.to_string())
+    let db = app.state::<Arc<LocalDb>>();
+    let current = app.package_info().version.to_string();
+    // The running version is by definition one we have been on.
+    raise_min_version(&db, &current);
+    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let stored = db.config_get(MIN_VERSION_KEY).ok().flatten();
+    vet_update(&current, stored.as_deref(), &update.version, update.download_url.as_str())
+        .inspect_err(|e| tracing::warn!(error = %e, "rejected update announced by server"))?;
+    Ok(Some(update))
 }
 
 /// Record a found update: fill the shared tracker, optionally fire the
@@ -195,6 +273,7 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
         .ok_or_else(|| "no update available".to_string())?;
 
     install(&update).await?;
+    raise_min_version(&app.state::<Arc<LocalDb>>(), &update.version);
 
     app.restart();
 }
@@ -304,6 +383,14 @@ pub fn start_auto_update(app: AppHandle, server_url: Option<String>) -> oneshot:
 /// frontend follows the run through the `update_stage` event.
 #[tauri::command]
 pub fn start_auto_update_for(app: AppHandle, server_url: String) {
+    // Only the server this client is already paired with may trigger a silent
+    // install. A URL that is merely being typed on the login screen belongs to
+    // an unverified (possibly hostile) server and must not.
+    let persisted = app.state::<Arc<LocalDb>>().config_get("server_url").ok().flatten();
+    if !is_paired_server(&server_url, persisted.as_deref()) {
+        tracing::debug!("auto-update skipped: server is not the paired one");
+        return;
+    }
     // The receiver only matters to startup, which waits on the run.
     drop(start_auto_update(app, Some(server_url)));
 }
@@ -395,6 +482,7 @@ async fn auto_update_on_start(app: &AppHandle, server_url: Option<String>) {
 
     match install_with_progress(app, &update, &info.version).await {
         Ok(()) => {
+            raise_min_version(&app.state::<Arc<LocalDb>>(), &info.version);
             tracing::info!(version = %info.version, "auto-update installed, restarting");
             app.restart();
         }
@@ -419,6 +507,66 @@ mod tests {
     #[test]
     fn new_version_notifies_again() {
         assert!(should_notify(&Some("1.2.0".to_string()), "1.3.0"));
+    }
+
+    const BASE: &str = "https://github.com/Jeansy91/priva-sync/releases/download";
+
+    #[test]
+    fn update_vetting_accepts_newer_version_from_the_fixed_release_url() {
+        let url = format!("{BASE}/v1.3.0/privasync-linux-x86_64.AppImage");
+        assert!(vet_update("1.2.0", None, "1.3.0", &url).is_ok());
+        assert!(vet_update("1.2.0", None, "v1.3.0", &url).is_ok());
+    }
+
+    #[test]
+    fn update_vetting_rejects_downgrade_and_same_version() {
+        let old = format!("{BASE}/v1.0.0/a.exe");
+        assert!(vet_update("1.2.0", None, "1.0.0", &old).is_err(), "downgrade");
+        let same = format!("{BASE}/v1.2.0/a.exe");
+        assert!(vet_update("1.2.0", None, "1.2.0", &same).is_err(), "same version");
+        // Pre-release of the running version is older than it.
+        let pre = format!("{BASE}/v1.2.0-rc.1/a.exe");
+        assert!(vet_update("1.2.0", None, "1.2.0-rc.1", &pre).is_err(), "pre-release");
+    }
+
+    // The persisted minimum outlives the running binary: after a manual
+    // reinstall of an older build, the floor is still the highest version seen.
+    #[test]
+    fn update_vetting_honours_persisted_minimum_version() {
+        let url = format!("{BASE}/v1.4.0/a.exe");
+        assert!(vet_update("1.0.0", Some("1.5.0"), "1.4.0", &url).is_err());
+        assert!(vet_update("1.0.0", Some("1.3.0"), "1.4.0", &url).is_ok());
+        assert!(vet_update("1.0.0", Some("garbage"), "1.4.0", &url).is_ok());
+    }
+
+    #[test]
+    fn update_vetting_rejects_urls_outside_the_release_of_that_version() {
+        for url in [
+            // old release, announced as new
+            format!("{BASE}/v1.0.0/a.exe"),
+            "https://evil.example/priva-sync/releases/download/v9.0.0/a.exe".to_string(),
+            "https://github.com/Jeansy91/priva-sync-evil/releases/download/v9.0.0/a.exe".to_string(),
+            "https://github.com/other/priva-sync/releases/download/v9.0.0/a.exe".to_string(),
+            "http://github.com/Jeansy91/priva-sync/releases/download/v9.0.0/a.exe".to_string(),
+            "https://github.com.evil.example/Jeansy91/priva-sync/releases/download/v9.0.0/a.exe".to_string(),
+            "https://github.com@evil.example/Jeansy91/priva-sync/releases/download/v9.0.0/a.exe".to_string(),
+            format!("{BASE}/v9.0.01/a.exe"),
+            format!("{BASE}/v9.0.0/../v1.0.0/a.exe"),
+            format!("{BASE}/v9.0.0/a.exe?x=1"),
+            format!("{BASE}/v9.0.0/%2e%2e"),
+            format!("{BASE}/v9.0.0/"),
+        ] {
+            assert!(vet_update("1.2.0", None, "9.0.0", &url).is_err(), "must reject: {url}");
+        }
+    }
+
+    #[test]
+    fn auto_update_for_is_limited_to_the_paired_server() {
+        assert!(is_paired_server("https://sync.example.org/", Some("https://sync.example.org")));
+        assert!(is_paired_server("sync.example.org", Some("https://sync.example.org/")));
+        assert!(!is_paired_server("https://evil.example", Some("https://sync.example.org")));
+        assert!(!is_paired_server("https://sync.example.org", None));
+        assert!(!is_paired_server("https://sync.example.org", Some("")));
     }
 
     #[test]

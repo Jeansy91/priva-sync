@@ -16,6 +16,7 @@ import (
 	"privasync/server/internal/model"
 	"privasync/server/internal/outbox"
 	sseevents "privasync/server/internal/sse/events"
+	"privasync/server/internal/storage"
 )
 
 // UploadCmd describes one file upload after the bytes have been assembled
@@ -73,6 +74,12 @@ type UploadResult struct {
 // cmd.StagingPath inside the user's sync-root directory (the chunk-assembly
 // adapter placed them there).
 func (c *Impl) UploadFile(ctx context.Context, cmd UploadCmd) (UploadResult, error) {
+	// Central path rules (length, depth, reserved storage names) hold for every
+	// adapter -- REST, WebDAV and the assembler all arrive here.
+	if err := storage.ValidateUserPath(cmd.Path); err != nil {
+		return UploadResult{}, err
+	}
+
 	// Phase 1 — Authorize.
 	root, err := c.syncRoots.GetSyncRoot(ctx, cmd.SyncRootID, cmd.UserID)
 	if err != nil {

@@ -69,8 +69,6 @@ type userMeta struct {
 	Username          string  `json:"username"`
 	Email             string  `json:"email"`
 	PasswordHash      string  `json:"password_hash"`
-	TOTPSecret        *string `json:"totp_secret"`
-	TOTPEnabled       bool    `json:"totp_enabled"`
 	Role              string  `json:"role"`
 	QuotaBytes        int64   `json:"quota_bytes"`
 	IsActive          bool    `json:"is_active"`
@@ -108,9 +106,9 @@ func RecoverUsers(ctx context.Context, pool *pgxpool.Pool, dataPath string) (int
 				 avatar_path, preferred_language, show_file_tree,
 				 show_file_checkboxes, trash_view,
 				 created_at, updated_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$16)
+			VALUES ($1,$2,$3,$4,NULL,FALSE,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14)
 			ON CONFLICT (id) DO NOTHING
-		`, m.ID, m.Username, m.Email, m.PasswordHash, m.TOTPSecret, m.TOTPEnabled,
+		`, m.ID, m.Username, m.Email, m.PasswordHash,
 			m.Role, m.QuotaBytes, m.IsActive, m.EmailNotify,
 			m.AvatarPath, lang, m.ShowFileTree, m.ShowFileCheckboxes, trashView, createdAt)
 		if err != nil {
@@ -159,17 +157,53 @@ func RecoverSyncRoots(ctx context.Context, pool *pgxpool.Pool, dataPath string) 
 // ─── Shares ───────────────────────────────────────────────────────────────────
 
 type shareMeta struct {
-	ID           string  `json:"id"`
-	UserID       string  `json:"user_id"`
-	SyncRootID   *string `json:"sync_root_id"`
-	TargetUserID *string `json:"target_user_id"`
-	Path         string  `json:"path"`
-	ShareType    string  `json:"share_type"`
-	Token        *string `json:"token"`
-	PasswordHash *string `json:"password_hash"`
-	ExpiresAt    *string `json:"expires_at"`
-	CanWrite     bool    `json:"can_write"`
-	CreatedAt    string  `json:"created_at"`
+	Version        int     `json:"version"`
+	ID             string  `json:"id"`
+	UserID         string  `json:"user_id"`
+	SyncRootID     *string `json:"sync_root_id"`
+	TargetUserID   *string `json:"target_user_id"`
+	Path           string  `json:"path"`
+	ShareType      string  `json:"share_type"`
+	Token          *string `json:"token"` // legacy single token, snapshots before version 2
+	ReadToken      *string `json:"read_token"`
+	WriteToken     *string `json:"write_token"`
+	PasswordHash   *string `json:"password_hash"`
+	ExpiresAt      *string `json:"expires_at"`
+	ReadExpiresAt  *string `json:"read_expires_at"`
+	WriteExpiresAt *string `json:"write_expires_at"`
+	CanWrite       bool    `json:"can_write"`
+	CreatedAt      string  `json:"created_at"`
+}
+
+func parseOptionalTime(v *string) *time.Time {
+	if v == nil {
+		return nil
+	}
+	t, err := time.Parse(time.RFC3339, *v)
+	if err != nil {
+		return nil
+	}
+	return &t
+}
+
+// linkTokens resolves a snapshot's credentials. A version-2 snapshot lists the
+// read and write token exactly as they were, so a link that was revoked is
+// absent and stays revoked -- the legacy `token` it may still carry is ignored.
+// Only snapshots from before the dual links have nothing else to go on: their
+// single token becomes the read link, and the write link too when the share
+// was writable, which is what migration 026 did for live rows.
+func linkTokens(m shareMeta) (read, write *string) {
+	if m.Version >= storage.ShareMetaVersion {
+		return m.ReadToken, m.WriteToken
+	}
+	read, write = m.ReadToken, m.WriteToken
+	if read == nil && write == nil && m.Token != nil {
+		read = m.Token
+		if m.CanWrite && m.ShareType == "public" {
+			write = m.Token
+		}
+	}
+	return read, write
 }
 
 func RecoverShares(ctx context.Context, pool *pgxpool.Pool, dataPath string) (int, error) {
@@ -182,19 +216,20 @@ func RecoverShares(ctx context.Context, pool *pgxpool.Pool, dataPath string) (in
 	inserted := 0
 	for _, m := range entries {
 		createdAt, _ := time.Parse(time.RFC3339, m.CreatedAt)
-		var expiresAt *time.Time
-		if m.ExpiresAt != nil {
-			t, _ := time.Parse(time.RFC3339, *m.ExpiresAt)
-			expiresAt = &t
-		}
+		readTok, writeTok := linkTokens(m)
+		// The legacy `token` column is deliberately left empty: it is not a
+		// credential any more and must not be revived from a snapshot.
 		tag, err := pool.Exec(ctx, `
 			INSERT INTO shares
 				(id, user_id, sync_root_id, target_user_id, path, share_type,
-				 token, read_token, password_hash, expires_at, can_write, created_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$10,$11)
+				 read_token, write_token, password_hash, expires_at,
+				 read_expires_at, write_expires_at, can_write, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 			ON CONFLICT (id) DO NOTHING
 		`, m.ID, m.UserID, m.SyncRootID, m.TargetUserID, m.Path, m.ShareType,
-			m.Token, m.PasswordHash, expiresAt, m.CanWrite, createdAt)
+			readTok, writeTok, m.PasswordHash, parseOptionalTime(m.ExpiresAt),
+			parseOptionalTime(m.ReadExpiresAt), parseOptionalTime(m.WriteExpiresAt),
+			m.CanWrite, createdAt)
 		if err != nil {
 			slog.Warn("share insert failed", "id", m.ID, "error", err)
 			continue

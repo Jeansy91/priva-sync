@@ -2,7 +2,6 @@ package handler
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
 	"errors"
 	"image"
@@ -47,12 +46,12 @@ func decodeHEIC(s storageReader, userID uuid.UUID, rootID, filePath string) (ima
 	defer cancel()
 	//#nosec G702 -- args are server-generated os.CreateTemp paths, never user input
 	cmd := exec.CommandContext(ctx, bin, "-q", "85", srcTmp.Name(), outPath)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := &capWriter{max: thumbMaxStderr}
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		return nil, errors.New("heif-convert: " + stderr.String())
 	}
-	data, err := os.ReadFile(outPath)
+	data, err := readFileCapped(outPath, thumbMaxToolOutput)
 	if err != nil {
 		return nil, err
 	}
@@ -125,8 +124,10 @@ func firstRarImage(path string) (image.Image, error) {
 	defer cancel()
 	//#nosec G702 -- `path` is a server-generated os.CreateTemp name, not user input
 	list := exec.CommandContext(ctx, bin, "-tf", path)
-	var listOut bytes.Buffer
-	list.Stdout = &listOut
+	// The listing is capped: an archive with millions of entries must not be
+	// able to fill memory through bsdtar's stdout.
+	listOut := &capWriter{max: thumbMaxListing}
+	list.Stdout = listOut
 	if err := list.Run(); err != nil {
 		return nil, err
 	}
@@ -147,9 +148,11 @@ func firstRarImage(path string) (image.Image, error) {
 	// option flag; names[0] is attacker-controlled (from the uploaded archive).
 	//#nosec G702 -- entry name is guarded by the `--` option terminator; no shell, exec.Command with a fixed binary
 	extract := exec.CommandContext(ctx, bin, "-xOf", path, "--", names[0])
-	var out, stderr bytes.Buffer
-	extract.Stdout = &out
-	extract.Stderr = &stderr
+	// Same per-entry limit as the CBZ path.
+	out := &capWriter{max: thumbMaxEntryBytes}
+	stderr := &capWriter{max: thumbMaxStderr}
+	extract.Stdout = out
+	extract.Stderr = stderr
 	if err := extract.Run(); err != nil {
 		return nil, errors.New("bsdtar: " + stderr.String())
 	}

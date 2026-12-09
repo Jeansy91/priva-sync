@@ -113,13 +113,40 @@ func (h *ShareHandler) DeletePublicLink(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
-	if _, err := h.shares.ClearPublicToken(r.Context(), share.ID, claims.UserID, kind); err != nil {
+	remaining, err := h.shares.ClearPublicToken(r.Context(), share.ID, claims.UserID, kind)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
 	_ = h.audits.Log(r.Context(), audit.FromRequest(r, &claims.UserID, audit.EventShareDeleted, map[string]any{
 		"share_id": share.ID, "share_type": "public", "kind": kind,
 	}))
-	syncpkg.PublishEphemeral(h.hub, claims.UserID, sseevents.ShareRevoked{ShareID: share.ID})
-	w.WriteHeader(http.StatusNoContent)
+	if remaining == nil {
+		syncpkg.PublishEphemeral(h.hub, claims.UserID, sseevents.ShareRevoked{ShareID: share.ID})
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	// The other link stays. A migrated link used one URL for both kinds, so the
+	// survivor may have been handed a new token; in that case echo the share as
+	// it is now (and tell the owner's other sessions). Otherwise nothing changed
+	// for the caller and the plain 204 of the older clients still holds.
+	untouched := sameString(remaining.WriteToken, share.WriteToken)
+	if kind == "write" {
+		untouched = sameString(remaining.ReadToken, share.ReadToken)
+	}
+	if untouched {
+		syncpkg.PublishEphemeral(h.hub, claims.UserID, sseevents.ShareRevoked{ShareID: share.ID})
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	resp := toShareResponse(remaining)
+	syncpkg.PublishEphemeral(h.hub, claims.UserID, sseevents.ShareUpdated{Share: shareResponseToRef(resp)})
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func sameString(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }

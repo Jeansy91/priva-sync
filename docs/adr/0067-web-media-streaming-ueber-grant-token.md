@@ -37,8 +37,11 @@ Umbau mitgelöst wird.
    erneuert den Token im Hintergrund bei ~70–80 % der Laufzeit, merkt sich
    `currentTime` + Play-Zustand und tauscht `src` ohne hörbaren/sichtbaren
    Abriss; ein reaktiver Fang von 401/404 bleibt als Fallback. Begründung: der
-   Grant ist ein vom App-JWT unabhängiges Bearer-Äquivalent — Logout,
-   Share-Widerruf oder Passwortänderung invalidieren ihn nicht. Eine TTL über
+   Grant ist ein vom App-JWT unabhängiges Bearer-Äquivalent — Logout oder
+   Passwortänderung invalidieren ihn nicht. (Ein über einen Shared Mount
+   geminteter Grant trägt Grant-ID und Empfänger und löst die Freigabe bei
+   jedem Abruf neu auf; Share-Widerruf, Ablauf oder ein deaktivierter Geber
+   beenden ihn sofort.) Eine TTL über
    Stunden hieße, dieses Äquivalent für die gesamte Spieldauer eines Films im
    DOM/Devtools/Browser-Verlauf liegen zu lassen. Kurze TTL + Renewal hält das
    Fenster klein, ohne Wiedergabe bei langen Medien abreißen zu lassen.

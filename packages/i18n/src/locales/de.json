@@ -99,6 +99,7 @@
       "editUsername": "Benutzernamen ändern",
       "usernameRequired": "Benutzername erforderlich",
       "usernameTaken": "Benutzername bereits vergeben",
+      "usernameInvalid": "Benutzername: 3–64 Zeichen, nur Buchstaben, Ziffern sowie . _ -",
       "usernameSaved": "Benutzername aktualisiert.",
       "editEmail": "E-Mail-Adresse ändern",
       "newEmail": "Neue E-Mail-Adresse",
@@ -304,7 +305,8 @@
         "thumb_prune": "Verwaiste Thumbnails entfernen",
         "orphan_user_dirs_prune": "Verwaiste User-Datenordner löschen",
         "directory_repair": "Fehlende Ordner-Einträge nachziehen",
-        "quota_recount": "Speicherzähler neu berechnen"
+        "quota_recount": "Speicherzähler neu berechnen",
+        "login_attempts_purge": "Alte Anmeldeversuche bereinigen"
       },
       "colStatus": "Status",
       "colItems": "Verarbeitet",

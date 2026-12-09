@@ -25,19 +25,32 @@ const keepAliveInterval = 25 * time.Second
 // are a compile-time error.
 type Event = events.Payload
 
+// MaxConnsPerUser bounds the open SSE streams one user can hold. A new
+// connection beyond the limit evicts the user's oldest one (the browser's
+// EventSource reconnects on its own), so a runaway client or a deliberate
+// flood cannot exhaust file descriptors and goroutines.
+const MaxConnsPerUser = 16
+
 type client struct {
-	ch     chan Event
-	userID uuid.UUID
+	ch      chan Event
+	userID  uuid.UUID
+	seq     uint64        // connection order, lowest = oldest
+	evicted chan struct{} // closed when the hub drops this stream
 }
 
 // Hub manages SSE client subscriptions.
 type Hub struct {
-	mu      sync.RWMutex
-	clients map[uuid.UUID]map[*client]struct{}
+	mu         sync.RWMutex
+	clients    map[uuid.UUID]map[*client]struct{}
+	nextSeq    uint64
+	maxPerUser int
 }
 
 func NewHub() *Hub {
-	return &Hub{clients: make(map[uuid.UUID]map[*client]struct{})}
+	return &Hub{
+		clients:    make(map[uuid.UUID]map[*client]struct{}),
+		maxPerUser: MaxConnsPerUser,
+	}
 }
 
 // Subscribe registers the response writer as an SSE stream for userID.
@@ -54,7 +67,7 @@ func (h *Hub) Subscribe(w http.ResponseWriter, r *http.Request, userID uuid.UUID
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no") // nginx passthrough
 
-	c := &client{ch: make(chan Event, 16), userID: userID}
+	c := &client{ch: make(chan Event, 16), userID: userID, evicted: make(chan struct{})}
 	h.add(c)
 	defer h.remove(c)
 
@@ -68,6 +81,8 @@ func (h *Hub) Subscribe(w http.ResponseWriter, r *http.Request, userID uuid.UUID
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-c.evicted:
 			return
 		case ev := <-c.ch:
 			data, err := marshalEnvelope(ev)
@@ -102,6 +117,19 @@ func (h *Hub) add(c *client) {
 	defer h.mu.Unlock()
 	if h.clients[c.userID] == nil {
 		h.clients[c.userID] = make(map[*client]struct{})
+	}
+	h.nextSeq++
+	c.seq = h.nextSeq
+	// Make room: drop the oldest streams until the new one fits.
+	for len(h.clients[c.userID]) >= h.maxPerUser {
+		var oldest *client
+		for o := range h.clients[c.userID] {
+			if oldest == nil || o.seq < oldest.seq {
+				oldest = o
+			}
+		}
+		delete(h.clients[c.userID], oldest)
+		close(oldest.evicted)
 	}
 	h.clients[c.userID][c] = struct{}{}
 }

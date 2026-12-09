@@ -261,15 +261,12 @@ func TestMintMountMediaStreamToken_RejectsThirdParty(t *testing.T) {
 	}
 }
 
-// TestServeMediaStream_SurvivesShareRevocationUntilTTL pins a deliberate,
-// documented trade-off (ADR-0067): the grant caches Owner/Root/Path at mint
-// time rather than re-checking the share on every Range request, so revoking
-// a share after a token was minted does not immediately invalidate it — the
-// token still works until its own short TTL expires. This is the same
-// revocation-window bound the ADR accepts, not an oversight; the test exists
-// so a future change to that behavior is a deliberate decision, not a
-// silent regression either way.
-func TestServeMediaStream_SurvivesShareRevocationUntilTTL(t *testing.T) {
+// TestServeMediaStream_StopsAfterShareRevocation: a token minted through a
+// Shared Mount carries the recipient's grant and re-resolves it on every
+// request (like callbackStillAuthorised), so revoking the share ends playback
+// at once instead of leaving the giver's file readable until the TTL runs out.
+// This replaces the earlier "survives until TTL" trade-off of ADR-0067.
+func TestServeMediaStream_StopsAfterShareRevocation(t *testing.T) {
 	env := newTestEnv(t)
 	alice := makeUser(t, env, "alice_"+uniqueSuffix())
 	bob := makeUser(t, env, "bob_"+uniqueSuffix())
@@ -303,8 +300,8 @@ func TestServeMediaStream_SurvivesShareRevocationUntilTTL(t *testing.T) {
 	sw := httptest.NewRecorder()
 	env.handler.ServeMediaStream(sw, sr)
 
-	if sw.Code != http.StatusOK {
-		t.Fatalf("serve after revocation: status %d body=%s (expected the grant to survive until TTL — see ADR-0067)", sw.Code, sw.Body.String())
+	if sw.Code != http.StatusNotFound {
+		t.Fatalf("serve after revocation: status %d body=%s, want 404", sw.Code, sw.Body.String())
 	}
 }
 

@@ -37,7 +37,7 @@ func (r *UserRepository) writeMeta(u *model.User) {
 
 const userColumns = `id, username, email, password_hash, totp_secret, totp_enabled,
 	role, quota_bytes, used_bytes, trash_bytes, quota_state,
-	is_active, email_notify, avatar_path, preferred_language, show_file_tree,
+	token_version, is_active, email_notify, avatar_path, preferred_language, show_file_tree,
 	show_file_checkboxes, trash_view, created_at, updated_at`
 
 func (r *UserRepository) findOne(ctx context.Context, query string, args ...any) (*model.User, error) {
@@ -60,7 +60,7 @@ func scanUser(row interface {
 		&u.TOTPSecret, &u.TOTPEnabled, &u.Role,
 		&u.QuotaBytes, &u.UsedBytes, &u.TrashBytes,
 		&u.QuotaState,
-		&u.IsActive, &u.EmailNotify, &u.AvatarPath, &u.PreferredLanguage,
+		&u.TokenVersion, &u.IsActive, &u.EmailNotify, &u.AvatarPath, &u.PreferredLanguage,
 		&u.ShowFileTree, &u.ShowFileCheckboxes, &u.TrashView,
 		&u.CreatedAt, &u.UpdatedAt,
 	)

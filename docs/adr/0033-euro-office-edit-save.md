@@ -31,9 +31,12 @@ einen Sonderfall dafür zu bauen.
    Schema; das zu verifizieren würde eine zweite Vertrauensbeziehung pro
    Document-Server-Implementierung einführen. Stattdessen trägt die an den
    Document-Server ausgegebene `editorConfig.callbackUrl` selbst einen von
-   PrivaSync signierten Token (`officedoc.CallbackClaims`, HS256 mit
-   `document_server.jwt_secret`) — für den Document-Server komplett opak,
-   nur von PrivaSync beim Callback-Empfang geparst.
+   PrivaSync signierten Token (`officedoc.CallbackClaims`, HS256 mit einem
+   nur dem Server bekannten Schlüssel, per HKDF aus `auth.jwt_secret`
+   abgeleitet — *nicht* mit dem geteilten `document_server.jwt_secret`) —
+   für den Document-Server komplett opak, nur von PrivaSync beim
+   Callback-Empfang geparst. Wer das geteilte Secret kennt, kann so keine
+   Callback-Tokens fälschen.
 
 3. **Callback-Token ist stateless und trägt `server_version` als
    `BaseVersion`.** Keine serverseitige Session/TTL-Buchhaltung fürs

@@ -1,0 +1,15 @@
+Security alert: new passkey registered — PrivaSync
+
+Hi {{.Username}},
+
+a new passkey was just registered on your account. It allows signing
+in without a password:
+
+  Name:        {{.PasskeyName}}
+  Time:        {{.When}}
+  IP address:  {{.IPAddress}}
+
+Wasn't you? Remove the passkey in your settings and change your
+password immediately: {{.BaseURL}}/settings
+
+— PrivaSync

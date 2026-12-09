@@ -49,6 +49,8 @@ const (
 	ErrCurrentPasswordWrong = "CURRENT_PASSWORD_WRONG"
 	ErrPasswordTooShort     = "PASSWORD_TOO_SHORT"
 	ErrPasswordTooShortNew  = "NEW_PASSWORD_TOO_SHORT"
+	ErrPasswordTooLong      = "PASSWORD_TOO_LONG"
+	ErrUsernameInvalid      = "USERNAME_INVALID"
 	ErrPasswordResetMissing = "PASSWORD_RESET_FIELDS_REQUIRED"
 	ErrTokenRequired        = "TOKEN_REQUIRED"
 	ErrTokenInvalid         = "TOKEN_INVALID_OR_EXPIRED"
@@ -131,6 +133,8 @@ const (
 	ErrDeltaNoBase    = "DELTA_NO_BASE"
 	ErrDeltaInvalidOp = "DELTA_INVALID_OP"
 	ErrDeltaFailed    = "DELTA_RECONSTRUCTION_FAILED"
+	ErrDeltaTooLarge  = "DELTA_PLAN_TOO_LARGE"
+	ErrDeltaBusy      = "DELTA_BUSY"
 
 	// Versions
 	ErrInvalidVersion = "INVALID_VERSION"

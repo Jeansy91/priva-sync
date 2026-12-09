@@ -5,6 +5,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"privasync/server/internal/storage"
 )
 
 // execer is the write half of pgx that a pool and a transaction both offer,
@@ -39,7 +41,15 @@ func dirAncestors(path string) []string {
 // The owning user comes from the sync root rather than from the caller: the
 // rows in a root belong to its owner even when a Shared-Mount recipient is
 // the one writing, and a parameter would be one more thing to pass wrongly.
+//
+// It is also the last line of defence for user-chosen paths: every creating
+// write passes through here, so over-long or over-deep paths (which would blow
+// up the ancestor list) and reserved storage names are refused before any row
+// is written. Errors are storage.ErrInvalidUserPath / storage.ErrReservedPath.
 func ensureAncestors(ctx context.Context, q execer, syncRootID uuid.UUID, path string) error {
+	if err := storage.ValidateUserPath(path); err != nil {
+		return err
+	}
 	dirs := dirAncestors(path)
 	if len(dirs) == 0 {
 		return nil

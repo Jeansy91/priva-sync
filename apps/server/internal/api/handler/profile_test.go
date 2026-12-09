@@ -27,7 +27,7 @@ func TestSetUsername_Success(t *testing.T) {
 	h, env := newAuthTestEnv(t)
 	claims := createTestUser(t, env)
 
-	body := bytes.NewBufferString(`{"username":"new_name_abc"}`)
+	body := bytes.NewBufferString(`{"username":"new_name_abc","current_password":"` + testPassword + `"}`)
 	r := reqWithClaims("PUT", "/auth/profile/username", body, claims)
 	w := httptest.NewRecorder()
 	h.SetUsername(w, r)
@@ -53,7 +53,7 @@ func TestSetUsername_Conflict(t *testing.T) {
 		t.Fatalf("find other: %v", err)
 	}
 
-	body := bytes.NewBufferString(`{"username":"` + other.Username + `"}`)
+	body := bytes.NewBufferString(`{"username":"` + other.Username + `","current_password":"` + testPassword + `"}`)
 	r := reqWithClaims("PUT", "/auth/profile/username", body, c1)
 	w := httptest.NewRecorder()
 	h.SetUsername(w, r)
@@ -97,7 +97,9 @@ func TestRequestEmailChange_Success(t *testing.T) {
 	}
 }
 
-func TestRequestEmailChange_Conflict(t *testing.T) {
+// Fix #36: an address that is already taken must not be distinguishable from a
+// free one at request time, so the answer is the same 202 and nothing is sent.
+func TestRequestEmailChange_TakenAddressIsAcceptedSilently(t *testing.T) {
 	h, env := newAuthTestEnv(t)
 	c1 := createTestUser(t, env)
 	c2 := createTestUser(t, env)
@@ -108,8 +110,15 @@ func TestRequestEmailChange_Conflict(t *testing.T) {
 	w := httptest.NewRecorder()
 	h.RequestEmailChange(w, r)
 
-	if w.Code != 409 {
-		t.Fatalf("status = %d, want 409; body=%s", w.Code, w.Body.String())
+	if w.Code != 202 {
+		t.Fatalf("status = %d, want 202; body=%s", w.Code, w.Body.String())
+	}
+	n, err := env.users.CountEmailChangeTokens(context.Background(), c1.UserID)
+	if err != nil {
+		t.Fatalf("count tokens: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("token count = %d, want 0 — no confirm mail may go to a taken address", n)
 	}
 }
 

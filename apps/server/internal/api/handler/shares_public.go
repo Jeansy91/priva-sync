@@ -290,6 +290,11 @@ func (h *ShareHandler) streamShareDirZip(
 	share *model.Share,
 	dir string,
 ) {
+	release, ok := acquireZipStream(w, "share:"+share.ID.String())
+	if !ok {
+		return
+	}
+	defer release()
 	prefix := dir
 	if !strings.HasSuffix(prefix, "/") {
 		prefix += "/"

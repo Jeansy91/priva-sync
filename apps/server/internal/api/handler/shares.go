@@ -103,7 +103,7 @@ type ShareHandler struct {
 	officeCfg      officedoc.Config
 	// unlockSecret keys the HMAC of public-share unlock cookies.
 	unlockSecret []byte
-	// unlockFails counts wrong link passwords per token.
+	// unlockFails counts link-password attempts per share.
 	unlockFails unlockLimiter
 }
 
@@ -164,6 +164,19 @@ type shareResponse struct {
 	PasswordProtected bool `json:"password_protected"`
 }
 
+// legacyTokenField fills the old single `token` field for clients that predate
+// the dual links. The stored legacy column is no longer a credential and is
+// cleared on every link change, so the value comes from the live link tokens.
+func legacyTokenField(s *model.Share) *string {
+	if s.ShareType != model.ShareTypePublic {
+		return s.Token
+	}
+	if s.ReadToken != nil {
+		return s.ReadToken
+	}
+	return s.WriteToken
+}
+
 func toShareResponse(s *model.Share) shareResponse {
 	return shareResponse{
 		ID:             s.ID,
@@ -171,7 +184,7 @@ func toShareResponse(s *model.Share) shareResponse {
 		TargetUserID:   s.TargetUserID,
 		Path:           s.Path,
 		ShareType:      string(s.ShareType),
-		Token:          s.Token,
+		Token:          legacyTokenField(s),
 		ReadToken:      s.ReadToken,
 		WriteToken:     s.WriteToken,
 		ExpiresAt:      s.ExpiresAt,

@@ -139,8 +139,9 @@ fn main() {
             let token = db.config_get("access_token")
                 .ok().flatten().unwrap_or_default();
 
-            let refresh_token = db.config_get("refresh_token")
-                .ok().flatten().unwrap_or_default();
+            // Only a token issued by this very server is ever sent to it.
+            let refresh_token = db.refresh_token_for(&server_url).unwrap_or_default();
+            let refresh_issuer = server_url.clone();
 
             let stats = Arc::new(TransferStats::default());
 
@@ -205,7 +206,7 @@ fn main() {
                         let new_token = client.access_token.clone().unwrap_or_default();
                         let _ = db_startup.config_set("access_token", &new_token);
                         if let Some(rt) = new_rt {
-                            let _ = db_startup.config_set("refresh_token", &rt);
+                            let _ = db_startup.store_refresh_token(&rt, &refresh_issuer);
                         }
                     }
                 });

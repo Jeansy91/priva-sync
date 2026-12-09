@@ -54,7 +54,7 @@ func TestSetupHandler_Status_NoSetupNeeded(t *testing.T) {
 func TestSetupHandler_Complete_AlreadyDone(t *testing.T) {
 	h := NewSetupHandler(&bootstrap.State{}, nil)
 
-	body := bytes.NewBufferString(`{"token":"x","username":"a","email":"a@t.local","password":"password123"}`)
+	body := bytes.NewBufferString(`{"token":"x","username":"a","email":"a@t.local","password":"password12345"}`)
 	r := httptest.NewRequest("POST", "/setup", body)
 	w := httptest.NewRecorder()
 	h.Complete(w, r)
@@ -120,7 +120,7 @@ func TestSetupHandler_Complete_ShortPassword(t *testing.T) {
 func TestSetupHandler_Complete_InvalidToken(t *testing.T) {
 	h, _ := setupHandlerNeedingSetup(t)
 
-	body := bytes.NewBufferString(`{"token":"definitely-wrong","username":"admin","email":"admin@t.local","password":"password123"}`)
+	body := bytes.NewBufferString(`{"token":"definitely-wrong","username":"admin","email":"admin@t.local","password":"password12345"}`)
 	r := httptest.NewRequest("POST", "/setup", body)
 	w := httptest.NewRecorder()
 	h.Complete(w, r)
@@ -158,7 +158,7 @@ func TestSetupHandler_Complete_CreatesAdminWithValidToken(t *testing.T) {
 	h := NewSetupHandler(state, env.users)
 	suffix := uuid.NewString()[:8]
 	body := bytes.NewBufferString(`{"token":"` + token + `","username":"admin_` + suffix +
-		`","email":"admin_` + suffix + `@t.local","password":"password123"}`)
+		`","email":"admin_` + suffix + `@t.local","password":"password12345"}`)
 	r := httptest.NewRequest("POST", "/setup", body)
 	w := httptest.NewRecorder()
 	h.Complete(w, r)
@@ -182,7 +182,7 @@ func TestSetupHandler_Complete_CreatesAdminWithValidToken(t *testing.T) {
 		t.Error("state still needs setup after a successful Complete")
 	}
 	// The one-shot token is consumed: a second attempt is now 404.
-	body2 := bytes.NewBufferString(`{"token":"` + token + `","username":"x","email":"x@t.local","password":"password123"}`)
+	body2 := bytes.NewBufferString(`{"token":"` + token + `","username":"x","email":"x@t.local","password":"password12345"}`)
 	r2 := httptest.NewRequest("POST", "/setup", body2)
 	w2 := httptest.NewRecorder()
 	h.Complete(w2, r2)

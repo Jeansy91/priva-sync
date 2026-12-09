@@ -1,0 +1,17 @@
+{{define "body"}}
+<h1 style="margin:0 0 16px;font-size:20px;">New passkey registered</h1>
+<p style="margin:0 0 16px;">Hi {{.Username}},</p>
+<p style="margin:0 0 16px;">a new passkey was just registered on your PrivaSync account. It allows signing in without a password:</p>
+
+<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="background:#f3f4f6;border-radius:6px;margin:16px 0;width:100%;">
+  <tr><td style="padding:12px 16px;"><strong>Name:</strong> {{.PasskeyName}}</td></tr>
+  <tr><td style="padding:0 16px 8px;"><strong>Time:</strong> {{.When}}</td></tr>
+  <tr><td style="padding:0 16px 12px;"><strong>IP address:</strong> {{.IPAddress}}</td></tr>
+</table>
+
+<p style="margin:16px 0;"><strong>Wasn't you?</strong> Remove the passkey in your settings and change your password immediately.</p>
+
+<p style="margin:24px 0;">
+  <a href="{{.BaseURL}}/settings" style="display:inline-block;background:#2563eb;color:#fff;text-decoration:none;padding:10px 20px;border-radius:6px;font-weight:600;">Open settings</a>
+</p>
+{{end}}

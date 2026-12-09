@@ -1,6 +1,6 @@
 import { useEffect, useState, lazy, Suspense } from 'react'
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
-import { apiClient, useAuthStore } from './store/auth'
+import { bootstrapSession, useAuthStore } from './store/auth'
 import { AppShell } from './components/layout/AppShell'
 import LoginPage from './pages/LoginPage'
 import DownloadPage from './pages/DownloadPage'
@@ -18,23 +18,22 @@ const PublicSharePage = lazy(() => import('./pages/PublicSharePage'))
 const AdminRoutes   = lazy(() => import('./pages/admin/AdminRoutes').then(m => ({ default: m.AdminRoutes })))
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
-  const { isAuthenticated, accessToken, setTokens, setUser, logout } = useAuthStore()
-  // Wait for the token probe before redirecting to the login page.
-  const [checking, setChecking] = useState(() => !!accessToken && !isAuthenticated)
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
+  // The access token lives in memory only (audit #33): after a reload there is
+  // none, so restore the session from the refresh cookie before deciding to
+  // redirect. Right after a login the store is already authenticated.
+  const [checking, setChecking] = useState(() => !isAuthenticated)
 
   useEffect(() => {
-    if (!accessToken || isAuthenticated) {
+    if (useAuthStore.getState().isAuthenticated) {
       setChecking(false)
       return
     }
-    apiClient.setAccessToken(accessToken)
-    apiClient.auth.me()
-      .then((user) => {
-        setUser(user)
-        setTokens(accessToken)
-      })
-      .catch(() => logout())
-      .finally(() => setChecking(false))
+    let cancelled = false
+    void bootstrapSession().finally(() => {
+      if (!cancelled) setChecking(false)
+    })
+    return () => { cancelled = true }
   }, [])
 
   if (checking) {

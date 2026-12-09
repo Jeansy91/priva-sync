@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"hash"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -15,6 +17,7 @@ import (
 	"lukechampine.com/blake3"
 
 	"privasync/server/internal/repository"
+	"privasync/server/internal/storage"
 	syncpkg "privasync/server/internal/sync"
 )
 
@@ -50,6 +53,9 @@ func (d *davFS) openForWrite(ctx context.Context, name string) (gwebdav.File, er
 	}
 
 	staging, tmp, err := d.h.stor.CreateStaging(d.userID, root.ID.String(), sub)
+	if errors.Is(err, storage.ErrReservedPath) || errors.Is(err, storage.ErrInvalidUserPath) {
+		return nil, os.ErrPermission // central path rules (reserved names, limits)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -78,11 +84,23 @@ type writeHandle struct {
 	closed  bool
 
 	tooLarge bool // upload exceeded the configured max size; never committed
+	// writeErr is the first failure writing to the staging file. x/net/webdav
+	// closes the file after a failed copy as well and only then reports the
+	// error, so Close has to know not to commit what is a truncated upload.
+	writeErr error
 }
 
-var errTooLarge = errors.New("upload exceeds maximum size")
+var (
+	errTooLarge        = errors.New("upload exceeds maximum size")
+	errIncompleteBody  = errors.New("webdav: request body incomplete")
+	errLengthMismatch  = errors.New("webdav: body length differs from Content-Length")
+	errStagingWriteErr = errors.New("webdav: writing the staging file failed")
+)
 
 func (h *writeHandle) Write(p []byte) (int, error) {
+	if h.writeErr != nil {
+		return 0, h.writeErr
+	}
 	if max := h.d.h.maxUpload; max > 0 && h.size+int64(len(p)) > max {
 		h.tooLarge = true
 		return 0, errTooLarge
@@ -92,7 +110,32 @@ func (h *writeHandle) Write(p []byte) (int, error) {
 		_, _ = h.hasher.Write(p[:n])
 		h.size += int64(n)
 	}
+	if err == nil && n < len(p) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		h.writeErr = fmt.Errorf("%w: %v", errStagingWriteErr, err)
+	}
 	return n, err
+}
+
+// verifyComplete decides whether the staged bytes are the whole upload. Any
+// failed write, a body that ended early or with an error, or a length that
+// differs from the declared Content-Length means the file is truncated or
+// corrupt and must not be committed over the previous version.
+func (h *writeHandle) verifyComplete() error {
+	if h.writeErr != nil {
+		return h.writeErr
+	}
+	if st := putStateFrom(h.ctx); st != nil {
+		if err := st.bodyError(); err != nil {
+			return fmt.Errorf("%w: %v", errIncompleteBody, err)
+		}
+		if st.declared >= 0 && h.size != st.declared {
+			return errLengthMismatch
+		}
+	}
+	return nil
 }
 
 func (h *writeHandle) Close() error {
@@ -105,6 +148,11 @@ func (h *writeHandle) Close() error {
 		_ = h.tmp.Close()
 		h.discardStaging()
 		return errTooLarge
+	}
+	if err := h.verifyComplete(); err != nil {
+		_ = h.tmp.Close()
+		h.discardStaging()
+		return err
 	}
 	if err := h.tmp.Sync(); err != nil {
 		h.discardStaging()

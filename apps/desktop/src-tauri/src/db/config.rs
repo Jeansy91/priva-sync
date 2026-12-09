@@ -6,6 +6,9 @@ use super::LocalDb;
 /// the whole client — applies to every sync root.
 const IGNORE_PATTERNS_KEY: &str = "ignore_patterns";
 
+/// Config key holding the server URL that issued the stored refresh token.
+const REFRESH_ISSUER_KEY: &str = "refresh_token_issuer";
+
 /// Patterns excluded from sync out of the box: OS junk, editor/Office
 /// temp + lock files, and transient database sidecars. gitignore syntax; the
 /// list is the seed shown in Settings and is fully editable by the user. Lines
@@ -58,6 +61,37 @@ impl LocalDb {
     /// pass applies them; an empty string disables all exclusions.
     pub fn set_ignore_patterns(&self, patterns: &str) -> Result<()> {
         self.config_set(IGNORE_PATTERNS_KEY, patterns)
+    }
+
+    /// Persist the refresh token together with the server that issued it. The
+    /// issuer lives next to the token (not in the secret store: it is not a
+    /// secret) so a token is only ever sent back to its own server.
+    pub fn store_refresh_token(&self, token: &str, issuer_url: &str) -> Result<()> {
+        self.config_set(REFRESH_ISSUER_KEY, &crate::public_url::normalize_public_url(issuer_url))?;
+        self.config_set("refresh_token", token)
+    }
+
+    /// The stored refresh token, but only if `base_url` issued it. Tokens
+    /// stored before the issuer was recorded count as issued by the persisted
+    /// `server_url`. A mismatch yields `None`: never send a token to a server
+    /// other than the one that issued it.
+    pub fn refresh_token_for(&self, base_url: &str) -> Option<String> {
+        let token = self.config_get("refresh_token").ok().flatten().filter(|t| !t.is_empty())?;
+        let issuer = self.config_get(REFRESH_ISSUER_KEY).ok().flatten()
+            .filter(|o| !o.is_empty())
+            .or_else(|| self.config_get("server_url").ok().flatten())?;
+        let same = crate::public_url::normalize_public_url(&issuer)
+            == crate::public_url::normalize_public_url(base_url);
+        same.then_some(token)
+    }
+
+    /// Drop both auth tokens and the refresh token's issuer.
+    pub fn clear_session_tokens(&self) {
+        for key in ["access_token", "refresh_token", REFRESH_ISSUER_KEY] {
+            if let Err(e) = self.config_set(key, "") {
+                tracing::warn!("clearing '{key}' failed: {e:#}");
+            }
+        }
     }
 
     pub fn config_set(&self, key: &str, value: &str) -> Result<()> {

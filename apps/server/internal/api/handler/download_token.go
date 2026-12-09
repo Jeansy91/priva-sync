@@ -27,6 +27,7 @@ type downloadGrant struct {
 	Path      string
 	ExpiresAt time.Time
 	MintedAt  time.Time // absolute lifetime anchor; extensions never outlive it
+	Mount     mountGrant
 	seq       uint64
 }
 
@@ -44,7 +45,7 @@ var (
 	downloadTokensMu sync.Mutex
 )
 
-func mintDownloadToken(userID, rootID uuid.UUID, subtreePath string) string {
+func mintDownloadToken(userID, rootID uuid.UUID, subtreePath string, mount ...mountGrant) string {
 	var b [32]byte
 	_, _ = rand.Read(b[:])
 	token := hex.EncodeToString(b[:])
@@ -66,10 +67,11 @@ func mintDownloadToken(userID, rootID uuid.UUID, subtreePath string) string {
 		Path:      subtreePath,
 		ExpiresAt: now.Add(downloadTokenTTL),
 		MintedAt:  now,
+		Mount:     firstMount(mount),
 		seq:       tokenSeq.Add(1),
 	}
-	evictOldestForUser(downloadTokens, userID,
-		func(g downloadGrant) uuid.UUID { return g.UserID },
+	evictOldestForUser(downloadTokens, capOwner(userID, firstMount(mount)),
+		func(g downloadGrant) uuid.UUID { return capOwner(g.UserID, g.Mount) },
 		func(g downloadGrant) uint64 { return g.seq })
 	return token
 }
@@ -165,6 +167,12 @@ func (h *FileHandler) ServeTokenDownload(w http.ResponseWriter, r *http.Request)
 	}
 	grant, ok := lookupDownloadToken(token)
 	if !ok {
+		writeError(w, http.StatusNotFound, ErrTokenInvalid, "token invalid or expired")
+		return
+	}
+	// A mount token is only as good as the grant it was minted under.
+	if !h.mountGrantStillValid(r.Context(), grant.Mount, grant.RootID, grant.Path) {
+		consumeDownloadToken(token)
 		writeError(w, http.StatusNotFound, ErrTokenInvalid, "token invalid or expired")
 		return
 	}

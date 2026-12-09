@@ -176,3 +176,47 @@ func TestBuildAndSignViewOnly(t *testing.T) {
 		t.Fatal("token must not verify against a different secret")
 	}
 }
+
+func TestCallbackSecret_IsDerivedAndDistinctFromTheAuthSecret(t *testing.T) {
+	a := DeriveCallbackSecret("01234567890123456789012345678901")
+	if a == "" || a == "01234567890123456789012345678901" {
+		t.Fatalf("derived key must exist and differ from the auth secret")
+	}
+	if a != DeriveCallbackSecret("01234567890123456789012345678901") {
+		t.Fatalf("derivation must be deterministic")
+	}
+	if a == DeriveCallbackSecret("another-auth-secret-0123456789abcdef") {
+		t.Fatalf("different auth secrets must give different keys")
+	}
+	if DeriveCallbackSecret("") != "" {
+		t.Fatalf("an empty auth secret must not yield a key")
+	}
+}
+
+func TestCallbackToken_NotValidUnderTheSharedDocumentServerSecret(t *testing.T) {
+	cb := DeriveCallbackSecret("01234567890123456789012345678901")
+	claims := CallbackClaims{OwnerID: "o", RootID: "r", Path: "/p", ActorUserID: "a", BaseVersion: 3}
+	tok, err := SignCallbackToken(cb, claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseCallbackToken(cb, tok); err != nil {
+		t.Fatalf("token must verify with its own key: %v", err)
+	}
+	if _, err := ParseCallbackToken("shared-with-the-document-server-0123456789", tok); err == nil {
+		t.Fatalf("token must not verify under another secret")
+	}
+	forged, err := SignCallbackToken("shared-with-the-document-server-0123456789", claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseCallbackToken(cb, forged); err == nil {
+		t.Fatalf("a token signed with the document-server secret must be refused")
+	}
+	if _, err := SignCallbackToken("", claims); err == nil {
+		t.Fatalf("signing without a key must fail")
+	}
+	if _, err := ParseCallbackToken("", tok); err == nil {
+		t.Fatalf("parsing without a key must fail")
+	}
+}

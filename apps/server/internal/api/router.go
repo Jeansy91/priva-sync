@@ -64,9 +64,15 @@ func NewRouter(
 	trustedProxies, _ := httpx.ParseTrustedProxies(cfg.Server.TrustedProxies)
 	r.Use(trustedProxies.Middleware)
 	r.Use(chimiddleware.RequestID)
-	r.Use(chimiddleware.Logger)
+	// Own logger instead of chimiddleware.Logger: that one prints the full
+	// request URI, which carries reset/invite/e-mail-change/callback tokens in
+	// the query and share/download/media tokens in the path.
+	r.Use(middleware.RequestLogger)
 	r.Use(chimiddleware.Recoverer)
-	r.Use(middleware.SecurityHeaders)
+	r.Use(middleware.SecurityHeadersFor(cfg.Server.BaseURL, cfg.DocumentServer.URL))
+	// Caps JSON bodies (64 KiB on auth routes, 1 MiB elsewhere); file-content
+	// routes keep their own limits.
+	r.Use(middleware.BodyLimit)
 
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   cfg.Server.CORSOrigins,
@@ -85,16 +91,25 @@ func NewRouter(
 	// Update-feed rate limit: 1 req/s, burst 30 per IP.
 	updateRL := middleware.NewRateLimiter(1, 30)
 
+	// Anonymous share endpoints: a page view makes a handful of calls, a
+	// download one more; 2 req/s with a burst of 60 per IP leaves browsing
+	// untouched and stops bulk scraping and ZIP hammering.
+	publicShareRL := middleware.NewRateLimiter(2, 60)
+
 	// ─── Handler ─────────────────────────────────────────────────────────────
 
 	clientsRepo := repository.NewClientRepository(pool)
 	passkeysRepo := repository.NewPasskeyRepository(pool)
-	officeCfg := officedoc.Config{URL: cfg.DocumentServer.URL, JWTSecret: cfg.DocumentServer.JWTSecret}
+	officeCfg := officedoc.Config{
+		URL: cfg.DocumentServer.URL, JWTSecret: cfg.DocumentServer.JWTSecret,
+		// The save-back token gets a key of its own, derived from the auth secret.
+		CallbackSecret: officedoc.DeriveCallbackSecret(cfg.Auth.JWTSecret),
+	}
 	appPasswordsRepo := repository.NewAppPasswordRepository(pool)
 	authH := handler.NewAuthHandler(users, audits, stor, mailer, cfg.Auth, cfg.Server.BaseURL, "PrivaSync").WithClients(clientsRepo).WithPasskeys(passkeysRepo).WithAppPasswords(appPasswordsRepo)
 	fileH := handler.NewFileHandler(files, syncRoots, conflicts, trash, users, shares, audits, stor, mailer, hub, quotaSvc, coord, cfg.Server.BaseURL, cfg.Storage.MaxUploadSizeMB, officeCfg)
 	uploadH := handler.NewUploadHandler(syncRoots, uploads, stor, quotaSvc, assemblyQueue)
-	deltaH := handler.NewDeltaHandler(files, syncRoots, stor, coord, cfg.Storage.MaxUploadSizeMB)
+	deltaH := handler.NewDeltaHandler(files, syncRoots, stor, coord, cfg.Storage.MaxUploadSizeMB, quotaSvc)
 	shareH := handler.NewShareHandler(shares, files, syncRoots, users, conflicts, audits, stor, mailer, hub, quotaSvc, coord, cfg.Server.BaseURL, cfg.Storage.MaxUploadSizeMB, officeCfg, []byte(cfg.Auth.JWTSecret))
 	adminH := handler.NewAdminHandler(users, audits, mailer, quotaSvc, cfg.Auth, cfg.Server.BaseURL)
 	statsH := handler.NewAdminStatsHandler(users, pool, cfg.Storage.DataPath, cfg.Auth)
@@ -127,10 +142,10 @@ func NewRouter(
 		// Installer listing for the web download page (public, rate-limited).
 		r.With(updateRL.Middleware).Get("/client/downloads", updateH.ListDownloads)
 
-		r.Get("/public/shares/{token}", shareH.PublicShare)
+		r.With(publicShareRL.Middleware).Get("/public/shares/{token}", shareH.PublicShare)
 		r.With(unlockRL.Middleware).Post("/public/shares/{token}/unlock", shareH.PublicShareUnlock)
-		r.Get("/public/shares/{token}/entries", shareH.PublicShareEntries)
-		r.Get("/public/shares/{token}/download", shareH.PublicShareDownload)
+		r.With(publicShareRL.Middleware).Get("/public/shares/{token}/entries", shareH.PublicShareEntries)
+		r.With(publicShareRL.Middleware).Get("/public/shares/{token}/download", shareH.PublicShareDownload)
 
 		// Auth (public)
 		r.Route("/auth", func(r chi.Router) {
@@ -150,11 +165,11 @@ func NewRouter(
 		// SSE — long-lived stream, keep-alive. Sits outside the Bearer-only
 		// group: a browser's EventSource cannot set headers, so this route
 		// also accepts the scoped sse_token cookie (ADR-0038).
-		r.With(middleware.AuthenticateSSE(cfg.Auth.JWTSecret)).Get("/events", sseH.Stream)
+		r.With(middleware.AuthenticateSSE(cfg.Auth.JWTSecret, users)).Get("/events", sseH.Stream)
 
 		// Protected routes.
 		r.Group(func(r chi.Router) {
-			r.Use(middleware.Authenticate(cfg.Auth.JWTSecret))
+			r.Use(middleware.Authenticate(cfg.Auth.JWTSecret, users))
 
 			r.Get("/auth/me", authH.Me)
 			r.Put("/auth/language", authH.SetLanguage)

@@ -216,14 +216,15 @@ func (r *TrashRepository) ListTrash(ctx context.Context, syncRootID uuid.UUID) (
 }
 
 // FindTrashedByID looks up a single trashed file by its UUID, scoped to a
-// user.
-func (r *TrashRepository) FindTrashedByID(ctx context.Context, fileID, userID uuid.UUID) (*model.File, error) {
+// user and sync root: a trashed row of another root is reported as
+// ErrNotFound so callers never act on bytes outside the root named in the URL.
+func (r *TrashRepository) FindTrashedByID(ctx context.Context, fileID, rootID, userID uuid.UUID) (*model.File, error) {
 	var f model.File
 	err := scanFile(r.db.QueryRow(ctx, `
 		SELECT `+fileColumns+`
 		FROM files
-		WHERE id = $1 AND user_id = $2 AND is_deleted = TRUE AND trash_path IS NOT NULL
-	`, fileID, userID), &f)
+		WHERE id = $1 AND sync_root_id = $2 AND user_id = $3 AND is_deleted = TRUE AND trash_path IS NOT NULL
+	`, fileID, rootID, userID), &f)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

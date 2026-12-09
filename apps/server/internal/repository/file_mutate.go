@@ -239,6 +239,10 @@ func (r *FileRepository) MoveDirectory(ctx context.Context, syncRootID uuid.UUID
 	if _, err := tx.Exec(ctx, `RESET app.suppress_seq_bump`); err != nil {
 		return nil, fmt.Errorf("resetting seq bump suppression: %w", err)
 	}
+	// Shares anchored in the moved subtree travel with it.
+	if err := RewriteSharePathsTx(ctx, tx, syncRootID, fromPath, toPath); err != nil {
+		return nil, err
+	}
 
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO move_events (sync_root_id, old_prefix, new_prefix, seq)
@@ -361,6 +365,41 @@ func (r *FileRepository) CopyDirectory(ctx context.Context, syncRootID uuid.UUID
 	return out, nil
 }
 
+// SubtreeEntries lists the live rows below dirPath (not dirPath itself) as
+// paths relative to dirPath; directories carry a trailing "/". The folder copy
+// uses it so storage only duplicates bytes that are booked in the database --
+// never stray files that merely sit on disk.
+func (r *FileRepository) SubtreeEntries(ctx context.Context, syncRootID uuid.UUID, dirPath string) ([]string, error) {
+	self, lo, hi := subtreeRange(dirPath)
+	rows, err := r.db.Query(ctx, `
+		SELECT substring(path FROM length($2) + 2), is_dir
+		FROM files
+		WHERE sync_root_id = $1
+		  AND is_deleted = FALSE
+		  AND path ~>=~ $3 AND path ~<~ $4
+		ORDER BY path`, syncRootID, self, lo, hi)
+	if err != nil {
+		return nil, fmt.Errorf("listing subtree: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var rel string
+		var isDir bool
+		if err := rows.Scan(&rel, &isDir); err != nil {
+			return nil, err
+		}
+		if rel == "" {
+			continue
+		}
+		if isDir {
+			rel += "/"
+		}
+		out = append(out, rel)
+	}
+	return out, rows.Err()
+}
+
 // MoveFile relocates a file entry from fromPath to toPath within the same sync root.
 // Returns the updated entry. ErrConflict is returned when toPath already exists.
 // actor records who triggered the move into last_modifier_user_id (ADR-0013).
@@ -374,12 +413,21 @@ func (r *FileRepository) MoveFile(ctx context.Context, syncRootID uuid.UUID, fro
 	if err == nil && !existing.IsDeleted {
 		return nil, ErrConflict
 	}
-	if err := ensureAncestors(ctx, r.db, syncRootID, toPath); err != nil {
+
+	// One transaction for the row and for the shares anchored at its path, so a
+	// shared file or folder never stays behind at the old name.
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	if err := ensureAncestors(ctx, tx, syncRootID, toPath); err != nil {
 		return nil, fmt.Errorf("materialising directories above %s: %w", toPath, err)
 	}
 
 	var out model.File
-	err = scanFile(r.db.QueryRow(ctx, `
+	err = scanFile(tx.QueryRow(ctx, `
 		WITH tombstone AS (
 			INSERT INTO files (user_id, sync_root_id, path, size, mtime, content_hash,
 			                   is_deleted, is_dir, updated_at, deleted_at, last_modifier_user_id)
@@ -404,6 +452,12 @@ func (r *FileRepository) MoveFile(ctx context.Context, syncRootID uuid.UUID, fro
 			return nil, ErrConflict
 		}
 		return nil, fmt.Errorf("moving file: %w", err)
+	}
+	if err := RewriteSharePathsTx(ctx, tx, syncRootID, fromPath, toPath); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
 	}
 	return &out, nil
 }

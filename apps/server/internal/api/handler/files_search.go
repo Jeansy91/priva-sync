@@ -236,7 +236,11 @@ func (h *FileHandler) SearchFiles(w http.ResponseWriter, r *http.Request) {
 	if prefix == "" {
 		prefix = "/"
 	}
-	prefix = path.Clean("/" + strings.TrimLeft(prefix, "/"))
+	prefix, err = sanitizePath(prefix)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, ErrInvalidPath, "invalid path")
+		return
+	}
 
 	limit := searchLimitDefault
 	if s := r.URL.Query().Get("limit"); s != "" {

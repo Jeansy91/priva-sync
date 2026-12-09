@@ -48,7 +48,7 @@ func (c *Impl) RestoreFromTrash(ctx context.Context, cmd RestoreCmd) (RestoreRes
 		return RestoreResult{}, fmt.Errorf("authorize: %w", err)
 	}
 
-	trashed, err := c.trash.FindTrashedByID(ctx, cmd.FileID, cmd.UserID)
+	trashed, err := c.trash.FindTrashedByID(ctx, cmd.FileID, cmd.SyncRootID, cmd.UserID)
 	if err != nil {
 		return RestoreResult{}, err
 	}

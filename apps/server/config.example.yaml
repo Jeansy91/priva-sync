@@ -19,8 +19,11 @@ auth:
   # Kulanzfenster ab.
   refresh_rotation_grace: "30s"
   two_fa_session_ttl:   "5m"
-  max_login_attempts:   20
-  login_lockout_window: "1m"
+  max_login_attempts:   10
+  login_lockout_window: "15m"
+  # Zweiter Faktor (TOTP/Backup-Code): eigener Zaehler pro Nutzer.
+  max_two_fa_attempts:   5
+  two_fa_lockout_window: "15m"
 
 storage:
   data_path:         "/data"
@@ -58,4 +61,5 @@ smtp:
 # wenn der Document-Server auf derselben Maschine laeuft.
 # document_server:
 #   url:        "https://office.example.com"
+#   # mindestens 32 Zeichen, z. B. `openssl rand -hex 32`
 #   jwt_secret: "CHANGE_ME_shared_secret_configured_in_the_document_server"

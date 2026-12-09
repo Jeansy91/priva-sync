@@ -24,6 +24,16 @@ Container-Nutzer (fest UID/GID 10001, ADR-0034):
 mkdir -p ./data ./config && chown -R 10001:10001 ./data ./config
 ```
 
+**Backups von `./data` enthalten Zugangsdaten.** Unter `./data/users/` und
+`./data/shares/` liegen Metadaten-Sidecars mit Passwort-Hashes und Link-Tokens (für die
+Wiederherstellung per `recover`), unter `./data/.logs/` die Server-Logs. Der Server legt
+diese Verzeichnisse mit `0700` und die Dateien mit `0600` an und zieht bestehende
+Rechte beim Start nach. Behandle Sicherungen von `./data` entsprechend: verschlüsselt
+ablegen, Zugriff beschränken, Dateirechte beim Kopieren erhalten. TOTP-Geheimnisse werden
+nicht in die Sidecars geschrieben; nach einer Wiederherstellung per `recover` müssen
+Nutzer die Zwei-Faktor-Anmeldung neu einrichten (Backup-Codes sind ohnehin nicht Teil der
+Sidecars).
+
 ## Konfiguration
 
 Konfiguration wahlweise per gemounteter `./config/config.yaml` (`./config:/config:ro`,
@@ -97,6 +107,12 @@ Drei Stolpersteine (häufigste Fehlkonfiguration):
    niemals `localhost`, wenn der Document-Server woanders läuft.
 3. **`document_server.jwt_secret` == JWT-Secret des Document-Servers**, sonst
    lehnt dieser die Editor-Config ab. Bewusst getrennt von `auth.jwt_secret`.
+   Mindestens 32 Zeichen (`openssl rand -hex 32`); ein kürzeres Secret lässt
+   den Server nicht starten. Das Secret signiert nur die Editor-Config: Das
+   Speichern aus dem Editor läuft über einen eigenen Schlüssel, den der Server
+   aus `auth.jwt_secret` ableitet und der den Document-Server nie erreicht.
+   Beim Update von einer Version davor sind offene Editor-Sitzungen einmal neu
+   zu öffnen (alte Speicher-Tokens werden nicht mehr akzeptiert).
 
 Kurz: `document_server.url` = Browser-Blickwinkel, `server.base_url` =
 Document-Server-Blickwinkel. Die beiden zu verwechseln ist der Standardfehler.
