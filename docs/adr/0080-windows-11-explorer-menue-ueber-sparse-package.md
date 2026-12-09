@@ -47,3 +47,31 @@ vollständige MSIX-Installation ist nicht vorgesehen.
 - Installieren, Aktualisieren und Entfernen müssen auf Windows 10 und Windows 11
   geprüft werden. Die Prüfung umfasst das Hauptmenü, Icons, Mehrfachauswahl,
   Pfade außerhalb von Roots und einen nicht laufenden Daemon.
+
+## Nachtrag: Erhöhung nur durch den Installer
+
+Das Zertifikat landet in `LocalMachine\TrustedPeople` (Marker
+`HKLM\Software\PrivaSync\ExplorerIdentity\Certificates\<Thumbprint>`). Der
+Installer liegt pro Benutzer in `%LOCALAPPDATA%` und ist damit für
+Benutzerprozesse beschreibbar. Deshalb gilt:
+
+- Kein Skript aus `$INSTDIR` fordert Administratorrechte an oder läuft erhöht.
+  Das frühere `register-context-menu-elevated.ps1` entfällt.
+- Die Erhöhung löst NSIS selbst per `ExecShellWait "runas"` aus. Die
+  PowerShell-Kommandozeilen sind in den Installer einkompiliert (je unter 1024
+  Zeichen, wegen `NSIS_MAX_STRLEN` des Linux-`makensis`). Das Zertifikat wird
+  einmal aus `$INSTDIR\privasync-package.cer` geladen und nur vertraut, wenn sein
+  Thumbprint dem beim Build festgelegten entspricht
+  (`target/sparse-package/privasync-cert.nsh`, erzeugt von
+  `build_sparse_package.py`). Die erhöhte Entfernung liest nur Registry und
+  Zertifikatspeicher; es wird kein Log geschrieben.
+- `register-context-menu-v2.ps1` meldet den Bedarf per Exit-Code: 10 =
+  Zertifikat noch nicht vertraut (NSIS erhöht und ruft erneut mit
+  `-ElevationDone` auf), 20 = Entfernung erfolgreich, Zertifikat bereinigen,
+  21 = Registrierung fehlgeschlagen, Zertifikat bereinigen und abbrechen. Wird
+  die UAC-Abfrage abgelehnt, wird die App ohne Windows-11-Menü installiert.
+- Der neue Dateiname dient zugleich als Marker für Upgrades (ältere Releases
+  kennen nur `register-context-menu.ps1`, ggf. mit dem erhöhten Helfer); Reste
+  der alten Dateien werden nach dem Upgrade gelöscht.
+- Der MSI-Pfad (nicht ausgeliefert) installiert das Zertifikat nicht; ohne
+  Vertrauen entsteht die App ohne Windows-11-Menü.

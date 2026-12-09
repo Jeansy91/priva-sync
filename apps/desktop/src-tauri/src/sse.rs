@@ -129,12 +129,20 @@ async fn run_loop(app: AppHandle, api: Arc<RwLock<ApiClient>>) {
         match connect_result {
             Ok(response) => {
                 info!("sse: verbunden mit {base_url}/api/v1/events");
+                let connected_at = std::time::Instant::now();
                 match consume_stream(&app, response).await {
                     Ok(()) => {
                         info!("sse: stream geschlossen, reconnect");
                         backoff = INITIAL_BACKOFF;
                     }
                     Err(e) => {
+                        // A stream that ran for a while was a healthy connection:
+                        // start the backoff over instead of continuing to grow it
+                        // across drops that are hours apart. Instant failures
+                        // after connect keep backing off.
+                        if connected_at.elapsed() >= Duration::from_secs(60) {
+                            backoff = INITIAL_BACKOFF;
+                        }
                         warn!("sse: stream-Fehler: {e}, retry in {:?}", backoff);
                         tokio::time::sleep(backoff).await;
                         backoff = (backoff * 2).min(MAX_BACKOFF);

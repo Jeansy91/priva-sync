@@ -1,16 +1,23 @@
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <!--
+    The MSI path is not shipped (NSIS only). The script never elevates itself, so
+    this MSI does not trust the signing certificate: on Windows 11 without a
+    trusted certificate Install (-ElevationDone) warns and installs the app
+    without the Explorer context menu. Remove exit code 20 (certificate cleanup
+    requested) is mapped to success below; the certificate stays in the store.
+  -->
   <Fragment>
     <CustomAction
       Id="RegisterPrivaSyncContextMenu"
       Directory="INSTALLDIR"
-      ExeCommand='powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "register-context-menu.ps1" -Action Install'
+      ExeCommand='powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "register-context-menu-v2.ps1" -Action Install -ElevationDone'
       Execute="deferred"
       Impersonate="yes"
       Return="check" />
     <CustomAction
       Id="UnregisterPrivaSyncContextMenu"
       Directory="INSTALLDIR"
-      ExeCommand='powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "register-context-menu.ps1" -Action Remove'
+      ExeCommand="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;&amp; '.\register-context-menu-v2.ps1' -Action Remove; if ($LASTEXITCODE -eq 20) { exit 0 }; exit $LASTEXITCODE&quot;"
       Execute="deferred"
       Impersonate="yes"
       Return="check" />
