@@ -69,8 +69,6 @@ type userMeta struct {
 	Username          string  `json:"username"`
 	Email             string  `json:"email"`
 	PasswordHash      string  `json:"password_hash"`
-	TOTPSecret        *string `json:"totp_secret"`
-	TOTPEnabled       bool    `json:"totp_enabled"`
 	Role              string  `json:"role"`
 	QuotaBytes        int64   `json:"quota_bytes"`
 	IsActive          bool    `json:"is_active"`
@@ -108,9 +106,9 @@ func RecoverUsers(ctx context.Context, pool *pgxpool.Pool, dataPath string) (int
 				 avatar_path, preferred_language, show_file_tree,
 				 show_file_checkboxes, trash_view,
 				 created_at, updated_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$16)
+			VALUES ($1,$2,$3,$4,NULL,FALSE,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14)
 			ON CONFLICT (id) DO NOTHING
-		`, m.ID, m.Username, m.Email, m.PasswordHash, m.TOTPSecret, m.TOTPEnabled,
+		`, m.ID, m.Username, m.Email, m.PasswordHash,
 			m.Role, m.QuotaBytes, m.IsActive, m.EmailNotify,
 			m.AvatarPath, lang, m.ShowFileTree, m.ShowFileCheckboxes, trashView, createdAt)
 		if err != nil {

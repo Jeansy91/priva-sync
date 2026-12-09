@@ -70,12 +70,27 @@ const (
 // in append mode. The file is left open for the lifetime of the process.
 func openDailyLogFile(dataPath string) (*os.File, error) {
 	logDir := filepath.Join(dataPath, ".logs")
-	if err := os.MkdirAll(logDir, 0755); err != nil {
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
 		return nil, err
 	}
+	// Logs can contain usernames, IPs and request details: private to the
+	// server user. Tighten what earlier versions left at 0755/0644.
+	if err := os.Chmod(logDir, 0o700); err != nil {
+		return nil, err
+	}
+	if old, err := filepath.Glob(filepath.Join(logDir, "server-*.log")); err == nil {
+		for _, p := range old {
+			_ = os.Chmod(p, 0o600)
+		}
+	}
 	name := fmt.Sprintf("server-%s.log", time.Now().UTC().Format("2006-01-02"))
-	return os.OpenFile(filepath.Join(logDir, name),
-		os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	f, err := os.OpenFile(filepath.Join(logDir, name),
+		os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	_ = f.Chmod(0o600)
+	return f, nil
 }
 
 // nextMidnightAfter returns the first 00:00:00 UTC that is at least
@@ -242,6 +257,11 @@ func run() error {
 
 	// Services
 	stor := storage.NewService(cfg.Storage.DataPath)
+	// Sidecars hold password hashes and share tokens: tighten permissions left
+	// by earlier versions and drop any TOTP secret still stored there.
+	if err := stor.HardenMetaPermissions(); err != nil {
+		slog.Warn("hardening metadata permissions failed", "error", err)
+	}
 	// Chunked uploads publish their bytes by renaming out of .chunks into the
 	// sync root. Refuse to start when that rename cannot work: the alternative
 	// is every large upload failing after the whole transfer (ADR-0045).

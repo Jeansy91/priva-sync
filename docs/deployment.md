@@ -24,6 +24,16 @@ Container-Nutzer (fest UID/GID 10001, ADR-0034):
 mkdir -p ./data ./config && chown -R 10001:10001 ./data ./config
 ```
 
+**Backups von `./data` enthalten Zugangsdaten.** Unter `./data/users/` und
+`./data/shares/` liegen Metadaten-Sidecars mit Passwort-Hashes und Link-Tokens (für die
+Wiederherstellung per `recover`), unter `./data/.logs/` die Server-Logs. Der Server legt
+diese Verzeichnisse mit `0700` und die Dateien mit `0600` an und zieht bestehende
+Rechte beim Start nach. Behandle Sicherungen von `./data` entsprechend: verschlüsselt
+ablegen, Zugriff beschränken, Dateirechte beim Kopieren erhalten. TOTP-Geheimnisse werden
+nicht in die Sidecars geschrieben; nach einer Wiederherstellung per `recover` müssen
+Nutzer die Zwei-Faktor-Anmeldung neu einrichten (Backup-Codes sind ohnehin nicht Teil der
+Sidecars).
+
 ## Konfiguration
 
 Konfiguration wahlweise per gemounteter `./config/config.yaml` (`./config:/config:ro`,
