@@ -9,7 +9,7 @@ function isDark(): boolean {
 }
 
 /** Shared chrome (header, footer) for every state of the public share page. */
-export default function PublicShareLayout({ children }: { children: ReactNode }) {
+export default function PublicShareLayout({ children, label }: { children: ReactNode; label?: string }) {
   const { t } = useTranslation()
   const [dark, setDark] = useState(isDark)
 
@@ -26,7 +26,7 @@ export default function PublicShareLayout({ children }: { children: ReactNode })
           <img src="/logo.png" alt="" className="h-7 w-7" />
           <div className="leading-tight">
             <p className="font-semibold text-sm">PrivaSync</p>
-            <p className="hidden sm:block text-[11px] text-muted-foreground">{t('shares.publicLabel')}</p>
+            <p className="hidden sm:block text-[11px] text-muted-foreground">{label ?? t('shares.publicLabel')}</p>
           </div>
           <div className="ml-auto flex items-center gap-1">
             <div className="hidden sm:block"><PreLoginLanguagePicker /></div>

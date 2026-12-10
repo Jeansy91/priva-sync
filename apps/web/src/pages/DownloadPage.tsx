@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Apple, ArrowLeft, Download, ExternalLink, Loader2, Monitor, Terminal } from 'lucide-react'
+import { ArrowLeft, Download, ExternalLink, Info, Loader2, ShieldCheck } from 'lucide-react'
 import { Button } from '@privasync/ui'
 import { useTranslation } from '@privasync/i18n'
 import { useAuthStore } from '../store/auth'
-import { PageHeader } from '../components/PageHeader'
+import PublicShareLayout from './public-share/PublicShareLayout'
+import { AppleLogo, LinuxLogo, WindowsLogo } from '../components/OsLogos'
 
 type Target = 'windows-x86_64' | 'darwin-x86_64' | 'darwin-aarch64' | 'linux-x86_64'
 
@@ -51,10 +52,10 @@ const TARGET_HINT_KEYS: Record<Target, string> = {
   'linux-x86_64':   'downloadPage.hint.linux',
 }
 
-function TargetIcon({ target }: { target: Target }) {
-  if (target.startsWith('windows')) return <Monitor className="h-4 w-4" />
-  if (target.startsWith('darwin'))  return <Apple   className="h-4 w-4" />
-  return <Terminal className="h-4 w-4" />
+function TargetIcon({ target, className = 'h-4 w-4' }: { target: Target; className?: string }) {
+  if (target.startsWith('windows')) return <WindowsLogo className={`${className} text-[#0078D4]`} />
+  if (target.startsWith('darwin'))  return <AppleLogo   className={`${className} text-foreground`} />
+  return <LinuxLogo className={`${className} text-foreground`} />
 }
 
 function isTarget(t: string): t is Target {
@@ -91,110 +92,137 @@ export default function DownloadPage() {
   const others  = entries.filter((d) => d !== primary)
 
   return (
-    <div className="min-h-screen bg-background">
-      <div className="mx-auto max-w-4xl px-4 pt-8 sm:px-6">
-        <Link
-          to={isAuthenticated ? '/files' : '/login'}
-          className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
-        >
-          <ArrowLeft className="h-3.5 w-3.5" />
-          {isAuthenticated ? t('downloadPage.back') : t('downloadPage.backToLogin')}
-        </Link>
-      </div>
-      <PageHeader
-        title={t('downloadPage.title')}
-        subtitle={t('downloadPage.subtitle')}
-        scrolled={false}
-        maxWidth="max-w-4xl"
-      />
+    <PublicShareLayout label={t('downloadPage.label')}>
+      <div className="relative overflow-hidden">
+        <div
+          aria-hidden
+          className="pointer-events-none absolute inset-x-0 top-0 h-80 bg-[radial-gradient(ellipse_at_top,hsl(var(--primary)/0.14),transparent_70%)]"
+        />
+        <div className="relative mx-auto max-w-3xl px-4 pb-12 pt-6 sm:px-6">
+          <Link
+            to={isAuthenticated ? '/files' : '/login'}
+            className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            {isAuthenticated ? t('downloadPage.back') : t('downloadPage.backToLogin')}
+          </Link>
 
-      <div className="mx-auto max-w-4xl space-y-6 px-4 pb-12 sm:px-6">
-        {loading && (
-          <div className="flex items-center gap-2 text-sm text-muted-foreground">
-            <Loader2 className="h-4 w-4 animate-spin" />
-            {t('downloadPage.loading')}
-          </div>
-        )}
+          <section className="mt-6 flex flex-col items-center text-center sm:mt-10">
+            <img src="/logo.png" alt="" className="h-16 w-16" />
+            <h1 className="mt-5 text-3xl font-bold tracking-tight sm:text-4xl">{t('downloadPage.title')}</h1>
+            <p className="mt-3 max-w-xl text-sm text-muted-foreground sm:text-base">{t('downloadPage.subtitle')}</p>
+            {data?.version && (
+              <span className="mt-4 inline-flex items-center rounded-full bg-muted px-3 py-1 text-xs font-medium text-muted-foreground">
+                {t('downloadPage.versionChip', { version: data.version })}
+              </span>
+            )}
+          </section>
 
-        {error && (
-          <div className="rounded-md border border-destructive/50 bg-destructive/10 px-4 py-3 text-sm text-destructive">
-            {t('downloadPage.loadError')}
-          </div>
-        )}
-
-        {!loading && !error && entries.length === 0 && (
-          <div className="rounded-md border border-border bg-muted/30 px-4 py-8 text-center text-sm text-muted-foreground">
-            {t('downloadPage.empty')}
-          </div>
-        )}
-
-        {data && entries.length > 0 && (
-          <div className="space-y-4">
-            {primary && (
-              <div className="space-y-3 rounded-lg border border-border bg-card p-6">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <p className="text-xs uppercase tracking-wide text-muted-foreground">
-                      {t('downloadPage.recommended')}
-                    </p>
-                    <p className="mt-1 flex items-center gap-2 text-base font-medium">
-                      <TargetIcon target={detected} />
-                      {t(TARGET_LABEL_KEYS[detected])}
-                    </p>
-                  </div>
-                  <Button asChild size="lg">
-                    <a href={primary.url} download>
-                      <Download className="h-4 w-4" />
-                      {t('downloadPage.downloadVersion', { version: data.version })}
-                    </a>
-                  </Button>
-                </div>
-                <p className="text-sm text-muted-foreground">{t(TARGET_HINT_KEYS[detected])}</p>
+          <div className="mt-8 space-y-8 sm:mt-10">
+            {loading && (
+              <div className="flex items-center justify-center gap-2 rounded-xl border border-border bg-card px-4 py-10 text-sm text-muted-foreground">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                {t('downloadPage.loading')}
               </div>
             )}
 
-            {others.length > 0 && (
-              <div className="space-y-3 rounded-lg border border-border bg-card p-4">
-                <p className="text-xs uppercase tracking-wide text-muted-foreground">
-                  {primary ? t('downloadPage.otherPlatforms') : t('downloadPage.allPlatforms')}
-                </p>
-                <div className="grid gap-2 sm:grid-cols-2">
-                  {others.map((d) => {
-                    const target = d.target as Target
-                    return (
-                      <div key={d.target} className="space-y-1 rounded-md border border-border px-3 py-2">
-                        <a
-                          href={d.url}
-                          download
-                          className="flex items-center gap-2 text-sm font-medium hover:text-primary"
-                        >
-                          <TargetIcon target={target} />
-                          {t(TARGET_LABEL_KEYS[target])}
-                        </a>
-                        <p className="text-xs text-muted-foreground">{t(TARGET_HINT_KEYS[target])}</p>
+            {error && (
+              <div className="rounded-xl border border-destructive/50 bg-destructive/10 px-4 py-8 text-center text-sm text-destructive">
+                {t('downloadPage.loadError')}
+              </div>
+            )}
+
+            {!loading && !error && entries.length === 0 && (
+              <div className="rounded-xl border border-border bg-muted/30 px-4 py-10 text-center text-sm text-muted-foreground">
+                {t('downloadPage.empty')}
+              </div>
+            )}
+
+            {data && entries.length > 0 && (
+              <>
+                {primary && (
+                  <div className="rounded-2xl border border-primary/30 bg-gradient-to-br from-primary/10 via-card to-card p-5 shadow-sm ring-1 ring-primary/10 sm:p-6">
+                    <div className="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="flex min-w-0 items-center gap-4">
+                        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-muted">
+                          <TargetIcon target={detected} className="h-6 w-6" />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-xs font-medium uppercase tracking-wide text-primary">
+                            {t('downloadPage.recommended')}
+                          </p>
+                          <p className="mt-0.5 text-lg font-semibold leading-snug">{t(TARGET_LABEL_KEYS[detected])}</p>
+                          <p className="truncate font-mono text-xs text-muted-foreground">{primary.file}</p>
+                        </div>
                       </div>
-                    )
-                  })}
-                </div>
-              </div>
-            )}
+                      <Button asChild size="lg" className="w-full shrink-0 sm:w-auto">
+                        <a href={primary.url} download>
+                          <Download className="h-4 w-4" />
+                          {t('downloadPage.downloadVersion', { version: data.version })}
+                        </a>
+                      </Button>
+                    </div>
+                    <div className="mt-5 flex items-start gap-2.5 rounded-lg bg-muted/50 px-3 py-2.5 text-sm text-muted-foreground">
+                      <Info className="mt-0.5 h-4 w-4 shrink-0" />
+                      <p>{t(TARGET_HINT_KEYS[detected])}</p>
+                    </div>
+                  </div>
+                )}
 
-            {data.release_url && (
-              <a
-                href={data.release_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-                {t('downloadPage.releaseNotes')}
-              </a>
+                {others.length > 0 && (
+                  <section className="space-y-3">
+                    <h2 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                      {primary ? t('downloadPage.otherPlatforms') : t('downloadPage.allPlatforms')}
+                    </h2>
+                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      {others.map((d) => {
+                        const target = d.target as Target
+                        const label = t(TARGET_LABEL_KEYS[target])
+                        return (
+                          <a
+                            key={d.target}
+                            href={d.url}
+                            download
+                            aria-label={label}
+                            className="group flex flex-col gap-3 rounded-xl border border-border bg-card p-4 transition-all hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          >
+                            <div className="flex items-center gap-3">
+                              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-muted">
+                                <TargetIcon target={target} className="h-5 w-5" />
+                              </div>
+                              <p className="min-w-0 flex-1 text-sm font-semibold">{label}</p>
+                              <Download className="h-4 w-4 shrink-0 text-muted-foreground transition-colors group-hover:text-primary" />
+                            </div>
+                            <p className="text-xs leading-relaxed text-muted-foreground">{t(TARGET_HINT_KEYS[target])}</p>
+                          </a>
+                        )
+                      })}
+                    </div>
+                  </section>
+                )}
+
+                <div className="flex flex-col gap-3 border-t border-border pt-5 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between sm:gap-6">
+                  <p className="flex items-start gap-2">
+                    <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" />
+                    {t('downloadPage.updateNote')}
+                  </p>
+                  {data.release_url && (
+                    <a
+                      href={data.release_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex shrink-0 items-center gap-1.5 hover:text-foreground"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      {t('downloadPage.releaseNotes')}
+                    </a>
+                  )}
+                </div>
+              </>
             )}
           </div>
-        )}
-
-        <p className="text-xs text-muted-foreground">{t('downloadPage.updateNote')}</p>
+        </div>
       </div>
-    </div>
+    </PublicShareLayout>
   )
 }

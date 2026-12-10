@@ -893,6 +893,8 @@
     "back": "Back",
     "backToLogin": "Back to login",
     "title": "PrivaSync Desktop",
+    "label": "Desktop client",
+    "versionChip": "Version {{version}}",
     "subtitle": "Download the client for your operating system. Updates then come automatically from your server.",
     "loading": "Loading release information…",
     "loadError": "Could not load release information.",
