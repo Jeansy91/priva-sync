@@ -27,6 +27,9 @@ Publish.
    `x86_64-apple-darwin`) bauen parallel und signieren das Updater-Artefakt mit
    `TAURI_SIGNING_PRIVATE_KEY`.
 3. `publish-client-release` legt das GitHub-Release `vx.y.z` mit den benannten Assets an.
+   Vorher prüft `scripts/verify-updater-signatures.py` jede `.sig` gegen den Public Key in
+   `tauri.conf.json` (`plugins.updater.pubkey`). Passt der Signier-Key nicht, bricht der Job
+   ab, denn installierte Clients würden das Update sonst ablehnen.
 4. `server-image` erzeugt aus den `.sig`-Dateien das Manifest
    (`bash scripts/build-client-manifest.sh <version> <sig-dir>`), baut danach das Image und
    pusht es. Das Image entsteht zuletzt, weil seine Signaturen aus den fertigen Clients
