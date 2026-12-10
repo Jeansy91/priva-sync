@@ -710,6 +710,11 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
+      # Needed for tauri.conf.json (client pubkey) and the verify script.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Download Linux bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -761,6 +766,16 @@ jobs:
             cp "$archive"     "release-assets/privasync-darwin-$arch.app.tar.gz"
             cp "$archive.sig" "release-assets/privasync-darwin-$arch.app.tar.gz.sig"
           done
+
+      # A signing key that does not match the client pubkey makes every
+      # installed client reject the update (happened with 0.17.0 and 0.18.0).
+      # Verify every signature against plugins.updater.pubkey before anything
+      # is published.
+      - name: Verify updater signatures against the client pubkey
+        run: |
+          python3 -m pip install --quiet cryptography==50.0.1
+          python3 scripts/verify-updater-signatures.py \
+            apps/desktop/src-tauri/tauri.conf.json release-assets
 
       # Not draft: a draft is invisible to anonymous downloads, and the
       # updater URLs of the server image must resolve as soon as it is
