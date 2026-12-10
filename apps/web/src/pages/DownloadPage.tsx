@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Apple, ArrowLeft, Download, ExternalLink, Info, Loader2, Monitor, ShieldCheck, Terminal } from 'lucide-react'
+import { ArrowLeft, Download, ExternalLink, Info, Loader2, ShieldCheck } from 'lucide-react'
 import { Button } from '@privasync/ui'
 import { useTranslation } from '@privasync/i18n'
 import { useAuthStore } from '../store/auth'
 import PublicShareLayout from './public-share/PublicShareLayout'
+import { AppleLogo, LinuxLogo, WindowsLogo } from '../components/OsLogos'
 
 type Target = 'windows-x86_64' | 'darwin-x86_64' | 'darwin-aarch64' | 'linux-x86_64'
 
@@ -52,9 +53,9 @@ const TARGET_HINT_KEYS: Record<Target, string> = {
 }
 
 function TargetIcon({ target, className = 'h-4 w-4' }: { target: Target; className?: string }) {
-  if (target.startsWith('windows')) return <Monitor className={className} />
-  if (target.startsWith('darwin'))  return <Apple   className={className} />
-  return <Terminal className={className} />
+  if (target.startsWith('windows')) return <WindowsLogo className={`${className} text-[#0078D4]`} />
+  if (target.startsWith('darwin'))  return <AppleLogo   className={`${className} text-foreground`} />
+  return <LinuxLogo className={`${className} text-foreground`} />
 }
 
 function isTarget(t: string): t is Target {
@@ -143,7 +144,7 @@ export default function DownloadPage() {
                   <div className="rounded-2xl border border-primary/30 bg-gradient-to-br from-primary/10 via-card to-card p-5 shadow-sm ring-1 ring-primary/10 sm:p-6">
                     <div className="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
                       <div className="flex min-w-0 items-center gap-4">
-                        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary">
+                        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-muted">
                           <TargetIcon target={detected} className="h-6 w-6" />
                         </div>
                         <div className="min-w-0">
@@ -186,7 +187,7 @@ export default function DownloadPage() {
                             className="group flex flex-col gap-3 rounded-xl border border-border bg-card p-4 transition-all hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           >
                             <div className="flex items-center gap-3">
-                              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-muted">
                                 <TargetIcon target={target} className="h-5 w-5" />
                               </div>
                               <p className="min-w-0 flex-1 text-sm font-semibold">{label}</p>
