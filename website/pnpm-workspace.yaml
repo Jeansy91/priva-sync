@@ -11,3 +11,7 @@ allowBuilds:
 blockExoticSubdeps: true
 minimumReleaseAge: 10080
 trustPolicy: no-downgrade
+# Force-update vulnerable transitives (svgo/css-select pull css-what 7):
+# GHSA-9j36-46c5-8qff, GHSA-2xp8-p559-r942, GHSA-4x64-245j-54h4.
+overrides:
+  css-what@<8.1.0: ^8.1.0
