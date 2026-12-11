@@ -12,7 +12,7 @@
   --sl-font: Inter, system-ui, sans-serif;
   --sl-font-mono: 'JetBrains Mono', Menlo, monospace;
   --sl-font-system-mono: 'JetBrains Mono', Menlo, monospace;
-  --sl-content-width: 47rem;
+  --sl-content-width: 54rem;
   --sl-nav-height: 3.5rem;
 
   /* App tokens (light) */
@@ -461,4 +461,15 @@ button.sl-menu-button:focus-visible { outline: 0; box-shadow: 0 0 0 2px var(--ps
 :root { --sl-menu-button-size: 2.25rem; }
 @media (max-width: 49.99rem) {
   site-search button[data-open-modal] { width: 2.25rem; height: 2.25rem; padding: 0; justify-content: center; }
+}
+
+/* Narrow, fixed "On this page" column on wide screens; the content gets the rest and is centred in it. */
+@media (min-width: 72rem) {
+  .right-sidebar-container { width: 15rem !important; }
+  [data-has-sidebar][data-has-toc] .main-pane {
+    width: calc(100% - 15rem) !important;
+    --sl-content-margin-inline: auto;
+  }
+  .right-sidebar { width: 15rem !important; }
+  .right-sidebar-panel .sl-container { width: auto !important; max-width: none !important; }
 }
