@@ -114,9 +114,26 @@ export default function DownloadPage() {
                 <h1 className="mt-5 text-3xl font-bold tracking-tight sm:text-4xl lg:text-5xl 2xl:text-7xl">{t('downloadPage.title')}</h1>
                 <p className="mt-3 max-w-xl text-sm text-muted-foreground sm:text-base lg:mt-4 lg:text-lg 2xl:max-w-2xl 2xl:text-2xl">{t('downloadPage.subtitle')}</p>
                 {data?.version && (
-                  <span className="mt-4 inline-flex items-center rounded-full bg-muted px-3 py-1 text-xs font-medium text-muted-foreground">
-                    {t('downloadPage.versionChip', { version: data.version })}
-                  </span>
+                  <div className="mt-4 flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-xs text-muted-foreground lg:justify-start 2xl:mt-6 2xl:text-base">
+                    <span className="inline-flex items-center rounded-full bg-muted px-3 py-1 font-medium">
+                      {t('downloadPage.versionChip', { version: data.version })}
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <ShieldCheck className="h-4 w-4 shrink-0" />
+                      {t('downloadPage.updateNote')}
+                    </span>
+                    {data.release_url && (
+                      <a
+                        href={data.release_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 text-primary hover:underline"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                        {t('downloadPage.releaseNotes')}
+                      </a>
+                    )}
+                  </div>
                 )}
               </section>
 
@@ -169,59 +186,37 @@ export default function DownloadPage() {
               </div>
             </div>
 
-            {data && entries.length > 0 && (
-              <>
-                {others.length > 0 && (
-                  <section className="space-y-3">
-                    <h2 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                      {primary ? t('downloadPage.otherPlatforms') : t('downloadPage.allPlatforms')}
-                    </h2>
-                    <div className="grid gap-3 sm:grid-cols-2 md:grid-cols-3 lg:gap-4 2xl:gap-6">
-                      {others.map((d) => {
-                        const target = d.target as Target
-                        const label = t(TARGET_LABEL_KEYS[target])
-                        return (
-                          <a
-                            key={d.target}
-                            href={d.url}
-                            download
-                            aria-label={label}
-                            className="group flex flex-col gap-3 rounded-xl border border-border bg-card p-4 transition-all hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:p-5 2xl:p-8"
-                          >
-                            <div className="flex items-center gap-3">
-                              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-muted">
-                                <TargetIcon target={target} className="h-5 w-5" />
-                              </div>
-                              <p className="min-w-0 flex-1 text-sm font-semibold">{label}</p>
-                              <Download className="h-4 w-4 shrink-0 text-muted-foreground transition-colors group-hover:text-primary" />
-                            </div>
-                            <p className="text-xs leading-relaxed text-muted-foreground">{t(TARGET_HINT_KEYS[target])}</p>
-                          </a>
-                        )
-                      })}
-                    </div>
-                  </section>
-                )}
-
-                <div className="flex flex-col gap-3 border-t border-border pt-5 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between sm:gap-6">
-                  <p className="flex items-start gap-2">
-                    <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" />
-                    {t('downloadPage.updateNote')}
-                  </p>
-                  {data.release_url && (
-                    <a
-                      href={data.release_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex shrink-0 items-center gap-1.5 hover:text-foreground"
-                    >
-                      <ExternalLink className="h-3.5 w-3.5" />
-                      {t('downloadPage.releaseNotes')}
-                    </a>
-                  )}
+            {data && others.length > 0 && (
+              <section className="space-y-3">
+                <h2 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                  {primary ? t('downloadPage.otherPlatforms') : t('downloadPage.allPlatforms')}
+                </h2>
+                <div className="grid gap-3 sm:grid-cols-2 md:grid-cols-3 lg:gap-4 2xl:gap-6">
+                  {others.map((d) => {
+                    const target = d.target as Target
+                    const label = t(TARGET_LABEL_KEYS[target])
+                    return (
+                      <a
+                        key={d.target}
+                        href={d.url}
+                        download
+                        aria-label={label}
+                        className="group flex flex-col gap-3 rounded-xl border border-border bg-card p-4 transition-all hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:p-5 2xl:p-8"
+                      >
+                        <div className="flex items-center gap-3">
+                          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-muted">
+                            <TargetIcon target={target} className="h-5 w-5" />
+                          </div>
+                          <p className="min-w-0 flex-1 text-sm font-semibold">{label}</p>
+                          <Download className="h-4 w-4 shrink-0 text-muted-foreground transition-colors group-hover:text-primary" />
+                        </div>
+                        <p className="text-xs leading-relaxed text-muted-foreground">{t(TARGET_HINT_KEYS[target])}</p>
+                      </a>
+                    )
+                  })}
                 </div>
-              </>
-            )}
+              </section>
+          )}
           </div>
         </div>
       </div>
