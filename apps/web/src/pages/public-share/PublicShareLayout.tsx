@@ -9,7 +9,16 @@ function isDark(): boolean {
 }
 
 /** Shared chrome (header, footer) for every state of the public share page. */
-export default function PublicShareLayout({ children, label }: { children: ReactNode; label?: string }) {
+export default function PublicShareLayout({
+  children,
+  label,
+  wide = false,
+}: {
+  children: ReactNode
+  label?: string
+  /** Full-width header and a main area that fills the viewport height. */
+  wide?: boolean
+}) {
   const { t } = useTranslation()
   const [dark, setDark] = useState(isDark)
 
@@ -22,7 +31,7 @@ export default function PublicShareLayout({ children, label }: { children: React
   return (
     <div className="min-h-dvh flex flex-col bg-background">
       <header className="border-b border-border">
-        <div className="max-w-4xl mx-auto px-4 sm:px-6 py-2.5 flex items-center gap-2.5">
+        <div className={`${wide ? 'px-4 sm:px-6 lg:px-8' : 'max-w-4xl mx-auto px-4 sm:px-6'} py-2.5 flex items-center gap-2.5`}>
           <img src="/logo.png" alt="" className="h-7 w-7" />
           <div className="leading-tight">
             <p className="font-semibold text-sm">PrivaSync</p>
@@ -45,7 +54,7 @@ export default function PublicShareLayout({ children, label }: { children: React
         </div>
       </header>
 
-      <main className="flex-1">{children}</main>
+      <main className={wide ? 'flex flex-1 flex-col' : 'flex-1'}>{children}</main>
 
       <footer className="border-t border-border">
         <p className="flex items-center justify-center gap-1.5 px-4 py-4 text-center text-xs text-muted-foreground">

@@ -92,89 +92,91 @@ export default function DownloadPage() {
   const others  = entries.filter((d) => d !== primary)
 
   return (
-    <PublicShareLayout label={t('downloadPage.label')}>
-      <div className="relative overflow-hidden">
+    <PublicShareLayout label={t('downloadPage.label')} wide>
+      <div className="relative flex flex-1 flex-col overflow-hidden">
         <div
           aria-hidden
-          className="pointer-events-none absolute inset-x-0 top-0 h-80 bg-[radial-gradient(ellipse_at_top,hsl(var(--primary)/0.14),transparent_70%)]"
+          className="pointer-events-none absolute inset-x-0 top-0 h-96 bg-[radial-gradient(ellipse_at_top,hsl(var(--primary)/0.14),transparent_70%)]"
         />
-        <div className="relative mx-auto max-w-3xl px-4 pb-12 pt-6 sm:px-6">
+        <div className="relative mx-auto flex w-full max-w-7xl flex-1 flex-col px-4 pb-12 pt-6 sm:px-6 lg:px-8 2xl:max-w-[110rem] 2xl:px-12">
           <Link
             to={isAuthenticated ? '/files' : '/login'}
-            className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
+            className="inline-flex items-center gap-1.5 self-start text-sm text-muted-foreground hover:text-foreground"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
             {isAuthenticated ? t('downloadPage.back') : t('downloadPage.backToLogin')}
           </Link>
 
-          <section className="mt-6 flex flex-col items-center text-center sm:mt-10">
-            <img src="/logo.png" alt="" className="h-16 w-16" />
-            <h1 className="mt-5 text-3xl font-bold tracking-tight sm:text-4xl">{t('downloadPage.title')}</h1>
-            <p className="mt-3 max-w-xl text-sm text-muted-foreground sm:text-base">{t('downloadPage.subtitle')}</p>
-            {data?.version && (
-              <span className="mt-4 inline-flex items-center rounded-full bg-muted px-3 py-1 text-xs font-medium text-muted-foreground">
-                {t('downloadPage.versionChip', { version: data.version })}
-              </span>
-            )}
-          </section>
+          <div className="my-auto flex flex-col gap-10 py-8 lg:gap-14 2xl:gap-20">
+            <div className="grid gap-8 lg:grid-cols-2 lg:items-center lg:gap-16 2xl:gap-28">
+              <section className="flex flex-col items-center text-center lg:items-start lg:text-left">
+                <img src="/logo.png" alt="" className="h-16 w-16 lg:h-20 lg:w-20 2xl:h-28 2xl:w-28" />
+                <h1 className="mt-5 text-3xl font-bold tracking-tight sm:text-4xl lg:text-5xl 2xl:text-7xl">{t('downloadPage.title')}</h1>
+                <p className="mt-3 max-w-xl text-sm text-muted-foreground sm:text-base lg:mt-4 lg:text-lg 2xl:max-w-2xl 2xl:text-2xl">{t('downloadPage.subtitle')}</p>
+                {data?.version && (
+                  <span className="mt-4 inline-flex items-center rounded-full bg-muted px-3 py-1 text-xs font-medium text-muted-foreground">
+                    {t('downloadPage.versionChip', { version: data.version })}
+                  </span>
+                )}
+              </section>
 
-          <div className="mt-8 space-y-8 sm:mt-10">
-            {loading && (
-              <div className="flex items-center justify-center gap-2 rounded-xl border border-border bg-card px-4 py-10 text-sm text-muted-foreground">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                {t('downloadPage.loading')}
-              </div>
-            )}
+              <div className="space-y-4">
+                {loading && (
+                  <div className="flex items-center justify-center gap-2 rounded-xl border border-border bg-card px-4 py-10 text-sm text-muted-foreground">
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    {t('downloadPage.loading')}
+                  </div>
+                )}
 
-            {error && (
-              <div className="rounded-xl border border-destructive/50 bg-destructive/10 px-4 py-8 text-center text-sm text-destructive">
-                {t('downloadPage.loadError')}
-              </div>
-            )}
+                {error && (
+                  <div className="rounded-xl border border-destructive/50 bg-destructive/10 px-4 py-8 text-center text-sm text-destructive">
+                    {t('downloadPage.loadError')}
+                  </div>
+                )}
 
-            {!loading && !error && entries.length === 0 && (
-              <div className="rounded-xl border border-border bg-muted/30 px-4 py-10 text-center text-sm text-muted-foreground">
-                {t('downloadPage.empty')}
-              </div>
-            )}
+                {!loading && !error && entries.length === 0 && (
+                  <div className="rounded-xl border border-border bg-muted/30 px-4 py-10 text-center text-sm text-muted-foreground">
+                    {t('downloadPage.empty')}
+                  </div>
+                )}
 
-            {data && entries.length > 0 && (
-              <>
-                {primary && (
-                  <div className="rounded-2xl border border-primary/30 bg-gradient-to-br from-primary/10 via-card to-card p-5 shadow-sm ring-1 ring-primary/10 sm:p-6">
-                    <div className="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
-                      <div className="flex min-w-0 items-center gap-4">
-                        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-muted">
-                          <TargetIcon target={detected} className="h-6 w-6" />
-                        </div>
-                        <div className="min-w-0">
-                          <p className="text-xs font-medium uppercase tracking-wide text-primary">
-                            {t('downloadPage.recommended')}
-                          </p>
-                          <p className="mt-0.5 text-lg font-semibold leading-snug">{t(TARGET_LABEL_KEYS[detected])}</p>
-                          <p className="truncate font-mono text-xs text-muted-foreground">{primary.file}</p>
-                        </div>
+                {data && primary && (
+                  <div className="rounded-2xl border border-primary/30 bg-gradient-to-br from-primary/10 via-card to-card p-5 shadow-sm ring-1 ring-primary/10 sm:p-6 lg:p-8 2xl:p-12">
+                    <div className="flex min-w-0 items-center gap-4">
+                      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-muted lg:h-14 lg:w-14 2xl:h-20 2xl:w-20">
+                        <TargetIcon target={detected} className="h-6 w-6 lg:h-7 lg:w-7 2xl:h-10 2xl:w-10" />
                       </div>
-                      <Button asChild size="lg" className="w-full shrink-0 sm:w-auto">
-                        <a href={primary.url} download>
-                          <Download className="h-4 w-4" />
-                          {t('downloadPage.downloadVersion', { version: data.version })}
-                        </a>
-                      </Button>
+                      <div className="min-w-0">
+                        <p className="text-xs font-medium uppercase tracking-wide text-primary">
+                          {t('downloadPage.recommended')}
+                        </p>
+                        <p className="mt-0.5 text-lg font-semibold leading-snug lg:text-xl 2xl:text-3xl">{t(TARGET_LABEL_KEYS[detected])}</p>
+                        <p className="truncate font-mono text-xs text-muted-foreground">{primary.file}</p>
+                      </div>
                     </div>
+                    <Button asChild size="lg" className="mt-5 w-full 2xl:mt-8 2xl:h-14 2xl:text-lg">
+                      <a href={primary.url} download>
+                        <Download className="h-4 w-4" />
+                        {t('downloadPage.downloadVersion', { version: data.version })}
+                      </a>
+                    </Button>
                     <div className="mt-5 flex items-start gap-2.5 rounded-lg bg-muted/50 px-3 py-2.5 text-sm text-muted-foreground">
                       <Info className="mt-0.5 h-4 w-4 shrink-0" />
                       <p>{t(TARGET_HINT_KEYS[detected])}</p>
                     </div>
                   </div>
                 )}
+              </div>
+            </div>
 
+            {data && entries.length > 0 && (
+              <>
                 {others.length > 0 && (
                   <section className="space-y-3">
                     <h2 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
                       {primary ? t('downloadPage.otherPlatforms') : t('downloadPage.allPlatforms')}
                     </h2>
-                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    <div className="grid gap-3 sm:grid-cols-2 md:grid-cols-3 lg:gap-4 2xl:gap-6">
                       {others.map((d) => {
                         const target = d.target as Target
                         const label = t(TARGET_LABEL_KEYS[target])
@@ -184,7 +186,7 @@ export default function DownloadPage() {
                             href={d.url}
                             download
                             aria-label={label}
-                            className="group flex flex-col gap-3 rounded-xl border border-border bg-card p-4 transition-all hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            className="group flex flex-col gap-3 rounded-xl border border-border bg-card p-4 transition-all hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:p-5 2xl:p-8"
                           >
                             <div className="flex items-center gap-3">
                               <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-muted">
