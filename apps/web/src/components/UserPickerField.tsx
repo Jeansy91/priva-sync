@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { User as UserIcon, X, ChevronDown, Loader2 } from 'lucide-react'
-import { Input, cn } from '@privasync/ui'
+import { User as UserIcon, UserPlus, X, ChevronDown, Loader2 } from 'lucide-react'
+import { cn } from '@privasync/ui'
 import { useTranslation } from '@privasync/i18n'
 import type { UserSummary } from '@privasync/api-client'
 import { apiClient } from '../store/auth'
@@ -61,6 +61,8 @@ export function UserPickerField({ selected, onSelect, onClear, exclude = [], pla
     return () => document.removeEventListener('mousedown', handler)
   }, [open])
 
+  const ph = placeholder ?? t('shares.targetUserPlaceholder')
+
   if (selected) {
     return (
       <div className="flex w-full items-center gap-2 rounded-lg border border-input bg-background px-3 py-2 text-sm">
@@ -80,21 +82,28 @@ export function UserPickerField({ selected, onSelect, onClear, exclude = [], pla
 
   return (
     <div ref={containerRef} className="relative">
-      <Input
-        type="text"
-        value={query}
-        onChange={(e) => { setQuery(e.target.value); setOpen(true) }}
-        onFocus={() => setOpen(true)}
-        onClick={() => setOpen(true)}
-        autoComplete="off"
-        placeholder={placeholder ?? t('shares.targetUserPlaceholder')}
-        className={cn('h-auto rounded-lg px-3 py-2 shadow-none', trailing ? 'pr-36' : 'pr-8')}
-      />
-      {trailing && <div className="absolute right-1.5 top-1/2 -translate-y-1/2">{trailing}</div>}
-      {!trailing && <ChevronDown className={cn(
-        'pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground transition-transform',
-        open && 'rotate-180',
-      )} />}
+      <div className="flex h-10 items-center rounded-lg border border-input bg-background transition-colors focus-within:ring-2 focus-within:ring-ring">
+        <UserPlus className="ml-3 hidden h-4 w-4 shrink-0 text-muted-foreground sm:block" />
+        <input
+          type="text"
+          value={query}
+          onChange={(e) => { setQuery(e.target.value); setOpen(true) }}
+          onFocus={() => setOpen(true)}
+          onClick={() => setOpen(true)}
+          autoComplete="off"
+          placeholder={ph}
+          aria-label={ph}
+          className="min-w-0 flex-1 text-ellipsis bg-transparent pl-3 pr-2.5 py-2 text-sm sm:pl-2.5 outline-hidden placeholder:text-muted-foreground"
+        />
+        {trailing ? (
+          <>
+            <div className="h-5 w-px shrink-0 bg-border" />
+            <div className="shrink-0 pl-1 pr-1">{trailing}</div>
+          </>
+        ) : (
+          <ChevronDown className={cn('mr-2.5 h-4 w-4 shrink-0 text-muted-foreground transition-transform', open && 'rotate-180')} />
+        )}
+      </div>
       {open && (
         <div className="absolute left-0 right-0 top-full mt-1 z-30 max-h-48 overflow-y-auto rounded-lg border border-border bg-popover py-1 shadow-lg">
           {loading ? (

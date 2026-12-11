@@ -1325,7 +1325,7 @@
     "expiry30": "in 30 Tagen",
     "expiryCustom": "Datum wählen…",
     "done": "Fertig",
-    "addPlaceholder": "Name oder Benutzername hinzufügen…",
+    "addPlaceholder": "Person hinzufügen…",
     "addRole": "Rolle für neue Personen",
     "until": "bis {{date}}",
     "setExpiryItem": "Ablaufdatum festlegen…",

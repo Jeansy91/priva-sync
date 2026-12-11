@@ -20,8 +20,8 @@ Der Dialog heißt **„Name“ teilen** und besteht aus zwei Teilen: den Persone
 
 ## Mit Personen teilen
 
-1. Wähle die Rolle im kleinen Dropdown im Suchfeld: **Kann ansehen** oder **Kann bearbeiten**.
-2. Fang im Feld **Name oder Benutzername hinzufügen…** an zu tippen und wähle den Nutzer aus den Ergebnissen.
+1. Wähle die Rolle im kleinen Dropdown im Suchfeld: **Kann ansehen** oder **Kann bearbeiten**. Dateien lassen sich nur zum Ansehen teilen, deshalb erscheint das Dropdown nur bei Ordnern.
+2. Fang im Feld **Person hinzufügen…** an zu tippen und wähle den Nutzer aus den Ergebnissen.
 
 Die Person wird sofort hinzugefügt und bekommt eine E-Mail, wenn dein Administrator E-Mail eingerichtet hat. Die Liste **Personen mit Zugriff** zeigt dich als **Besitzer** und alle, die du eingeladen hast.
 

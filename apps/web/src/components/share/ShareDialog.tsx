@@ -212,7 +212,7 @@ function ShareDialogBody({ rootID, rootName, path, isDir, onClose, onChanged }: 
 
   return (
     <Dialog open onOpenChange={(o) => { if (!o) onClose() }}>
-      <DialogContent className="max-w-md text-sm">
+      <DialogContent className="w-[calc(100vw-2rem)] max-w-md text-sm">
         <DialogHeader className="mb-3">
           <DialogTitle className="truncate text-base">{t('shareDialog.title', { name: baseName(rootName, path) })}</DialogTitle>
           <DialogDescription className="truncate font-mono text-[13px]">{displayPath(rootName, path)}</DialogDescription>
@@ -240,15 +240,16 @@ function ShareDialogBody({ rootID, rootName, path, isDir, onClose, onChanged }: 
                 onClear={() => {}}
                 exclude={excludeIds}
                 placeholder={t('shareDialog.addPlaceholder')}
-                trailing={
+                trailing={isDir ? (
                   <InlineSelect
-                    value={isDir ? addRole : 'read'}
+                    value={addRole}
                     options={roleOptions}
                     onChange={(v) => setAddRole(v as Role)}
                     disabled={busy}
                     ariaLabel={t('shareDialog.addRole')}
+                    className="text-muted-foreground hover:text-foreground"
                   />
-                }
+                ) : undefined}
               />
 
               {/* People with access */}

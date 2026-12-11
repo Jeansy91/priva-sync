@@ -1325,7 +1325,7 @@
     "expiry30": "in 30 days",
     "expiryCustom": "Pick a date…",
     "done": "Done",
-    "addPlaceholder": "Add a name or username…",
+    "addPlaceholder": "Add people…",
     "addRole": "Role for new people",
     "until": "until {{date}}",
     "setExpiryItem": "Set expiry date…",
