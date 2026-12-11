@@ -105,10 +105,9 @@ describe('ShareDialog', () => {
   it('bietet für Dateien keine Bearbeiten-Rolle an', async () => {
     const view = setup([pubEntry()], { isDir: false })
     await view.findByDisplayValue(/\/s\/tokr$/)
-    // File shares: no role dropdown for the link and no edit role for new people.
+    // File shares: no role dropdown for the link and no role dropdown for new people either (they get read).
     expect(view.queryByRole('button', { name: /Rolle des Links/ })).toBeNull()
-    await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Rolle für neue Personen: Kann ansehen' })) })
-    expect(view.queryByRole('menuitem', { name: 'Kann bearbeiten' })).toBeNull()
+    expect(view.queryByRole('button', { name: /Rolle für neue Personen/ })).toBeNull()
   })
 
   it('deaktiviert den Link erst nach Bestätigung (DELETE)', async () => {
@@ -143,7 +142,7 @@ describe('ShareDialog', () => {
     const view = setup([])
     vi.spyOn(apiClient.users, 'search').mockResolvedValue([{ id: 'u-9', username: 'carla' }])
     await view.findByText('Nur eingeladene Personen')
-    await act(async () => { fireEvent.focus(view.getByPlaceholderText(/Name oder Benutzername/)) })
+    await act(async () => { fireEvent.focus(view.getByPlaceholderText(/Person hinzufügen/)) })
     const item = await view.findByText('carla')
     await act(async () => { fireEvent.click(item) })
     await waitFor(() => expect(create).toHaveBeenCalledWith('r-1', {

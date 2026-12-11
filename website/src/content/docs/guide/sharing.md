@@ -20,8 +20,8 @@ The dialog is called **Share "name"** and has two parts, the people with access 
 
 ## Share with people
 
-1. Choose the role in the small drop-down inside the search field: **Can view** or **Can edit**.
-2. In the field **Add a name or username…**, start typing and pick the user from the results.
+1. Choose the role in the small drop-down inside the search field: **Can view** or **Can edit**. Files can only be shared for viewing, so the drop-down only appears for folders.
+2. In the field **Add people…**, start typing and pick the user from the results.
 
 The person is added right away, and they receive an e-mail if your administrator has set up e-mail. The list **People with access** shows you as the **Owner** and everyone you invited.
 
