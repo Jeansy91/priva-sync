@@ -1,72 +1,115 @@
-# PrivaSync
+<p align="center"><b>English</b> · <a href="README.de.md">Deutsch</a></p>
 
-Self-hosted file sync for individuals and small teams, with a Go server, a React web UI and a Tauri desktop client that supports Windows Cloud Files placeholders.
+<p align="center">
+  <br>
+  <img src="apps/web/public/logo.png" height="96" alt="PrivaSync">
+</p>
 
-[![CI](https://github.com/Jeansy91/priva-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/Jeansy91/priva-sync/actions/workflows/ci.yml)
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
-[![Ko-fi](https://img.shields.io/badge/support-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/jeansy91)
+<h1 align="center">PrivaSync</h1>
 
-PrivaSync mirrors your files between several clients and one central server. The server stores files as plain files on disk, so you can browse them directly on the host. PostgreSQL only holds the index and metadata and can be rebuilt from the data directory. Correctness comes before speed: no data loss, not even on conflicts.
+<h3 align="center">Your files. Your server. In sync.</h3>
 
-## Features
+<p align="center">
+  PrivaSync is self-hosted file sync for individuals and small teams.<br>
+  Your server keeps your files as plain files on disk, conflicts never lose work,<br>
+  and on Windows files show up in Explorer and download only when you open them.
+</p>
 
-- Bidirectional sync between the server and any number of desktop clients, with a custom sync engine written in Rust
-- Delta sync with BLAKE3 and chunked, resumable uploads for large files
-- Conflicts are never overwritten: the losing version is kept as a copy and can be resolved in the web UI
-- Windows Cloud Files placeholders: files appear in Explorer and are downloaded on demand
-- Web UI for browsing, uploading, searching, previewing and managing files
-- Trash that counts toward the user quota, with restore
-- Public share links (optional password and expiry) and shares with other users (read or read and write)
-- Optional office document preview and editing through an external OnlyOffice-compatible document server
-- WebDAV access for rclone, Windows Explorer and other WebDAV clients, using per-device app passwords
-- Sign-in with TOTP two-factor authentication (with backup codes) or passkeys (WebAuthn)
-- Admin area: users, quotas, audit log, devices and background jobs
-- E-mail notifications through your own SMTP server (opt-in)
-- Desktop clients update themselves with signed updates; the server always offers the client version that matches its own
-- Web UI in German and English
+<p align="center">
+  <a href="#server-in-five-minutes"><img src="docs/badges/server.svg" height="56" alt="Self-host the server: Docker image on GHCR"></a>
+  <a href="https://github.com/Jeansy91/priva-sync/releases/latest/download/privasync-windows-x86_64-setup.exe"><img src="docs/badges/windows.svg" height="56" alt="Download the Windows client"></a>
+  <a href="https://github.com/Jeansy91/priva-sync/releases/latest/download/privasync-darwin-aarch64.dmg"><img src="docs/badges/macos.svg" height="56" alt="Download the macOS client"></a>
+  <a href="https://github.com/Jeansy91/priva-sync/releases/latest/download/privasync-linux-x86_64.AppImage"><img src="docs/badges/linux.svg" height="56" alt="Download the Linux AppImage"></a>
+</p>
 
-## Screenshots
+<p align="center">
+  <a href="https://jeansy91.github.io/priva-sync/">Website</a> ·
+  <a href="https://jeansy91.github.io/priva-sync/admin/installation/">Handbook</a> ·
+  <a href="#installation">Installation</a> ·
+  <a href="https://github.com/Jeansy91/priva-sync/releases">Releases</a> ·
+  <a href="https://github.com/Jeansy91/priva-sync/issues">Report a bug</a>
+</p>
 
-![Files view with folder tree and detail panel](docs/images/files-light.png)
+<p align="center">
+  <a href="https://github.com/Jeansy91/priva-sync/releases/latest"><img src="https://img.shields.io/github/v/release/Jeansy91/priva-sync?sort=semver&amp;style=flat&amp;label=release" alt="Latest release"></a>
+  <a href="https://github.com/Jeansy91/priva-sync/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Jeansy91/priva-sync/ci.yml?branch=main&amp;style=flat&amp;label=CI" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Jeansy91/priva-sync?style=flat" alt="License: AGPL-3.0"></a>
+  <a href="https://ko-fi.com/jeansy91"><img src="https://img.shields.io/badge/support-Ko--fi-FF5E5B?style=flat&amp;logo=ko-fi&amp;logoColor=white" alt="Ko-fi"></a>
+</p>
 
-| Conflict resolution | Shares |
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/files-dark.png">
+    <img src="docs/images/files-light.png" width="800" alt="The PrivaSync web UI with folder tree, file list and detail panel">
+  </picture>
+</p>
+
+> [!NOTE]
+> PrivaSync is young and under active development. If something does not work,
+> please [report it](https://github.com/Jeansy91/priva-sync/issues).
+
+## What PrivaSync does differently
+
+<p align="center">
+  <img src="docs/images/conflict-resolve.png" width="49%" alt="Resolving a sync conflict with a side-by-side comparison">
+  <img src="docs/images/files-grid-light.png" width="49%" alt="Files in the grid view with thumbnails">
+</p>
+
+**Plain files on disk.** The server stores your files as plain files, so you can browse them directly on the host. PostgreSQL only holds the index and metadata and can be rebuilt from the data directory.
+
+**Conflicts never lose work.** Nothing is overwritten: the losing version is kept as a copy and can be resolved in the web UI. Correctness comes before speed.
+
+**Files on demand.** On Windows, files appear in Explorer through Cloud Files placeholders and are downloaded only when you need them.
+
+**Only send what changed.** Delta sync with BLAKE3 and chunked, resumable uploads for large files, driven by a custom sync engine written in Rust.
+
+## For admins
+
+<p align="center">
+  <img src="docs/images/admin-users.png" width="32%" alt="User management with quotas">
+  <img src="docs/images/admin-devices.png" width="32%" alt="Registered desktop clients">
+  <img src="docs/images/audit-log.png" width="32%" alt="Audit log">
+</p>
+
+**One Docker Compose stack.** The server (with the web UI) and PostgreSQL, with a ready-made image on the GitHub Container Registry.
+
+**Everything in view.** Users and quotas, audit log, devices and background jobs live in the admin area. E-mail notifications go through your own SMTP server and are opt-in.
+
+**Clients that match the server.** Desktop clients update themselves with signed updates, and the server always offers the client version that matches its own.
+
+## For everyone using it
+
+<p align="center">
+  <img src="docs/images/shares.png" width="49%" alt="Shares with users and public links">
+  <img src="docs/images/trash.png" width="49%" alt="Trash with storage usage">
+</p>
+
+- **Web UI** for browsing, uploading, searching, previewing and managing files, in German and English
+- **Sharing** with public links (optional password and expiry) or with other users (read, or read and write)
+- **Trash** with restore, counted toward your quota
+- **Office documents** can be previewed and edited through an external OnlyOffice-compatible document server (optional)
+- **WebDAV** for rclone, Windows Explorer and other clients, using per-device app passwords
+- **Strong sign-in** with TOTP two-factor authentication (with backup codes) or passkeys (WebAuthn)
+
+## The small print
+
+- The server runs as a fixed non-root user (10001) inside the container
+- One server serves the web UI, the REST API (with live updates over SSE) and WebDAV
+- The desktop sync engine is written in Rust
+- Technical documentation in the repository is written in German, code comments are in English
+
+## Requirements
+
+| | |
 |---|---|
-| ![Resolving a sync conflict with a side-by-side comparison](docs/images/conflict-resolve.png) | ![Shares with users and public links](docs/images/shares.png) |
-| **Dark mode** | **Grid view** |
-| ![Files view in dark mode](docs/images/files-dark.png) | ![Files in the grid view with thumbnails](docs/images/files-grid-light.png) |
+| Server | Linux host with Docker Engine and the Compose plugin (the image is built for `linux/amd64`). PostgreSQL comes with the bundled compose file. |
+| Windows | Windows 10 or 11, x64 (placeholder files need Windows 10 version 1709 or newer) |
+| macOS | Apple Silicon or Intel |
+| Linux | x64, as an AppImage |
 
-<details>
-<summary>More: trash, user management, devices, audit log</summary>
+## Installation
 
-![Trash with storage usage](docs/images/trash.png)
-![User management with quotas](docs/images/admin-users.png)
-![Registered desktop clients](docs/images/admin-devices.png)
-![Audit log](docs/images/audit-log.png)
-
-</details>
-
-## Architecture
-
-PrivaSync is a monorepo. See [docs/architecture.md](docs/architecture.md) for the full overview.
-
-| Path | Component | Technology |
-|---|---|---|
-| [`apps/server`](apps/server) | Server: REST API, WebDAV, sync engine | Go, chi, PostgreSQL |
-| [`apps/web`](apps/web) | Web UI | React, TypeScript, Vite |
-| [`apps/desktop`](apps/desktop) | Desktop client | Tauri 2 (Rust and React) |
-| [`packages/api-client`](packages/api-client) | Typed API bindings shared by web and desktop | TypeScript |
-| [`packages/ui`](packages/ui) | Shared UI components and design tokens | React, Tailwind CSS |
-| [`packages/i18n`](packages/i18n) | Shared translations | TypeScript |
-
-```
-Desktop (Tauri) ─┐
-Browser (React) ─┼── REST + SSE ──► Server (Go) ──► PostgreSQL (index, metadata)
-rclone / WebDAV ─┘                       └────────► /data (plain files)
-```
-
-## Quick start
-
-### Docker Compose (recommended)
+### Server in five minutes
 
 A ready-made server image, including the web UI, is published to the GitHub Container Registry on every release: `ghcr.io/jeansy91/privasync-server`.
 
@@ -94,27 +137,39 @@ A ready-made server image, including the web UI, is published to the GitHub Cont
 
 The web UI and the REST API run on `http://localhost:8080`, WebDAV on port `8081`. Set `BASE_URL` and `CORS_ORIGINS` to the public URL of your instance, for example `https://sync.example.com`, and run PrivaSync behind a TLS-terminating reverse proxy.
 
-Settings come from environment variables or from a mounted `config/config.yaml` (template: [`apps/server/config.example.yaml`](apps/server/config.example.yaml)). Environment variables follow the format `PRIVASYNC_<SECTION>__<FIELD>`, with **one** underscore after `PRIVASYNC` and a double underscore between levels. For example `server.base_url` becomes `PRIVASYNC_SERVER__BASE_URL` and `database.url` becomes `PRIVASYNC_DATABASE__URL`. Environment variables win over the config file.
-
+> [!WARNING]
 > **Run exactly one server instance.** `--scale server=2` is not supported: tokens live in process memory, the SSE hub is process-local and the outbox relies on a single worker. A second instance causes broken downloads, missing live updates and duplicate e-mails. See [ADR-0039](docs/adr/0039-single-server-instance.md).
 
+> [!IMPORTANT]
 > **Behind a reverse proxy, set `TRUSTED_PROXIES`.** Otherwise the server sees every user under the proxy address and rate limit, login lockout and audit log lose their meaning.
 
-More on configuration, reverse proxy, WebDAV and the optional office preview: [docs/deployment.md](docs/deployment.md).
+Settings come from environment variables or a mounted `config/config.yaml` (template: [`apps/server/config.example.yaml`](apps/server/config.example.yaml)). Environment variables win over the config file.
+More on configuration, reverse proxy, backup and updating is in the handbook:
+[Installation](https://jeansy91.github.io/priva-sync/admin/installation/),
+[configuration](https://jeansy91.github.io/priva-sync/admin/configuration/),
+[reverse proxy](https://jeansy91.github.io/priva-sync/admin/reverse-proxy/),
+[backup and restore](https://jeansy91.github.io/priva-sync/admin/backup-and-restore/),
+[updating](https://jeansy91.github.io/priva-sync/admin/updating/).
+The repository version is [docs/deployment.md](docs/deployment.md) (German).
 
 ### Desktop client
 
-Download the client for your system from the [Releases](https://github.com/Jeansy91/priva-sync/releases) page:
+<p>
+  <a href="https://github.com/Jeansy91/priva-sync/releases/latest/download/privasync-windows-x86_64-setup.exe"><img src="docs/badges/windows.svg" height="56" alt="Download the Windows client"></a>
+  <a href="https://github.com/Jeansy91/priva-sync/releases/latest/download/privasync-darwin-aarch64.dmg"><img src="docs/badges/macos.svg" height="56" alt="Download the macOS client"></a>
+  <a href="https://github.com/Jeansy91/priva-sync/releases/latest/download/privasync-linux-x86_64.AppImage"><img src="docs/badges/linux.svg" height="56" alt="Download the Linux AppImage"></a>
+</p>
 
-- **Windows (x86_64):** `privasync-windows-x86_64-setup.exe`
-- **Linux (x86_64):** `privasync-linux-x86_64.AppImage` (make it executable and run it)
-- **macOS (Apple Silicon / Intel):** `privasync-darwin-aarch64.dmg` / `privasync-darwin-x86_64.dmg`
+Start the client, enter the URL of your server and sign in. On Intel Macs use [`privasync-darwin-x86_64.dmg`](https://github.com/Jeansy91/priva-sync/releases/latest/download/privasync-darwin-x86_64.dmg). On Linux, make the AppImage executable and run it. All versions are on the [releases page](https://github.com/Jeansy91/priva-sync/releases). The client then updates itself: your server offers the client version that matches its own and points the updater at the GitHub release. This only works while the GitHub repository is public, because the downloads are anonymous.
 
-Start the client, enter the URL of your server and sign in. The client then updates itself: your server offers the client version that matches its own and points the updater at the GitHub release. This only works while the GitHub repository is public, because the downloads are anonymous.
+<details>
+<summary><b>First start, signing and updates</b></summary>
 
 The builds are not signed with a paid code-signing certificate, so Windows SmartScreen may warn on first start: choose "More info", then "Run anyway". The macOS builds are not notarized either: open the app via right click, "Open". Updates are verified with an Ed25519 signature before they are installed. Background in [docs/releasing.md](docs/releasing.md).
 
-## Development
+</details>
+
+## Building from source
 
 Requirements: Go, Node.js with pnpm, the Rust toolchain (for the desktop client) and PostgreSQL.
 
@@ -130,26 +185,35 @@ Run the tests with `make test-server`, `pnpm --filter @privasync/web test`, `pnp
 
 ## Documentation
 
-- [Documentation index](docs/README.md)
-- [Architecture overview](docs/architecture.md) and [specification](SPEC.md)
-- [Architecture Decision Records](docs/adr/README.md): **design decisions and their reasoning are written down here**, one record per decision
-- [Deployment](docs/deployment.md), [development](docs/development.md) and [releasing](docs/releasing.md)
-- [Glossary](docs/glossary.md)
+- [Handbook and website](https://jeansy91.github.io/priva-sync/): installation, operation and use, in English and German
+- [Documentation index](docs/README.md), [architecture overview](docs/architecture.md) and [specification](SPEC.md)
+- [Architecture Decision Records](docs/adr/README.md): **design decisions and their reasoning are written down here, one record per decision**
+- [Deployment](docs/deployment.md), [development](docs/development.md) and [releasing](docs/releasing.md), [glossary](docs/glossary.md)
 
-The technical documentation is written in German. Code comments are in English.
+The technical documentation in the repository is written in German. Code comments are in English.
+
+## How PrivaSync is built
+
+PrivaSync is a hobby project, and I want to be open about what that means. Almost all code, tests and documentation are written with [Claude Code](https://claude.com/claude-code), Anthropic's coding assistant, working together with me. Every commit it worked on says so with a `Co-Authored-By` line.
+
+I decide what PrivaSync does and how it feels. I review the changes and test them. On top of that, every change goes through tests and security scans in CI, and releases are built only by GitHub from the public source code.
+
+PrivaSync itself has no AI features and sends nothing to AI services. AI makes mistakes, and so do I. If something looks wrong, please [tell me](https://github.com/Jeansy91/priva-sync/issues).
 
 ## Contributing
 
-Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) first.
+Bug reports, ideas, pull requests and translations are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) first.
 
 ## Security
 
 Please report vulnerabilities privately, not in a public issue. See [SECURITY.md](SECURITY.md).
 
+## Support
+
+A [star on GitHub](https://github.com/Jeansy91/priva-sync) takes one click and helps others find PrivaSync. If you like it, you can support its development on Ko-fi.
+
+<a href="https://ko-fi.com/jeansy91"><img src="docs/badges/kofi.svg" height="56" alt="Buy me a coffee on Ko-fi"></a>
+
 ## License
 
 PrivaSync is free software under the [GNU Affero General Public License v3.0](LICENSE). If you run a modified version for other people, for example as a hosted service, you have to offer them your modified source code.
-
-## Support
-
-If you like PrivaSync, you can support its development on [Ko-fi](https://ko-fi.com/jeansy91).
