@@ -15,3 +15,13 @@ const section = find(sidebar);
 ---
 {section && <p class="ps-crumb">{section}</p>}
 <Default {...Astro.props}><slot /></Default>
+<script>
+  // Wrap Markdown tables in a rounded scroll container.
+  document.querySelectorAll<HTMLTableElement>('.sl-markdown-content table').forEach((t) => {
+    if (t.closest('.not-content') || t.parentElement?.classList.contains('ps-table')) return;
+    const w = document.createElement('div');
+    w.className = 'ps-table';
+    t.replaceWith(w);
+    w.append(t);
+  });
+</script>
