@@ -1,0 +1,11 @@
+---
+import Default from '@astrojs/starlight/components/Hero.astro';
+import desktopPkg from '../../../apps/desktop/package.json';
+const version: string = desktopPkg.version; // same source as Download.astro (ADR-0054)
+const lang = Astro.locals.starlightRoute.locale === 'de' ? 'de' : 'en';
+const label = lang === 'de' ? 'Open Source' : 'Open source';
+---
+<div class="ps-hero-wrap">
+  <p class="ps-pill"><span class="ps-dot" aria-hidden="true"></span>{label} · AGPL-3.0 · v{version}</p>
+  <Default {...Astro.props}><slot /></Default>
+</div>

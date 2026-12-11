@@ -1,0 +1,224 @@
+---
+title: Desktop-Client
+description: Installiere den PrivaSync-Desktop-Client, verbinde ihn mit deinem Server und halte Ordner unter Windows, macOS und Linux synchron.
+sidebar:
+  order: 2
+---
+
+import { Steps, Tabs, TabItem, Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+Der Desktop-Client hält Ordner auf deinem Computer in beide Richtungen mit deinem PrivaSync-Server synchron. Er läuft unauffällig im Hintergrund, zeigt seinen Zustand im Infobereich der Taskleiste (Systemtray) und aktualisiert sich selbst.
+
+<CardGrid>
+  <Card title="Zwei-Wege-Sync" icon="random">
+    Änderungen auf deinem Computer gehen zum Server, Änderungen auf dem Server kommen auf deinen Computer.
+  </Card>
+  <Card title="Dateien bei Bedarf" icon="cloud-download">
+    Unter Windows erscheinen Dateien sofort im Explorer und werden erst heruntergeladen, wenn du sie öffnest.
+  </Card>
+  <Card title="Sicher durch Design" icon="approve-check">
+    Konflikte überschreiben nie etwas. Beide Versionen bleiben erhalten, bis du entscheidest.
+  </Card>
+  <Card title="Aktualisiert sich selbst" icon="rocket">
+    Jedes Update wird per Signatur geprüft und automatisch installiert.
+  </Card>
+</CardGrid>
+
+## Installieren
+
+Lade den Client für dein System von der [neuesten Version auf GitHub](https://github.com/Jeansy91/priva-sync/releases/latest) herunter. Du kannst auch in der Seitenleiste der Weboberfläche deines Servers **Client herunterladen** öffnen, wo dir die passende Datei für dein System empfohlen wird.
+
+<Tabs syncKey="os">
+  <TabItem label="Windows">
+1. Lade `privasync-windows-x86_64-setup.exe` herunter und führe die Datei aus.
+2. Wenn Windows SmartScreen warnt, wähle **Weitere Informationen** und dann **Trotzdem ausführen**. Die Builds sind nicht mit einem kostenpflichtigen Code-Signing-Zertifikat signiert.
+3. Schließe den Installer ab und starte PrivaSync.
+
+Platzhalterdateien (Dateien bei Bedarf) erfordern Windows 10 ab Version 1709.
+  </TabItem>
+  <TabItem label="macOS">
+1. Lade die `.dmg` herunter, die zu deinem Mac passt: `privasync-darwin-aarch64.dmg` für Apple Silicon oder `privasync-darwin-x86_64.dmg` für Intel.
+2. Öffne sie und zieh PrivaSync in den Ordner **Programme**.
+3. Die App ist nicht von Apple notarisiert. Klicke beim ersten Start mit der rechten Maustaste auf die App und wähle **Öffnen**.
+  </TabItem>
+  <TabItem label="Linux">
+1. Lade `privasync-linux-x86_64.AppImage` herunter.
+2. Mach die Datei ausführbar und starte sie:
+
+   ```bash
+   chmod +x privasync-linux-x86_64.AppImage
+   ./privasync-linux-x86_64.AppImage
+   ```
+  </TabItem>
+</Tabs>
+
+## Mit deinem Server verbinden
+
+<Steps>
+
+1. Starte PrivaSync. Beim ersten Start siehst du **Mit deinem Server verbinden**.
+
+2. Gib die **Server-Adresse (Web-URL)** ein, zum Beispiel `https://cloud.example.com`. PrivaSync prüft die Adresse und zeigt **PrivaSync-Instanz gefunden**, wenn es die richtige ist.
+
+3. Gib deinen **Benutzernamen** und dein **Passwort** ein und wähle **Anmelden**.
+
+4. Wenn dein Konto die Zwei-Faktor-Authentifizierung nutzt, gib den **Authenticator-Code** ein. Wenn du deine Authenticator-App nicht erreichen kannst, wähle **Backup-Code verwenden**.
+
+5. Du landest auf der Seite **Synchronisation**. Sie ist leer, bis du einen Sync-Ordner hinzufügst.
+
+</Steps>
+
+<Aside type="note">
+Gleich nachdem du die Server-Adresse eingegeben hast, prüft der Client, ob eine neuere Client-Version verfügbar ist, und installiert sie, bevor du dich anmeldest. Du siehst dann kurz **Suche nach Updates…** oder **Update wird geladen…**. Das ist normal und passiert nur, wenn es ein Update gibt.
+</Aside>
+
+## Auswählen, was synchronisiert wird
+
+Wähle auf der Seite **Synchronisation** die Option **Sync-Ordner hinzufügen**.
+
+<Steps>
+
+1. Wähle unter **Server-Ordner** mit **Vorhandenen Ordner wählen…** einen vorhandenen Sync-Ordner aus oder lege mit **Neuen Server-Ordner anlegen** einen neuen an. Ein neuer Ordner wird beim Hinzufügen auf dem Server erstellt.
+
+2. Wähle unter **Lokaler Pfad** die Option **Ordner auswählen…** und bestimme, wo die Dateien auf deinem Computer liegen sollen.
+
+3. Wähle einen **Download-Modus** (siehe unten) und bestätige mit **Hinzufügen**.
+
+</Steps>
+
+Ordner, die andere mit dir geteilt haben, erscheinen im Bereich **Mit mir geteilt** unter **Verfügbare Freigaben**. Wähle neben einem **Hinzufügen** und einen lokalen Ordner, um die Synchronisation zu starten. Siehe [Teilen](/priva-sync/de/guide/sharing/). Gibt der Besitzer den Ordner nur zum Lesen frei, erhält der Ordner das Abzeichen **Nur-Lesen**, und deine lokalen Änderungen werden nicht hochgeladen.
+
+Jeder Ordner in der Liste hat Schaltflächen zum **Pausieren** und **Fortsetzen** der Synchronisation, zum **Entfernen** und einen Schalter zwischen den Download-Modi.
+
+### Download-Modi
+
+| Modus | Was passiert |
+|---|---|
+| **On-Demand** | Platzhalterdateien, Download bei Bedarf. Du siehst jede Datei, aber ihr Inhalt kommt erst auf deinen Computer, wenn du sie öffnest. |
+| **Sofort** | Alle Dateien direkt herunterladen. Alles wird lokal gespeichert. |
+
+<Tabs syncKey="os">
+  <TabItem label="Windows">
+Unter Windows stehen beide Modi zur Verfügung. Dateien bei Bedarf nutzen die Windows-Funktion Cloud Files, dieselbe Technik, die auch andere Cloud-Speicher-Apps verwenden. Platzhalter zeigen im Explorer ein Wolkensymbol, und eine Datei wird nach dem Öffnen zu einer normalen lokalen Datei.
+
+Du kannst einen Ordner jederzeit über die Modus-Schaltfläche in seiner Zeile umstellen.
+
+**Ganze Laufwerke.** Windows erlaubt keine Platzhalterdateien im Stammverzeichnis eines Laufwerks wie `D:\`. Ein Sync-Ordner im Laufwerks-Stammverzeichnis funktioniert einwandfrei, wird aber immer vollständig synchronisiert (**Sofort**). Die Liste weist dich mit dem Hinweis *Laufwerks-Root — Windows lässt hier keine Cloud-Dateien zu, der Ordner synchronisiert vollständig* darauf hin. Wenn du Dateien bei Bedarf möchtest, wähle stattdessen einen normalen Ordner.
+  </TabItem>
+  <TabItem label="macOS">
+Unter macOS lädt der Client Dateien vollständig herunter, sodass jede synchronisierte Datei Speicherplatz auf deinem Mac belegt.
+  </TabItem>
+  <TabItem label="Linux">
+Unter Linux lädt der Client Dateien vollständig herunter, sodass jede synchronisierte Datei Speicherplatz auf deinem Computer belegt.
+  </TabItem>
+</Tabs>
+
+### Einen Sync-Ordner entfernen
+
+Wähle bei einem Ordner **Entfernen** und bestätige. Der Ordner wird nicht mehr synchronisiert, und **die Daten auf dem Server bleiben unangetastet**. Unter Windows werden Platzhalterdateien, die nie heruntergeladen wurden, von deinem Computer gelöscht, und bereits heruntergeladene Dateien bleiben bestehen. Wenn du alles behalten möchtest, wähle **Erst alles herunterladen**. Das schaltet auf den Modus Sofort um und startet einen vollständigen Download. Danach kannst du den Ordner entfernen.
+
+## Integration in den Windows-Explorer
+
+<Tabs syncKey="os">
+  <TabItem label="Windows">
+**Statussymbole.** Dateien und Ordner in deinen Sync-Ordnern zeigen im Explorer ihren Zustand, also ob sie nur in der Cloud liegen, lokal verfügbar sind oder noch synchronisiert werden.
+
+**PrivaSync-Eintrag im Navigationsbereich.** Bei zwei oder mehr Sync-Ordnern zeigt der Explorer einen angehefteten Eintrag **PrivaSync**, der sie alle enthält.
+
+**Kontextmenü.** Klicke mit der rechten Maustaste auf eine einzelne Datei oder einen einzelnen Ordner in einem Sync-Ordner, um PrivaSync-Aktionen zu erhalten. Unter Windows 11 stehen sie im Hauptmenü.
+
+| Aktion | Was sie tut |
+|---|---|
+| **Im Web öffnen** | Öffnet das Element in der Weboberfläche |
+| **Teilen…** | Öffnet den Teilen-Dialog im Browser (wird bei Ordnern, die mit dir geteilt wurden, nicht angezeigt) |
+| **Immer auf diesem Gerät behalten** | Lädt das Element herunter und hält es lokal vor |
+| **Speicherplatz freigeben** | Macht ein heruntergeladenes Element wieder zu einem Platzhalter |
+| **Konflikt auflösen** | Erscheint, wenn das Element einen Sync-Konflikt hat |
+| **Von Synchronisation ausschließen** / **Wieder synchronisieren** | Überspringt das Element beim Hochladen oder stellt es wieder her |
+
+Das Menü erscheint nur bei einer Einzelauswahl innerhalb eines Sync-Ordners.
+
+**Lange Pfade.** Windows begrenzt Dateipfade auf 260 Zeichen, solange lange Pfade nicht aktiviert sind. Findet der Client längere Pfade, listet er sie unter **Pfad-Warnungen** auf und bietet **Lange Pfade aktivieren** an. Windows fragt dann nach Administratorrechten. Bereits laufende Programme, auch der Explorer, übernehmen die Änderung nach einem Neustart.
+  </TabItem>
+  <TabItem label="macOS">
+Eine Finder-Integration gibt es nicht. Du nutzt den synchronisierten Ordner wie jeden anderen Ordner, und das Tray-Symbol zeigt den Zustand.
+  </TabItem>
+  <TabItem label="Linux">
+Eine Integration in den Dateimanager gibt es nicht. Du nutzt den synchronisierten Ordner wie jeden anderen Ordner, und das Tray-Symbol zeigt den Zustand.
+  </TabItem>
+</Tabs>
+
+## Status und Tray-Symbol
+
+Der Client lebt im Systemtray. Sein Tooltip und die Statuszeile in der App zeigen, was er gerade tut.
+
+| Status | Bedeutung |
+|---|---|
+| **Synchronisiert** | Alles ist auf dem neuesten Stand |
+| **Synchronisiert…** | Dateien werden übertragen, mit der Anzahl der ausstehenden Dateien |
+| **Konflikt** | Mindestens eine Datei braucht deine Entscheidung |
+| **Server offline** | Der Server ist nicht erreichbar. Änderungen bleiben erhalten und werden synchronisiert, sobald er wieder da ist. |
+| **Nicht angemeldet** | Melde dich erneut an, um fortzufahren |
+| **Kein Sync-Ordner** | Füge einen Sync-Ordner hinzu, um loszulegen |
+
+Über das Tray-Menü kannst du die App **Öffnen**, **Jetzt synchronisieren**, zu den **Einstellungen** springen, einen lokalen Sync-Ordner über **Ordner öffnen** öffnen (gruppiert in **Sync-Ordner** und **Mit mir geteilt**), die Konflikte anzeigen oder **Beenden**. Wenn du das Fenster schließt, läuft der Client im Tray weiter.
+
+Verliert ein Sync-Ordner plötzlich einen großen Teil seiner Dateien, zum Beispiel weil ein Laufwerk getrennt wurde, spiegelt PrivaSync das nicht blind auf den Server. Es pausiert den Ordner und zeigt **Massenlöschung erkannt**. Du kannst dann wählen, die Dateien auch auf dem Server endgültig zu löschen, sie lokal wiederherzustellen, die Löschungen lokal zu übernehmen oder den Ordner mit **Pausiert lassen** erst später zu entscheiden.
+
+## Dateien von der Synchronisation ausschließen
+
+Manche Dateien sollten nie hochgeladen werden, etwa Systemdateien oder temporäre Dateien. Öffne die **Einstellungen** und such **Vom Sync ausschließen**. Die Liste verwendet die `.gitignore`-Syntax, ein Muster pro Zeile, und gilt für alle deine Sync-Ordner.
+
+```text
+# Kommentare beginnen mit einer Raute
+*.log
+build/
+/secret.txt
+!keep.log
+```
+
+- `*.log` überspringt jede Datei, die auf `.log` endet.
+- `build/` überspringt Ordner mit dem Namen `build` und alles darin.
+- `/secret.txt` überspringt nur die Datei auf oberster Ebene des Sync-Ordners.
+- `!keep.log` holt eine Datei zurück, die eine frühere Zeile ausgeschlossen hat.
+
+Der Client bringt bereits eine sinnvolle Liste mit, die Systemdateien wie `.DS_Store`, `Thumbs.db` und `desktop.ini`, temporäre und Sperrdateien sowie die temporären Hilfsdateien mancher Datenbanken abdeckt. Du kannst sie ändern, und **Standard wiederherstellen** bringt sie zurück. Wähle **Speichern**, um deine Änderungen zu übernehmen. Der Editor zeigt, wie viele Dateien aktuell ausgeschlossen sind, und markiert Zeilen, die er nicht versteht.
+
+Ausschlüsse wirken nur in eine Richtung: Sie verhindern, dass lokale Dateien hochgeladen werden. Dateien, die vom Server kommen, werden nie herausgefiltert.
+
+## Einstellungen
+
+In den **Einstellungen** kannst du außerdem:
+
+- die Anzahl der **Parallelen Uploads** ändern,
+- **Beim Anmelden starten** einschalten, damit PrivaSync nach deiner Anmeldung im Hintergrund startet,
+- die **Sprache** ändern, Deutsch oder Englisch,
+- unter **Über** die Version sehen und **Nach Updates suchen**.
+
+Im Kontomenü in der Kopfzeile findest du **Abmelden**, was die Synchronisation bis zur nächsten Anmeldung anhält, und **Entfernen**, was alle Sync-Ordner von diesem Client trennt und die lokalen Kontodaten löscht. Beides löscht nichts auf dem Server.
+
+## Updates
+
+Der Client aktualisiert sich selbst. Bei jedem Start fragt er deinen Server nach einer neueren Version und lädt sie, falls vorhanden, herunter, installiert sie und startet neu. Ein Hinweis im Vollbild zeigt den Fortschritt. Der Server bietet immer die Client-Version an, die zu ihm passt, sodass Server und Clients kompatibel bleiben.
+
+Jedes Update wird vor der Installation mit einer kryptografischen Signatur geprüft. Updates werden vom GitHub-Release der jeweiligen Version heruntergeladen, dein Computer braucht für diesen Schritt also Internetzugang zu GitHub. Welche Version dein Server anbietet, steuert dein Administrator.
+
+Du kannst auch von Hand prüfen: unter **Einstellungen**, **Über**, mit **Nach Updates suchen**.
+
+## Logdatei
+
+Wenn etwas nicht funktioniert, führt der Client ein Log. Es schreibt eine Datei pro Tag und behält die letzten sieben Tage.
+
+| System | Speicherort |
+|---|---|
+| Windows | `%LOCALAPPDATA%\io.github.jeansy91.privasync\logs` |
+| macOS | `~/Library/Logs/io.github.jeansy91.privasync` |
+| Linux | `~/.local/share/io.github.jeansy91.privasync/logs` (oder unterhalb von `$XDG_DATA_HOME`, falls gesetzt) |
+
+<Aside type="caution">
+Das Log enthält Dateipfade, Namen von Sync-Ordnern und deine Server-Adresse. Es bleibt auf deinem Computer, aber überlege dir, was es verrät, bevor du es an jemanden schickst.
+</Aside>
+
+## Konflikte
+
+Wenn du dieselbe Datei an zwei Orten bearbeitest, bevor sie synchronisiert sind, behält der Client beide Versionen und zeigt sie als Konflikt an. Siehe [Konflikte auflösen](/priva-sync/de/guide/conflicts/).

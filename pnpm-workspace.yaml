@@ -2,6 +2,7 @@ packages:
   - 'apps/web'
   - 'apps/desktop'
   - 'packages/*'
+  - 'website'
 allowBuilds:
   core-js: true
   es5-ext: true

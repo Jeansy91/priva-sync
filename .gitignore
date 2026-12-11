@@ -53,3 +53,6 @@ Thumbs.db
 
 # VSCode/Delve debug binaries (Windows)
 apps/server/cmd/server/__debug_bin*.exe*
+
+# Website (Astro)
+website/.astro/

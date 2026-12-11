@@ -1,0 +1,152 @@
+---
+title: Reverse-Proxy und HTTPS
+description: Betreibe PrivaSync hinter Caddy, nginx oder Traefik mit TLS, Live-Updates, WebDAV und großen Uploads.
+sidebar:
+  order: 4
+---
+
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+PrivaSync spricht auf zwei Ports unverschlüsseltes HTTP. Ein Reverse-Proxy beendet TLS und leitet den Datenverkehr weiter:
+
+| Upstream | Zweck | Empfohlener öffentlicher Name |
+| --- | --- | --- |
+| `server:8080` | Weboberfläche, REST-API, Live-Updates | `https://cloud.example.com` |
+| `server:8081` | WebDAV | `https://dav.example.com` (optional) |
+
+## Checkliste
+
+1. Setze in der `.env` `BASE_URL=https://cloud.example.com` und `CORS_ORIGINS=https://cloud.example.com`.
+2. Setze `TRUSTED_PROXIES` auf das Netzwerk, aus dem sich dein Proxy verbindet (siehe unten).
+3. **Deaktiviere das Response-Buffering** für den Web-/API-Host. Sonst kommen Live-Updates (Server-Sent Events unter `/api/v1/events`) verzögert oder gar nicht an.
+4. **Erhöhe oder entferne das Limit für die Request-Größe.** Der Server akzeptiert Uploads bis `MAX_UPLOAD_SIZE_MB` (Standard 10 GB). Chunk-Anfragen können bis zu 256 MiB groß sein.
+5. Erlaube lang laufende Anfragen. Der Server nutzt Idle-Timeouts, ein Upload oder Download schlägt also nur fehl, wenn er stockt.
+
+## Vertrauenswürdige Proxys
+
+Ist `TRUSTED_PROXIES` leer, ignoriert der Server `X-Forwarded-For` und `X-Real-IP` und sieht jede Anfrage als vom Proxy kommend. Rate-Limiting, Login-Sperre und Audit-Log behandeln dann alle Nutzer als eine einzige IP-Adresse.
+
+Setze den Wert auf das Netzwerk des Proxys, zum Beispiel wenn der Proxy im selben Docker-Netzwerk läuft:
+
+```ini
+TRUSTED_PROXIES=172.16.0.0/12
+```
+
+Den Adressbereich deines Docker-Netzwerks findest du mit `docker network inspect <network>`. Läuft der Proxy auf dem Host und verbindet sich über die Docker-Bridge, verwende das Netzwerk des Bridge-Gateways. Setze den Wert **nicht**, wenn kein Proxy davorsteht: Clients könnten sonst ihre eigene IP-Adresse fälschen. Sieht der Server Weiterleitungs-Header, während die Einstellung leer ist, schreibt er einmalig eine Warnung ins Log.
+
+<Aside type="note">
+Stelle sicher, dass dein Proxy einen vom Client gesendeten `X-Forwarded-For`-Header überschreibt statt ergänzt, sofern du dem Client nicht vertraust.
+</Aside>
+
+## Beispiele
+
+In allen Beispielen erreicht der Proxy den Container unter dem Namen `server`, etwa weil er sich das Compose-Netzwerk teilt.
+
+<Tabs>
+<TabItem label="Caddy">
+
+```caddy
+cloud.example.com {
+    reverse_proxy server:8080 {
+        flush_interval -1
+    }
+}
+
+dav.example.com {
+    reverse_proxy server:8081
+}
+```
+
+Caddy besorgt Zertifikate automatisch, hat standardmäßig kein Limit für die Request-Größe und reicht `X-Forwarded-For` weiter. `flush_interval -1` leitet Daten sofort weiter, damit Live-Updates ohne Verzögerung ankommen.
+
+</TabItem>
+<TabItem label="nginx">
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name cloud.example.com;
+
+    # ssl_certificate / ssl_certificate_key ...
+
+    client_max_body_size 0;          # the server enforces MAX_UPLOAD_SIZE_MB
+    proxy_request_buffering off;     # stream uploads instead of spooling to disk
+    proxy_buffering off;             # live updates (SSE)
+    proxy_read_timeout 1h;
+    proxy_send_timeout 1h;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+
+server {
+    listen 443 ssl http2;
+    server_name dav.example.com;
+
+    client_max_body_size 0;
+    proxy_request_buffering off;
+    proxy_buffering off;
+
+    location / {
+        proxy_pass http://127.0.0.1:8081;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+    }
+}
+```
+
+nginx begrenzt Request-Bodys standardmäßig auf 1 MB. Ohne `client_max_body_size` schlagen Uploads mit `413 Request Entity Too Large` fehl. Der Server sendet außerdem bei seinen Event- und ZIP-Streams `X-Accel-Buffering: no`, was nginx beachtet.
+
+Wenn du die Ports wie in der Beispiel-Compose-Datei auf dem Host veröffentlichst (`8080:8080`), verbindet sich nginx von der Adresse der Docker-Bridge und nicht von `127.0.0.1`. Passe `TRUSTED_PROXIES` entsprechend an.
+
+</TabItem>
+<TabItem label="Traefik">
+
+Labels am Dienst `server` (Traefik v3, Docker-Provider, Entrypoint `websecure`, Certificate Resolver `letsencrypt`):
+
+```yaml
+services:
+  server:
+    labels:
+      - traefik.enable=true
+
+      - traefik.http.routers.privasync.rule=Host(`cloud.example.com`)
+      - traefik.http.routers.privasync.entrypoints=websecure
+      - traefik.http.routers.privasync.tls.certresolver=letsencrypt
+      - traefik.http.routers.privasync.service=privasync
+      - traefik.http.services.privasync.loadbalancer.server.port=8080
+
+      - traefik.http.routers.privasync-dav.rule=Host(`dav.example.com`)
+      - traefik.http.routers.privasync-dav.entrypoints=websecure
+      - traefik.http.routers.privasync-dav.tls.certresolver=letsencrypt
+      - traefik.http.routers.privasync-dav.service=privasync-dav
+      - traefik.http.services.privasync-dav.loadbalancer.server.port=8081
+```
+
+Traefik puffert Antworten nicht und begrenzt Request-Bodys nicht, solange du die `buffering`-Middleware nicht hinzufügst. Füge sie für PrivaSync nicht hinzu. Wenn du am Entrypoint Response-Timeouts setzt (`respondingTimeouts`), wähle großzügige Werte oder `0`, damit lange Übertragungen nicht abgebrochen werden. Setze `TRUSTED_PROXIES` auf das Docker-Netzwerk, das Traefik verwendet.
+
+</TabItem>
+</Tabs>
+
+## WebDAV
+
+Der WebDAV-Listener auf Port 8081 braucht den vollständigen Satz an WebDAV-Methoden (`PROPFIND`, `PROPPATCH`, `MKCOL`, `COPY`, `MOVE`, `LOCK`, `UNLOCK`, `PUT`, `DELETE`) und muss den `Destination`-Header durchlassen. Caddy, nginx und Traefik leiten diese standardmäßig weiter. Schränke die Methoden weder in deinem Proxy noch in einer davorgeschalteten WAF ein.
+
+WebDAV akzeptiert das Kontopasswort **nicht**. Nutzer legen in der Weboberfläche Passwörter pro Gerät an, siehe [Sicherheit](/priva-sync/de/admin/security/).
+
+## Testen
+
+```bash
+curl -fsS https://cloud.example.com/healthz     # ok
+curl -N https://cloud.example.com/api/v1/events  # should answer 401 right away
+```
+
+Für einen Test der Live-Updates meldest du dich in zwei Browserfenstern an der Weboberfläche an und änderst in einem Fenster eine Datei. Das andere Fenster sollte sich nach kurzer Zeit aktualisieren. Passiert das erst nach einem Neuladen, puffert dein Proxy, siehe [Fehlerbehebung](/priva-sync/de/admin/troubleshooting/).

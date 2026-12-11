@@ -1,0 +1,128 @@
+---
+title: WebDAV access
+description: Connect rclone, Windows Explorer, macOS Finder and Linux file managers to PrivaSync over WebDAV with a device password.
+sidebar:
+  order: 6
+---
+
+import { Steps, Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+Besides the web interface and the desktop client, PrivaSync speaks **WebDAV**. That lets you use your files from programs that know nothing about PrivaSync, such as rclone, your file manager, or a backup tool, without installing the desktop client.
+
+WebDAV shows your sync folders as top-level folders. Everything you change there goes through the same checks as in the web interface, so your quota, sharing rules, live updates and conflict handling all apply.
+
+<Aside type="note">
+WebDAV does not synchronise. It works on the server's files directly, like a network drive. For automatic two-way sync of a folder, use the [desktop client](/priva-sync/guide/desktop-client/).
+</Aside>
+
+## Step 1: Create a device password
+
+**Your normal account password does not work for WebDAV.** WebDAV cannot ask for a second factor, so accepting the account password there would make two-factor authentication pointless. Instead, you create a separate **device password** for each device or program. If one is lost, you revoke just that one.
+
+<Steps>
+
+1. Open **Settings** in the web interface and find **Device passwords (WebDAV)** in the **Security** group.
+
+2. Choose **Create device password**.
+
+3. Under **For which device or program?** enter a name, for example `Laptop`, `rclone` or `Explorer`, and choose **Create**.
+
+4. Copy the password now. **It is shown only once.** Choose **Done** when you have saved it in your password manager.
+
+</Steps>
+
+The list shows when each device password was **Last used on** a date or that it was **Not used yet**, so you can spot forgotten ones. Choose **Revoke** to remove a password. That device loses WebDAV access immediately.
+
+You may be asked to confirm your account password when you create or revoke a device password.
+
+## Step 2: Find the WebDAV address
+
+WebDAV runs on its own port, separate from the web interface. With a default installation it is port `8081`, so the address looks like this.
+
+```text
+https://cloud.example.com:8081/
+```
+
+Your administrator may have put WebDAV on a different address, for example behind a reverse proxy on its own name. If the address above does not work, ask them for the correct one. Use `https` whenever your administrator offers it, because the device password is sent with every request.
+
+When you connect:
+
+- The **user name** is your PrivaSync username.
+- The **password** is the device password from step 1.
+
+## Step 3: Connect
+
+<Tabs syncKey="webdav-client">
+  <TabItem label="rclone">
+Create a remote with `rclone config`, or add it to your `rclone.conf`.
+
+```ini
+[privasync]
+type = webdav
+url = https://cloud.example.com:8081/
+vendor = other
+user = your-username
+pass = <obscured device password>
+```
+
+The easiest way to get the obscured password is `rclone config`. If you write the file by hand, run `rclone obscure 'your-device-password'` and paste its output.
+
+Then use it like any other remote.
+
+```bash
+rclone lsd privasync:                       # list your sync folders
+rclone copy ./photos privasync:Photos       # upload a folder
+rclone sync privasync:Documents ./backup    # download a copy
+rclone mount privasync: ~/privasync         # mount as a drive
+```
+  </TabItem>
+  <TabItem label="Windows Explorer">
+1. Open **This PC** in Explorer, then choose **Map network drive** from the toolbar, or from the **...** menu.
+2. Pick a drive letter.
+3. As **Folder**, enter the WebDAV address, for example `https://cloud.example.com:8081/`.
+4. Tick **Connect using different credentials** and choose **Finish**.
+5. Enter your PrivaSync username and the device password.
+
+Windows only sends a password over WebDAV when the address starts with `https`. A plain `http` address is refused by default. Ask your administrator for an HTTPS address.
+
+For large files, Windows limits the WebDAV file size by default, so for bigger transfers prefer rclone or the desktop client.
+  </TabItem>
+  <TabItem label="macOS Finder">
+1. In Finder, choose **Go**, then **Connect to Server…** (`Cmd+K`).
+2. Enter the WebDAV address, for example `https://cloud.example.com:8081/`, and choose **Connect**.
+3. Choose **Registered User** and enter your PrivaSync username and the device password.
+4. Optionally add it to the keychain so you do not have to type it again.
+
+Your sync folders appear as a network volume in the Finder sidebar.
+  </TabItem>
+  <TabItem label="Linux (GNOME Files)">
+1. Open **Files** and choose **Other Locations**.
+2. At the bottom, in **Connect to Server**, enter the address with the scheme `davs://`, for example `davs://cloud.example.com:8081/`. Use `dav://` for plain HTTP.
+3. Choose **Connect** and enter your PrivaSync username and the device password.
+  </TabItem>
+  <TabItem label="Linux (davfs2)">
+Install davfs2 with your package manager, then mount the share.
+
+```bash
+sudo mkdir -p /mnt/privasync
+sudo mount -t davfs https://cloud.example.com:8081/ /mnt/privasync
+```
+
+You are asked for your username and the device password. To mount it permanently, add the credentials to `/etc/davfs2/secrets` and an entry to `/etc/fstab`.
+
+```text
+# /etc/davfs2/secrets (permissions 600)
+https://cloud.example.com:8081/  your-username  your-device-password
+```
+  </TabItem>
+</Tabs>
+
+## Good to know
+
+- The top level lists your **own sync folders** by name. Everything below is the folder tree you know from the web interface.
+- Files you delete via WebDAV go to the [trash](/priva-sync/guide/trash/) like everywhere else.
+- The server limits how fast one client may send requests. This is generous for normal use, but a tool that scans thousands of files per second may be slowed down.
+- You can have as many device passwords as you like. Create one per device so that you can revoke them separately.
+- If a connection fails with an authentication error, check that you used the **device password** and your exact **username**, not your account password or your e-mail address.
+
+See also [Account and security](/priva-sync/guide/account-security/).

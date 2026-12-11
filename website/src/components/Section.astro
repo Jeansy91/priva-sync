@@ -1,0 +1,16 @@
+---
+// Landing-page section: eyebrow label, heading, lead and slotted content.
+const { eyebrow, title, lead, alt = false, id } = Astro.props as {
+  eyebrow?: string; title: string; lead?: string; alt?: boolean; id?: string;
+};
+---
+<section class:list={['ps-sec', { 'ps-alt': alt }]} id={id}>
+  <div class="ps-sec-inner">
+    <header class="ps-sec-head not-content">
+      {eyebrow && <p class="ps-eyebrow">{eyebrow}</p>}
+      <h2>{title}</h2>
+      {lead && <p class="ps-lead">{lead}</p>}
+    </header>
+    <slot />
+  </div>
+</section>

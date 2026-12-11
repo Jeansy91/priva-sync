@@ -1,0 +1,92 @@
+---
+title: Deine Dateien. Dein Server. Synchron.
+description: PrivaSync ist selbst gehosteter Datei-Sync für Einzelpersonen und kleine Teams. Go-Server, Web-Oberfläche und Desktop-Clients, mit Klartext-Dateien auf deiner Platte.
+template: splash
+editUrl: false
+prev: false
+next: false
+hero:
+  tagline: Selbst gehosteter Datei-Sync, der deine Daten als ganz normale Dateien auf deinem eigenen Server ablegt. Kein Lock-in, und Konflikte kosten keine Arbeit.
+  actions:
+    - text: Los geht's
+      link: /priva-sync/de/getting-started/quick-start/
+      icon: right-arrow
+    - text: Auf GitHub ansehen
+      link: https://github.com/Jeansy91/priva-sync
+      icon: github
+      variant: minimal
+---
+
+import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+import HeroShot from '../../../components/HeroShot.astro';
+import HowItWorks from '../../../components/HowItWorks.astro';
+import Gallery from '../../../components/Gallery.astro';
+import Download from '../../../components/Download.astro';
+import Section from '../../../components/Section.astro';
+
+<HeroShot alt="Die PrivaSync-Oberfläche mit Ordnerbaum und Detailbereich" />
+
+<HowItWorks lang="de" />
+
+<Section eyebrow="Funktionen" title="Alles, was ein Sync-Server können muss" lead="Korrektheit geht vor Geschwindigkeit: kein Datenverlust, auch nicht bei Konflikten.">
+
+<CardGrid>
+  <Card title="Bidirektionaler Sync" icon="random">
+    Zwischen Server und beliebig vielen Desktop-Clients, mit einer eigenen Sync-Engine in Rust.
+  </Card>
+  <Card title="Delta-Sync, fortsetzbare Uploads" icon="rocket">
+    Delta-Sync mit BLAKE3 und Uploads in Chunks, die sich bei großen Dateien fortsetzen lassen.
+  </Card>
+  <Card title="Konflikte überschreiben nichts" icon="warning">
+    Die unterlegene Fassung bleibt als Kopie erhalten und lässt sich in der Web-Oberfläche auflösen.
+  </Card>
+  <Card title="Windows-Platzhalter" icon="window">
+    Dateien erscheinen über Cloud-Files-Platzhalter im Explorer und werden bei Bedarf geladen.
+  </Card>
+  <Card title="Web-Oberfläche" icon="laptop">
+    Dateien durchsuchen, hochladen, ansehen und verwalten, auf Deutsch und Englisch.
+  </Card>
+  <Card title="Papierkorb mit Wiederherstellung" icon="document">
+    Der Papierkorb zählt zum Kontingent des Nutzers; gelöschte Dateien lassen sich zurückholen.
+  </Card>
+  <Card title="Freigaben" icon="link">
+    Öffentliche Links mit optionalem Passwort und Ablaufdatum sowie Freigaben für andere Nutzer (lesen oder lesen und schreiben).
+  </Card>
+  <Card title="Office-Dokumente" icon="pen">
+    Optional Vorschau und Bearbeitung über einen externen, OnlyOffice-kompatiblen Document-Server.
+  </Card>
+  <Card title="WebDAV" icon="server">
+    Zugriff für rclone, den Windows-Explorer und andere Clients, mit Geräte-Passwörtern pro Gerät.
+  </Card>
+  <Card title="Sichere Anmeldung" icon="padlock">
+    Zwei-Faktor-Anmeldung per TOTP mit Backup-Codes oder Passkeys (WebAuthn).
+  </Card>
+  <Card title="Admin-Bereich und E-Mail" icon="setting">
+    Benutzer, Kontingente, Audit-Log, Geräte und Hintergrundjobs, dazu E-Mail-Benachrichtigungen über deinen eigenen SMTP-Server, nur auf Wunsch.
+  </Card>
+  <Card title="Clients aktualisieren sich selbst" icon="download">
+    Signierte Updates. Der Server bietet immer die Client-Version an, die zu seiner eigenen passt.
+  </Card>
+</CardGrid>
+
+</Section>
+
+<Gallery lang="de" />
+
+<Section eyebrow="Selbst hosten" title="In Minuten selbst gehostet" lead="Ein Docker-Compose-Stack: der Server (samt Web-Oberfläche) und PostgreSQL.">
+
+```bash
+# docker-compose.yml: Image ghcr.io/jeansy91/privasync-server:latest verwenden
+echo "DB_PASSWORD=$(openssl rand -hex 16)" >  .env
+echo "JWT_SECRET=$(openssl rand -hex 32)"   >> .env
+mkdir -p ./data ./config && chown -R 10001:10001 ./data ./config
+docker compose up -d
+# Web-Oberfläche: http://localhost:8080    WebDAV: Port 8081
+```
+
+<LinkCard title="Schnellstart" description="Die komplette Anleitung in fünf Minuten." href="/priva-sync/de/getting-started/quick-start/" />
+<LinkCard title="Administrationshandbuch" description="Installation, Konfiguration, Reverse-Proxy und Betrieb." href="/priva-sync/de/admin/installation/" />
+
+</Section>
+
+<Download lang="de" />
