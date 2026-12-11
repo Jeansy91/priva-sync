@@ -53,7 +53,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
 
 # ─── Runtime Stage ──────────────────────────────────────────────────────────
 # Alpine (statt scratch), damit Healthcheck via wget funktioniert.
-FROM alpine:3.24
+FROM alpine:3.25
 
 # apk upgrade first so base packages (e.g. musl) pick up the latest 3.24
 # security patches, not just whatever shipped in the base image tag.
