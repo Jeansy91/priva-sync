@@ -24,7 +24,29 @@ export default defineConfig({
       editLink: { baseUrl: `${GITHUB}/edit/main/website/` },
       lastUpdated: false,
       customCss: ['./src/styles/custom.css'],
-      components: { Hero: './src/components/Hero.astro' },
+      components: {
+        Hero: './src/components/Hero.astro',
+        ThemeSelect: './src/components/ThemeSelect.astro',
+        LanguageSelect: './src/components/LanguageSelect.astro',
+        PageTitle: './src/components/PageTitle.astro',
+      },
+      expressiveCode: {
+        themes: ['github-dark-dimmed', 'github-light'],
+        styleOverrides: {
+          borderRadius: '0.7rem',
+          borderColor: 'var(--ps-code-border)',
+          codeFontSize: '0.84rem',
+          codePaddingInline: '1.1rem',
+          codeBackground: ({ theme }) => (theme.type === 'dark' ? '#0d1a2b' : '#f5f8fc'),
+          frames: {
+            frameBoxShadowCssValue: 'none',
+            editorTabBarBackground: ({ theme }) => (theme.type === 'dark' ? '#112238' : '#eaf0f7'),
+            editorActiveTabBackground: ({ theme }) => (theme.type === 'dark' ? '#0d1a2b' : '#f5f8fc'),
+            terminalTitlebarBackground: ({ theme }) => (theme.type === 'dark' ? '#112238' : '#eaf0f7'),
+            terminalBackground: ({ theme }) => (theme.type === 'dark' ? '#0d1a2b' : '#f5f8fc'),
+          },
+        },
+      },
       sidebar: [
         {
           label: 'Getting started',

@@ -1,0 +1,17 @@
+---
+import Default from '@astrojs/starlight/components/PageTitle.astro';
+import type { SidebarEntry } from '@astrojs/starlight/route-data';
+
+// Section label = the sidebar group that contains the current page.
+const { sidebar } = Astro.locals.starlightRoute;
+function find(entries: SidebarEntry[]): string | undefined {
+  for (const e of entries) {
+    if (e.type === 'link') { if (e.isCurrent) return ''; continue; }
+    const r = find(e.entries);
+    if (r !== undefined) return r || e.label;
+  }
+}
+const section = find(sidebar);
+---
+{section && <p class="ps-crumb">{section}</p>}
+<Default {...Astro.props}><slot /></Default>

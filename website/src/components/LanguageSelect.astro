@@ -1,0 +1,43 @@
+---
+import config from 'virtual:starlight/user-config';
+import Menu from './Menu.astro';
+
+const t = Astro.locals.t;
+const current = Astro.locals.starlightRoute.locale ?? 'root';
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const rest = Astro.url.pathname.slice(base.length); // starts with "/"
+const codes = Object.keys(config.locales ?? {});
+const stripped = codes.reduce(
+  (p, c) => (c !== 'root' && (p === `/${c}` || p.startsWith(`/${c}/`)) ? p.slice(c.length + 1) || '/' : p),
+  rest,
+);
+const items = Object.entries(config.locales ?? {}).map(([code, l]) => ({
+  code,
+  label: l!.label,
+  short: (l!.lang ?? code).slice(0, 2).toUpperCase(),
+  href: `${base}${code === 'root' ? '' : `/${code}`}${stripped}`,
+  selected: code === current,
+}));
+const cur = items.find((i) => i.selected) ?? items[0];
+---
+{config.isMultilingual && (
+  <starlight-lang-select>
+    <Menu label={t('languageSelect.accessibleLabel')} class="ps-lang">
+      <span slot="trigger" class="ps-trig-lang">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.8 3.9 5.8 3.9 9s-1.3 6.2-3.9 9c-2.6-2.8-3.9-5.8-3.9-9S9.4 5.8 12 3z"/></svg>
+        <span class="ps-trig-code">{cur?.short}</span>
+      </span>
+      {items.map((i) => (
+        <a href={i.href} role="menuitemradio" aria-checked={String(i.selected)} tabindex="-1" lang={i.code === 'root' ? undefined : i.code} hreflang={i.code === 'root' ? undefined : i.code}>
+          <span class="ps-code">{i.short}</span>
+          <span>{i.label}</span>
+          <svg class="ps-check" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3 8.5l3.2 3L13 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </a>
+      ))}
+    </Menu>
+  </starlight-lang-select>
+)}
+<script>
+  class StarlightLangSelect extends HTMLElement {}
+  customElements.define('starlight-lang-select', StarlightLangSelect);
+</script>

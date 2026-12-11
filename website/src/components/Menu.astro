@@ -1,0 +1,74 @@
+---
+/**
+ * Shared popover menu (button + role="menu"). Items are passed through the
+ * default slot and must carry role="menuitemradio" (button or link).
+ * Behaviour lives in the <ps-menu> custom element below.
+ */
+interface Props { label: string; class?: string }
+const { label, class: cls } = Astro.props;
+---
+<ps-menu class={cls}>
+  <button type="button" class="ps-menu-btn" aria-haspopup="menu" aria-expanded="false" aria-label={label} title={label}>
+    <slot name="trigger" />
+    <svg class="ps-caret" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  </button>
+  <div class="ps-menu-pop" role="menu" aria-label={label} hidden>
+    <slot />
+  </div>
+</ps-menu>
+
+<script>
+  class PsMenu extends HTMLElement {
+    private btn!: HTMLButtonElement;
+    private pop!: HTMLElement;
+    connectedCallback() {
+      this.btn = this.querySelector('.ps-menu-btn')!;
+      this.pop = this.querySelector('.ps-menu-pop')!;
+      this.btn.addEventListener('click', () => (this.isOpen() ? this.close(true) : this.open()));
+      this.btn.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); this.open(e.key === 'ArrowUp' ? 'last' : 'selected'); }
+      });
+      this.pop.addEventListener('keydown', (e) => this.onKey(e));
+      document.addEventListener('pointerdown', (e) => { if (this.isOpen() && !this.contains(e.target as Node)) this.close(false); });
+      this.addEventListener('focusout', (e) => {
+        const next = (e as FocusEvent).relatedTarget as Node | null;
+        if (this.isOpen() && next && !this.contains(next)) this.close(false);
+      });
+    }
+    items(): HTMLElement[] { return [...this.pop.querySelectorAll<HTMLElement>('[role^="menuitem"]')]; }
+    isOpen() { return !this.pop.hidden; }
+    open(focus: 'selected' | 'last' | 'none' = 'selected') {
+      document.querySelectorAll<PsMenu>('ps-menu').forEach((m) => { if (m !== this && m.isOpen()) m.close(false); });
+      this.pop.hidden = false;
+      this.btn.setAttribute('aria-expanded', 'true');
+      // Flip upwards when there is no room below (e.g. mobile menu footer).
+      this.pop.dataset.flip = '';
+      const r = this.pop.getBoundingClientRect();
+      if (r.bottom > innerHeight - 8 && this.btn.getBoundingClientRect().top > r.height + 16) this.pop.dataset.flip = 'up';
+      if (focus === 'none') return;
+      const its = this.items();
+      const target = focus === 'last' ? its[its.length - 1] : its.find((i) => i.getAttribute('aria-checked') === 'true') ?? its[0];
+      target?.focus();
+    }
+    close(refocus: boolean) {
+      this.pop.hidden = true;
+      this.btn.setAttribute('aria-expanded', 'false');
+      if (refocus) this.btn.focus();
+    }
+    onKey(e: KeyboardEvent) {
+      const its = this.items();
+      const i = its.indexOf(document.activeElement as HTMLElement);
+      const go = (n: number) => { e.preventDefault(); its[(n + its.length) % its.length]?.focus(); };
+      switch (e.key) {
+        case 'ArrowDown': return go(i + 1);
+        case 'ArrowUp': return go(i - 1);
+        case 'Home': return go(0);
+        case 'End': return go(its.length - 1);
+        case 'Escape': e.preventDefault(); return this.close(true);
+        case 'Tab': return this.close(false);
+        case ' ': case 'Enter': e.preventDefault(); (document.activeElement as HTMLElement)?.click(); return;
+      }
+    }
+  }
+  customElements.define('ps-menu', PsMenu);
+</script>
