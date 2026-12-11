@@ -915,7 +915,7 @@
       "macos": "The app is not signed by Apple: on first launch, right-click the app and choose \"Open\".",
       "linux": "Make the AppImage executable (chmod +x) and run it."
     },
-    "updateNote": "The built-in updater verifies every update by signature before installing it."
+    "updateNote": "Updates are verified by signature."
   },
   "errors": {
     "INTERNAL_ERROR": "Internal server error.",
