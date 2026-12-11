@@ -447,3 +447,18 @@ starlight-toc h2 { font-size: 0.75rem; letter-spacing: 0.05em; text-transform: u
 .pagination-links .link-title { color: var(--ps-primary); font-weight: 600; }
 .pagination-links span:not(.link-title) { color: var(--ps-muted-fg); font-size: 0.8rem; }
 footer a { color: var(--ps-muted-fg); }
+
+/* Mobile menu toggle: bordered square control like search and the app's buttons, not a floating round button. */
+button.sl-menu-button,
+:root[data-theme='light'] button.sl-menu-button {
+  border-radius: 0.5rem; border: 1px solid var(--ps-border); background: var(--ps-background); color: var(--ps-foreground);
+  box-shadow: none; transition: background-color 0.15s;
+}
+button.sl-menu-button:hover,
+button.sl-menu-button:has(~ :popover-open),
+:root[data-theme='light'] button.sl-menu-button:has(~ :popover-open) { background: var(--ps-muted); box-shadow: none; }
+button.sl-menu-button:focus-visible { outline: 0; box-shadow: 0 0 0 2px var(--ps-background), 0 0 0 4px var(--ps-ring); }
+:root { --sl-menu-button-size: 2.25rem; }
+@media (max-width: 49.99rem) {
+  site-search button[data-open-modal] { width: 2.25rem; height: 2.25rem; padding: 0; justify-content: center; }
+}
