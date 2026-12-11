@@ -216,7 +216,7 @@ export default function DownloadPage() {
                   })}
                 </div>
               </section>
-          )}
+            )}
           </div>
         </div>
       </div>
