@@ -1,7 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="163" height="56" viewBox="0 0 163 56" role="img" aria-label="Windows, Installer, x64">
-  <style>.frame { fill: #f8fbff; stroke: #1e3a5f; } .ink { stroke: #2563eb; } text { fill: #1e3a5f; } @media (prefers-color-scheme: dark) { .frame { fill: #0b1220; stroke: #e6eefc; } .ink { stroke: #60a5fa; } text { fill: #e6eefc; } }</style>
-  <rect class="frame" x="1" y="1" width="161" height="54" rx="5" stroke-width="2"/>
-  <g class="ink" transform="translate(16 16)" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/></g>
-  <text x="52" y="26" font-family="'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16" font-weight="700">Windows</text>
-  <text x="52" y="43" font-family="'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" opacity="0.85">Installer, x64</text>
-</svg>

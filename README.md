@@ -1,5 +1,3 @@
-<p align="center"><b>English</b> · <a href="README.de.md">Deutsch</a></p>
-
 <p align="center">
   <br>
   <img src="apps/web/public/logo.png" height="96" alt="PrivaSync">
