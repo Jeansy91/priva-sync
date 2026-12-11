@@ -98,3 +98,19 @@ updates:
     groups:
       actions-minor-patch:
         update-types: [minor, patch]
+
+  # Project website (Astro Starlight), its own lockfile (ADR-0092).
+  - package-ecosystem: npm
+    directory: /website
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Berlin
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      website-minor-patch:
+        update-types: [minor, patch]

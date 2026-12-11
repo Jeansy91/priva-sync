@@ -28,10 +28,14 @@ seiten sind Markdown. Die Akzentfarben kommen aus den Design-Tokens der App,
 damit Seite und Produkt zusammenpassen. Die Seite ist zweisprachig (Englisch
 als Wurzel, Deutsch unter `/de/`).
 
-**2. Teil des pnpm-Workspace.** `website` steht in `pnpm-workspace.yaml` als
-Paket `@privasync/website` (private). Damit gelten dieselbe `pnpm-lock.yaml`
-und dieselben Supply-Chain-Regeln (`minimumReleaseAge`, `trustPolicy`) wie für
-den Rest des Repos. Die angezeigte Version liest die Seite zur Build-Zeit aus
+**2. Eigenes pnpm-Projekt neben dem Workspace.** `website/` hat ein eigenes
+`pnpm-workspace.yaml` und eine eigene `pnpm-lock.yaml`, mit denselben
+Supply-Chain-Regeln (`minimumReleaseAge`, `trustPolicy`, `blockExoticSubdeps`)
+wie der Root-Workspace. Ein erster Versuch als Paket im Root-Workspace hat das
+Image der Web-App gebrochen: Astro bringt `@types/node` mit, pnpm hat es über
+die geteilte Lockfile auch an die vite/vitest-Peers von `apps/web` gehängt, und
+deren Typprüfung schlug fehl. Die Website soll die App-Builds nicht berühren
+können. Die angezeigte Version liest die Seite zur Build-Zeit aus
 `apps/desktop/package.json`, der einen Quelle der Release-Version
 ([ADR-0054](0054-ein-lauf-pro-release.md)), ohne Netzwerkzugriff.
 

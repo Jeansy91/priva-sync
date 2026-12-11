@@ -476,10 +476,19 @@ jobs:
         with:
           version: 10.34.9
 
-      - run: pnpm install --frozen-lockfile
+      # The website has its own lockfile outside the root workspace
+      # (ADR-0092), so its dependencies cannot shift the app builds.
+      - name: Install website dependencies
+        working-directory: website
+        run: pnpm install --frozen-lockfile
+
+      - name: Audit website dependencies
+        working-directory: website
+        run: pnpm audit --prod --audit-level=high
 
       - name: Build the website
-        run: pnpm --filter @privasync/website build
+        working-directory: website
+        run: pnpm build
 
       # Cheap dry run of the wiki export (ADR-0092) so a conversion error
       # fails the pull request, not the release.

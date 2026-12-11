@@ -1,0 +1,13 @@
+# The website is its own pnpm project with its own lockfile, deliberately
+# outside the root workspace (ADR-0092): sharing the root lockfile let pnpm
+# hand Astro's @types/node to the vite/vitest peers of apps/web and changed
+# how the web app type-checks. Same supply-chain settings as the root
+# pnpm-workspace.yaml.
+packages:
+  - '.'
+allowBuilds:
+  esbuild: true
+  sharp: true
+blockExoticSubdeps: true
+minimumReleaseAge: 10080
+trustPolicy: no-downgrade

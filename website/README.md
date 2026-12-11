@@ -5,12 +5,12 @@ Astro Starlight site published to GitHub Pages (ADR-0092). The Markdown under
 
 ## Commands
 
-From the repository root:
+The website is its own pnpm project with its own lockfile, outside the root workspace. Run the commands inside `website/`:
 
 ```bash
 pnpm install
-pnpm --filter @privasync/website dev      # dev server
-pnpm --filter @privasync/website build    # production build into website/dist
+pnpm dev      # dev server
+pnpm build    # production build into website/dist
 ```
 
 ## Structure
