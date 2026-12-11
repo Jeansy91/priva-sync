@@ -1,0 +1,224 @@
+---
+title: Desktop client
+description: Install the PrivaSync desktop client, connect it to your server and keep folders in sync on Windows, macOS and Linux.
+sidebar:
+  order: 2
+---
+
+import { Steps, Tabs, TabItem, Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+The desktop client keeps folders on your computer in sync with your PrivaSync server, in both directions. It runs quietly in the background, shows its state in the system tray and updates itself.
+
+<CardGrid>
+  <Card title="Two-way sync" icon="random">
+    Changes on your computer go to the server and changes on the server come to your computer.
+  </Card>
+  <Card title="Files on demand" icon="cloud-download">
+    On Windows, files show up in Explorer right away and download only when you open them.
+  </Card>
+  <Card title="Safe by design" icon="approve-check">
+    Conflicts never overwrite anything. Both versions are kept until you decide.
+  </Card>
+  <Card title="Self-updating" icon="rocket">
+    Every update is signature-checked and installed automatically.
+  </Card>
+</CardGrid>
+
+## Install
+
+Download the client for your system from the [latest release on GitHub](https://github.com/Jeansy91/priva-sync/releases/latest). You can also open **Download Client** in the sidebar of your server's web interface, which recommends the right file for your system.
+
+<Tabs syncKey="os">
+  <TabItem label="Windows">
+1. Download `privasync-windows-x86_64-setup.exe` and run it.
+2. If Windows SmartScreen warns you, choose **More info**, then **Run anyway**. The builds are not signed with a paid code-signing certificate.
+3. Finish the installer and start PrivaSync.
+
+Placeholder files (files on demand) need Windows 10 version 1709 or later.
+  </TabItem>
+  <TabItem label="macOS">
+1. Download the `.dmg` that fits your Mac: `privasync-darwin-aarch64.dmg` for Apple Silicon or `privasync-darwin-x86_64.dmg` for Intel.
+2. Open it and drag PrivaSync into **Applications**.
+3. The app is not notarized by Apple. On the first start, right-click the app and choose **Open**.
+  </TabItem>
+  <TabItem label="Linux">
+1. Download `privasync-linux-x86_64.AppImage`.
+2. Make it executable and run it:
+
+   ```bash
+   chmod +x privasync-linux-x86_64.AppImage
+   ./privasync-linux-x86_64.AppImage
+   ```
+  </TabItem>
+</Tabs>
+
+## Connect to your server
+
+<Steps>
+
+1. Start PrivaSync. On first launch you see **Connect to your server**.
+
+2. Enter the **Server address (web URL)**, for example `https://cloud.example.com`. PrivaSync checks the address and shows **PrivaSync instance found** when it is the right one.
+
+3. Enter your **Username** and **Password** and choose **Sign in**.
+
+4. If your account uses two-factor authentication, enter the **Authenticator code**. If you cannot reach your authenticator app, choose **Use a backup code**.
+
+5. You arrive at the **Sync** page. It is empty until you add a sync folder.
+
+</Steps>
+
+<Aside type="note">
+Right after you enter the server address, the client checks whether a newer client version is available and installs it before you sign in. You will briefly see **Checking for updates…** or **Downloading update**. This is normal and only happens when an update exists.
+</Aside>
+
+## Choose what to sync
+
+On the **Sync** page choose **Add sync folder**.
+
+<Steps>
+
+1. Under **Server folder**, pick an existing sync folder with **Pick existing folder…**, or create a new one with **Create new server folder**. A new folder is created on the server when you add it.
+
+2. Under **Local path**, choose **Pick folder…** and select where the files should live on your computer.
+
+3. Choose a **Download mode** (see below) and confirm with **Add**.
+
+</Steps>
+
+Folders other people shared with you appear in the **Shared with me** section under **Available shares**. Choose **Add** next to one and pick a local folder to start syncing it. See [Sharing](/priva-sync/guide/sharing/). If the owner shares it read-only, the folder gets a **Read-only** badge and your local changes are not uploaded.
+
+Each folder in the list has buttons to **Pause** and **Resume** syncing, to **Remove** it, and a switch between download modes.
+
+### Download modes
+
+| Mode | What happens |
+|---|---|
+| **On-demand** | Placeholder files, download on demand. You see every file, but its content comes to your computer only when you open it. |
+| **Eager** | Download all files immediately. Everything is stored locally. |
+
+<Tabs syncKey="os">
+  <TabItem label="Windows">
+On Windows both modes are available. Files on demand uses the Windows Cloud Files feature, which is the same technology that other cloud storage apps use. Placeholders show a cloud icon in Explorer, and a file turns into a normal local file after you open it.
+
+You can switch a folder at any time with the mode button on its row.
+
+**Whole drives.** Windows does not allow placeholder files on the root of a drive such as `D:\`. A sync folder on a drive root works fine, but it always syncs in full (**Eager**). The list tells you with the note *Drive root — Windows allows no cloud files here, this folder syncs in full*. If you want files on demand, choose a normal folder instead.
+  </TabItem>
+  <TabItem label="macOS">
+On macOS the client downloads files in full, so every synced file takes up space on your Mac.
+  </TabItem>
+  <TabItem label="Linux">
+On Linux the client downloads files in full, so every synced file takes up space on your computer.
+  </TabItem>
+</Tabs>
+
+### Removing a sync folder
+
+Choose **Remove** on a folder and confirm. The folder disappears from sync, and **server data stays untouched**. On Windows, placeholder files that were never downloaded are deleted from your computer, and files you already downloaded stay. If you want to keep everything, choose **Download everything first**. That switches to eager mode and starts a full download, and you can remove the folder afterwards.
+
+## Windows Explorer integration
+
+<Tabs syncKey="os">
+  <TabItem label="Windows">
+**Status icons.** Files and folders in your sync folders show their state in Explorer, whether they are only in the cloud, available locally or still syncing.
+
+**PrivaSync entry in the navigation pane.** With two or more sync folders, Explorer shows a pinned **PrivaSync** entry that holds all of them.
+
+**Right-click menu.** Right-click a single file or folder inside a sync folder to get PrivaSync actions. On Windows 11 they are in the main menu.
+
+| Action | What it does |
+|---|---|
+| **Open in web** | Opens the item in the web interface |
+| **Share…** | Opens the share dialog in the browser (not shown for folders shared with you) |
+| **Always keep on this device** | Downloads the item and keeps it local |
+| **Free up space** | Turns a downloaded item back into a placeholder |
+| **Resolve conflict** | Appears if the item has a sync conflict |
+| **Exclude from sync** / **Include in sync again** | Skips or restores the item for uploads |
+
+The menu only appears for a single selection inside a sync folder.
+
+**Long paths.** Windows limits file paths to 260 characters unless long paths are enabled. If the client finds longer paths, it lists them under **Path warnings** and offers **Enable long paths**. Windows then asks for administrator rights. Programs that are already running, including Explorer, pick up the change after a restart.
+  </TabItem>
+  <TabItem label="macOS">
+There is no Finder integration. You use the synced folder like any other folder, and the tray icon shows the state.
+  </TabItem>
+  <TabItem label="Linux">
+There is no file manager integration. You use the synced folder like any other folder, and the tray icon shows the state.
+  </TabItem>
+</Tabs>
+
+## Status and tray icon
+
+The client lives in the system tray. Its tooltip and the status line in the app show what it is doing.
+
+| Status | Meaning |
+|---|---|
+| **Synced** | Everything is up to date |
+| **Syncing…** | Files are being transferred, with the number of pending files |
+| **Conflict** | At least one file needs your decision |
+| **Server offline** | The server cannot be reached. Changes are kept and synced when it is back. |
+| **Not signed in** | Sign in again to continue |
+| **No sync folders** | Add a sync folder to get started |
+
+The tray menu lets you **Open** the app, **Sync now**, jump to **Settings**, open a local sync folder through **Open folder** (grouped into **Sync folders** and **Shared with me**), show the conflicts, or **Quit**. If you close the window, the client keeps running in the tray.
+
+If a sync folder suddenly loses a large share of its files, for example because a drive was disconnected, PrivaSync does not blindly mirror that to the server. It pauses the folder and shows **Bulk deletion detected**. You can then choose to permanently delete the files on the server as well, to restore them locally, to apply the deletions locally, or to **Keep paused** and decide later.
+
+## Excluding files from sync
+
+Some files should never be uploaded, such as system files or temporary files. Open **Settings** and find **Exclude from sync**. The list uses `.gitignore` syntax, one pattern per line, and applies to all your sync folders.
+
+```text
+# Comments start with a hash
+*.log
+build/
+/secret.txt
+!keep.log
+```
+
+- `*.log` skips every file ending in `.log`.
+- `build/` skips folders named `build` and everything in them.
+- `/secret.txt` skips only the file at the top of the sync folder.
+- `!keep.log` brings a file back that an earlier line excluded.
+
+The client already ships a sensible list that covers system files such as `.DS_Store`, `Thumbs.db` and `desktop.ini`, temporary and lock files, and the temporary helper files of some databases. You can change it, and **Restore defaults** brings it back. Choose **Save** to apply your changes. The editor shows how many files are currently excluded and marks lines it cannot understand.
+
+Exclusions only work in one direction: they stop local files from being uploaded. Files that come from the server are never filtered out.
+
+## Settings
+
+Under **Settings** you can also:
+
+- change the number of **Parallel uploads**,
+- turn on **Start on login**, so PrivaSync starts in the background when you sign in,
+- change the **Language**, German or English,
+- see the version and **Check for updates** under **About**.
+
+Under the account menu in the header you find **Sign out**, which stops synchronisation until you sign in again, and **Remove**, which detaches all sync folders from this client and deletes the local account data. Neither one deletes anything on the server.
+
+## Updates
+
+The client updates itself. On every start it checks your server for a newer version and, if there is one, downloads and installs it, then restarts. A full-screen notice shows the progress. The server always offers the client version that matches its own, so server and clients stay compatible.
+
+Every update is verified with a cryptographic signature before it is installed. Updates are downloaded from the GitHub release of that version, so your computer needs internet access to GitHub for this step. Your administrator controls which version your server offers.
+
+You can check by hand under **Settings**, **About**, with **Check for updates**.
+
+## Log file
+
+If something does not work, the client keeps a log. It writes one file per day and keeps the last seven days.
+
+| System | Location |
+|---|---|
+| Windows | `%LOCALAPPDATA%\io.github.jeansy91.privasync\logs` |
+| macOS | `~/Library/Logs/io.github.jeansy91.privasync` |
+| Linux | `~/.local/share/io.github.jeansy91.privasync/logs` (or below `$XDG_DATA_HOME` if it is set) |
+
+<Aside type="caution">
+The log contains file paths, sync folder names and your server address. It stays on your computer, but think about what it reveals before you send it to someone.
+</Aside>
+
+## Conflicts
+
+If you edit the same file in two places before they sync, the client keeps both versions and shows it as a conflict. See [Resolving conflicts](/priva-sync/guide/conflicts/).

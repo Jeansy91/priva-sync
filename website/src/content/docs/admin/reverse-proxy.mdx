@@ -1,0 +1,152 @@
+---
+title: Reverse proxy and HTTPS
+description: Run PrivaSync behind Caddy, nginx or Traefik with TLS, live updates, WebDAV and large uploads.
+sidebar:
+  order: 4
+---
+
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+PrivaSync speaks plain HTTP on two ports. A reverse proxy terminates TLS and forwards traffic:
+
+| Upstream | Purpose | Suggested public name |
+| --- | --- | --- |
+| `server:8080` | Web interface, REST API, live updates | `https://cloud.example.com` |
+| `server:8081` | WebDAV | `https://dav.example.com` (optional) |
+
+## Checklist
+
+1. Set `BASE_URL=https://cloud.example.com` and `CORS_ORIGINS=https://cloud.example.com` in `.env`.
+2. Set `TRUSTED_PROXIES` to the network your proxy connects from (see below).
+3. **Disable response buffering** for the web/API host, otherwise live updates (Server-Sent Events at `/api/v1/events`) are delayed or never arrive.
+4. **Raise or remove the request body limit.** The server accepts uploads up to `MAX_UPLOAD_SIZE_MB` (default 10 GB). Chunk requests can be up to 256 MiB each.
+5. Allow long-running requests. The server uses idle timeouts, so an upload or download only fails when it stalls.
+
+## Trusted proxies
+
+When `TRUSTED_PROXIES` is empty, the server ignores `X-Forwarded-For` and `X-Real-IP` and sees every request as coming from the proxy. Rate limiting, login lockout and the audit log then treat all users as one IP address.
+
+Set it to the proxy's network, for example when the proxy runs in the same Docker network:
+
+```ini
+TRUSTED_PROXIES=172.16.0.0/12
+```
+
+Find your Docker network range with `docker network inspect <network>`. If the proxy runs on the host and connects through the Docker bridge, use the bridge gateway's network. Do **not** set it when no proxy is in front: clients could then forge their own IP address. If the server sees forwarding headers while the setting is empty, it logs a warning once.
+
+<Aside type="note">
+Make sure your proxy overwrites, not appends to, any `X-Forwarded-For` header sent by the client unless the client is trusted.
+</Aside>
+
+## Examples
+
+In all examples the proxy can reach the container under the name `server`, for instance because it shares the Compose network.
+
+<Tabs>
+<TabItem label="Caddy">
+
+```caddy
+cloud.example.com {
+    reverse_proxy server:8080 {
+        flush_interval -1
+    }
+}
+
+dav.example.com {
+    reverse_proxy server:8081
+}
+```
+
+Caddy obtains certificates automatically, has no request body limit by default and passes `X-Forwarded-For`. `flush_interval -1` flushes immediately so live updates arrive without delay.
+
+</TabItem>
+<TabItem label="nginx">
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name cloud.example.com;
+
+    # ssl_certificate / ssl_certificate_key ...
+
+    client_max_body_size 0;          # the server enforces MAX_UPLOAD_SIZE_MB
+    proxy_request_buffering off;     # stream uploads instead of spooling to disk
+    proxy_buffering off;             # live updates (SSE)
+    proxy_read_timeout 1h;
+    proxy_send_timeout 1h;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+
+server {
+    listen 443 ssl http2;
+    server_name dav.example.com;
+
+    client_max_body_size 0;
+    proxy_request_buffering off;
+    proxy_buffering off;
+
+    location / {
+        proxy_pass http://127.0.0.1:8081;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+    }
+}
+```
+
+nginx limits request bodies to 1 MB by default. Without `client_max_body_size` uploads fail with `413 Request Entity Too Large`. The server also sends `X-Accel-Buffering: no` on its event and ZIP streams, which nginx honors.
+
+If you publish the ports on the host as in the example Compose file (`8080:8080`), nginx connects from the Docker bridge address, not from `127.0.0.1`. Set `TRUSTED_PROXIES` accordingly.
+
+</TabItem>
+<TabItem label="Traefik">
+
+Labels on the `server` service (Traefik v3, Docker provider, entrypoint `websecure`, certificate resolver `letsencrypt`):
+
+```yaml
+services:
+  server:
+    labels:
+      - traefik.enable=true
+
+      - traefik.http.routers.privasync.rule=Host(`cloud.example.com`)
+      - traefik.http.routers.privasync.entrypoints=websecure
+      - traefik.http.routers.privasync.tls.certresolver=letsencrypt
+      - traefik.http.routers.privasync.service=privasync
+      - traefik.http.services.privasync.loadbalancer.server.port=8080
+
+      - traefik.http.routers.privasync-dav.rule=Host(`dav.example.com`)
+      - traefik.http.routers.privasync-dav.entrypoints=websecure
+      - traefik.http.routers.privasync-dav.tls.certresolver=letsencrypt
+      - traefik.http.routers.privasync-dav.service=privasync-dav
+      - traefik.http.services.privasync-dav.loadbalancer.server.port=8081
+```
+
+Traefik does not buffer responses or limit request bodies unless you add the `buffering` middleware. Do not add it for PrivaSync. If you set response timeouts on the entrypoint (`respondingTimeouts`), choose generous values or `0` so long transfers are not cut off. Set `TRUSTED_PROXIES` to the Docker network Traefik uses.
+
+</TabItem>
+</Tabs>
+
+## WebDAV
+
+The WebDAV listener on port 8081 needs the full set of WebDAV methods (`PROPFIND`, `PROPPATCH`, `MKCOL`, `COPY`, `MOVE`, `LOCK`, `UNLOCK`, `PUT`, `DELETE`) and the `Destination` header to pass through. Caddy, nginx and Traefik forward these by default; do not restrict methods in your proxy or a WAF in front of it.
+
+WebDAV does **not** accept the account password. Users create per-device app passwords in the web interface, see [Security](/priva-sync/admin/security/).
+
+## Test it
+
+```bash
+curl -fsS https://cloud.example.com/healthz     # ok
+curl -N https://cloud.example.com/api/v1/events  # should answer 401 right away
+```
+
+For a live-update check, sign in to the web interface in two browser windows and change a file in one of them. The other window should update within a moment. If it only updates after a reload, your proxy is buffering, see [Troubleshooting](/priva-sync/admin/troubleshooting/).

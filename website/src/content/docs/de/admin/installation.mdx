@@ -1,0 +1,128 @@
+---
+title: Installation
+description: Installiere PrivaSync mit Docker Compose und lege den ersten Administrator an.
+sidebar:
+  order: 2
+---
+
+import { Steps, Aside, FileTree } from '@astrojs/starlight/components';
+
+Diese Anleitung installiert PrivaSync und PostgreSQL mit Docker Compose und dem veröffentlichten Image `ghcr.io/jeansy91/privasync-server`. Prüfe zuerst die [Voraussetzungen](/priva-sync/de/admin/requirements/).
+
+<Steps>
+
+1. **Compose-Datei und Beispiel-Umgebung holen**
+
+   Klone das Repository (oder kopiere `docker-compose.yml` und `.env.example` daraus) in ein Verzeichnis auf deinem Server.
+
+   ```bash
+   git clone https://github.com/Jeansy91/priva-sync.git
+   cd priva-sync
+   cp .env.example .env
+   ```
+
+2. **Veröffentlichtes Image verwenden**
+
+   Die Beispiel-`docker-compose.yml` baut das Image lokal. Ersetze im Dienst `server` den Block `build:` durch das veröffentlichte Image:
+
+   ```yaml
+   services:
+     server:
+       image: ghcr.io/jeansy91/privasync-server:latest
+   ```
+
+   Wie du statt `latest` eine feste Version verwendest, steht weiter unten unter [Versionen festlegen](#versionen-festlegen).
+
+3. **`.env` ausfüllen**
+
+   Zwei Werte sind Pflicht. Erzeuge dafür starke Zufallswerte:
+
+   ```bash
+   openssl rand -hex 32   # use as JWT_SECRET
+   openssl rand -hex 24   # use as DB_PASSWORD
+   ```
+
+   Trage dann die öffentliche Adresse ein, unter der deine Nutzer den Server aufrufen:
+
+   ```ini
+   DB_PASSWORD=<random value>
+   JWT_SECRET=<random value, at least 32 characters>
+   BASE_URL=https://cloud.example.com
+   CORS_ORIGINS=https://cloud.example.com
+   ```
+
+   Der Server startet nicht, wenn `JWT_SECRET` kürzer als 32 Zeichen ist oder noch mit `changeme` beginnt. Alle weiteren Optionen findest du in der [Konfigurationsreferenz](/priva-sync/de/admin/configuration/).
+
+4. **Datenverzeichnisse vorbereiten**
+
+   Der Container läuft als fester Nicht-Root-Benutzer `10001:10001`. Lege die Verzeichnisse an und übergib sie vor dem ersten Start an diesen Benutzer. Sonst kann der Server nicht in `./data` schreiben:
+
+   ```bash
+   mkdir -p ./data ./config
+   chown -R 10001:10001 ./data ./config
+   ```
+
+5. **Stack starten**
+
+   ```bash
+   docker compose up -d
+   docker compose ps
+   ```
+
+   Zuerst startet die Datenbank. Der Server wartet, bis sie bereit ist, und wendet seine Datenbank-Migrationen automatisch an.
+
+6. **Setup-Token auslesen**
+
+   In einer frischen Datenbank gibt es noch keinen Administrator. Der Server erzeugt ein einmaliges Setup-Token und gibt es in seinem Log aus:
+
+   ```bash
+   docker compose logs server | grep -A4 "FIRST-RUN ADMIN SETUP"
+   ```
+
+7. **Ersten Administrator anlegen**
+
+   Öffne `https://cloud.example.com/setup` (zum Testen `http://localhost:8080/setup`), füge das Token ein und wähle einen Benutzernamen, eine E-Mail-Adresse und ein Passwort mit mindestens 12 Zeichen.
+
+   Das Token gilt nur für den laufenden Prozess. Wenn du den Server neu startest, bevor das Setup abgeschlossen ist, wird ein neues Token ausgegeben. Sobald der Administrator existiert, antwortet der Setup-Endpunkt mit 404.
+
+8. **HTTPS davorschalten**
+
+   Richte einen Reverse-Proxy ein, bevor du jemanden einlädst, siehe [Reverse-Proxy und HTTPS](/priva-sync/de/admin/reverse-proxy/). Denk daran, `TRUSTED_PROXIES` zu setzen.
+
+</Steps>
+
+<Aside type="tip">
+Das Administrator-Passwort taucht weder in Umgebungsvariablen noch in der Ausgabe von `docker inspect` auf. Deshalb verwendet PrivaSync ein Setup-Token statt einer Variable `ADMIN_PASSWORD`.
+</Aside>
+
+## Was auf der Festplatte landet
+
+<FileTree>
+
+- data/ Dateien aller Nutzer im Klartext, plus Metadaten
+  - users/ Nutzer-Metadaten (Sidecars)
+  - shares/ Freigabe-Metadaten (Sidecars)
+  - .logs/ Tägliche Server-Logdateien
+- config/ Optionale config.yaml (schreibgeschützt eingehängt)
+
+</FileTree>
+
+Die PostgreSQL-Daten liegen im benannten Docker-Volume `pgdata`. Was du sichern solltest, steht unter [Backup und Wiederherstellung](/priva-sync/de/admin/backup-and-restore/).
+
+## Versionen festlegen
+
+`latest` folgt immer dem neuesten Release. Für planbare Updates legst du eine exakte Version fest:
+
+```yaml
+image: ghcr.io/jeansy91/privasync-server:<version>
+```
+
+Alle Versionen findest du auf der [Releases-Seite](https://github.com/Jeansy91/priva-sync/releases). Der Server bietet den Desktop-Clients nur die Client-Version an, die zu seiner eigenen Version passt. Halte das Server-Image deshalb aktuell, siehe [Aktualisieren](/priva-sync/de/admin/updating/).
+
+## Installation prüfen
+
+```bash
+curl -fsS http://localhost:8080/healthz   # prints: ok
+```
+
+Melde dich anschließend mit dem neuen Administratorkonto an und mach weiter mit [Nutzer, Kontingente und Monitoring](/priva-sync/de/admin/users-and-quotas/). Deinen Nutzern empfiehlst du die [Schnellstart-Anleitung](/priva-sync/de/getting-started/quick-start/).

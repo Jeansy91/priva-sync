@@ -1,0 +1,49 @@
+---
+import { Image } from 'astro:assets';
+import Section from './Section.astro';
+import { t, type Lang } from './i18n';
+import conflictResolve from '../assets/screenshots/conflict-resolve.png';
+import shares from '../assets/screenshots/shares.png';
+import filesGrid from '../assets/screenshots/files-grid-light.png';
+import trash from '../assets/screenshots/trash.png';
+import adminUsers from '../assets/screenshots/admin-users.png';
+import auditLog from '../assets/screenshots/audit-log.png';
+const imgs: Record<string, ImageMetadata> = { conflictResolve, shares, filesGrid, trash, adminUsers, auditLog };
+const { lang = 'en' } = Astro.props as { lang?: Lang };
+const s = t[lang].gallery;
+---
+<Section eyebrow={s.eyebrow} title={s.title} lead={s.lead} alt>
+  <div class="ps-gallery not-content">
+    {s.items.map(([key, title, text]) => (
+      <figure>
+        <a href={imgs[key].src} data-lightbox data-caption={`${title}. ${text}`} aria-label={`${title}: ${s.zoom}`}>
+        <Image src={imgs[key]} alt={`${title}: ${text}`} widths={[480, 720, 960]} sizes="(min-width: 1100px) 480px, 90vw" loading="lazy" />
+        </a>
+        <figcaption><strong>{title}.</strong> {text}</figcaption>
+      </figure>
+    ))}
+  </div>
+</Section>
+<dialog class="ps-lightbox" aria-label={s.zoom}>
+  <form method="dialog"><button class="ps-lb-close" aria-label={s.close}>&times;</button></form>
+  <img alt="" />
+  <p></p>
+</dialog>
+<script>
+  const dlg = document.querySelector<HTMLDialogElement>('dialog.ps-lightbox');
+  if (dlg) {
+    const img = dlg.querySelector('img')!;
+    const cap = dlg.querySelector('p')!;
+    document.querySelectorAll<HTMLAnchorElement>('a[data-lightbox]').forEach((a) =>
+      a.addEventListener('click', (e) => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey) return; // keep "open in new tab"
+        e.preventDefault();
+        img.src = a.href;
+        img.alt = a.querySelector('img')?.alt ?? '';
+        cap.textContent = a.dataset.caption ?? '';
+        dlg.showModal();
+      }),
+    );
+    dlg.addEventListener('click', (e) => { if (e.target !== img) dlg.close(); });
+  }
+</script>

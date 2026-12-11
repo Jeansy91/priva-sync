@@ -1,0 +1,128 @@
+---
+title: WebDAV-Zugriff
+description: Verbinde rclone, den Windows-Explorer, den macOS-Finder und Linux-Dateimanager per WebDAV und Geräte-Passwort mit PrivaSync.
+sidebar:
+  order: 6
+---
+
+import { Steps, Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+Neben der Weboberfläche und dem Desktop-Client spricht PrivaSync auch **WebDAV**. So kannst du deine Dateien aus Programmen nutzen, die nichts von PrivaSync wissen, etwa rclone, deinem Dateimanager oder einem Backup-Tool, ohne den Desktop-Client zu installieren.
+
+WebDAV zeigt deine Sync-Ordner als Ordner auf oberster Ebene. Alles, was du dort änderst, durchläuft dieselben Prüfungen wie in der Weboberfläche. Dein Kontingent, die Freigaberegeln, Live-Aktualisierungen und die Konfliktbehandlung gelten also auch hier.
+
+<Aside type="note">
+WebDAV synchronisiert nicht. Es arbeitet wie ein Netzlaufwerk direkt auf den Dateien des Servers. Für die automatische Zwei-Wege-Synchronisation eines Ordners nutzt du den [Desktop-Client](/priva-sync/de/guide/desktop-client/).
+</Aside>
+
+## Schritt 1: Geräte-Passwort erstellen
+
+**Dein normales Konto-Passwort funktioniert bei WebDAV nicht.** WebDAV kann keinen zweiten Faktor abfragen. Würde dort das Konto-Passwort akzeptiert, wäre die Zwei-Faktor-Authentifizierung sinnlos. Stattdessen erstellst du für jedes Gerät oder Programm ein eigenes **Geräte-Passwort**. Geht eines verloren, widerrufst du nur dieses.
+
+<Steps>
+
+1. Öffne in der Weboberfläche die **Einstellungen** und such **Geräte-Passwörter (WebDAV)** in der Gruppe **Sicherheit**.
+
+2. Wähle **Geräte-Passwort erzeugen**.
+
+3. Gib unter **Für welches Gerät oder Programm?** einen Namen ein, zum Beispiel `Laptop`, `rclone` oder `Explorer`, und wähle **Erzeugen**.
+
+4. Kopiere das Passwort jetzt. **Es wird nur einmal angezeigt.** Wähle **Fertig**, wenn du es in deinem Passwortmanager gespeichert hast.
+
+</Steps>
+
+Die Liste zeigt, wann jedes Geräte-Passwort **Zuletzt verwendet am** wurde oder dass es **Noch nicht verwendet** wurde, damit du vergessene erkennst. Wähle **Widerrufen**, um ein Passwort zu entfernen. Dieses Gerät verliert den WebDAV-Zugriff sofort.
+
+Beim Erzeugen oder Widerrufen eines Geräte-Passworts wirst du eventuell gebeten, dein Konto-Passwort zu bestätigen.
+
+## Schritt 2: WebDAV-Adresse finden
+
+WebDAV läuft auf einem eigenen Port, getrennt von der Weboberfläche. Bei einer Standardinstallation ist das Port `8081`, die Adresse sieht also so aus.
+
+```text
+https://cloud.example.com:8081/
+```
+
+Dein Administrator hat WebDAV möglicherweise unter einer anderen Adresse bereitgestellt, zum Beispiel hinter einem Reverse Proxy mit eigenem Namen. Funktioniert die obige Adresse nicht, frag ihn nach der richtigen. Nutze `https`, wann immer dein Administrator es anbietet, denn das Geräte-Passwort wird mit jeder Anfrage gesendet.
+
+Beim Verbinden gilt:
+
+- Der **Benutzername** ist dein PrivaSync-Benutzername.
+- Das **Passwort** ist das Geräte-Passwort aus Schritt 1.
+
+## Schritt 3: Verbinden
+
+<Tabs syncKey="webdav-client">
+  <TabItem label="rclone">
+Lege mit `rclone config` ein Remote an oder trage es in deine `rclone.conf` ein.
+
+```ini
+[privasync]
+type = webdav
+url = https://cloud.example.com:8081/
+vendor = other
+user = your-username
+pass = <obscured device password>
+```
+
+Das verschleierte Passwort bekommst du am einfachsten über `rclone config`. Wenn du die Datei von Hand schreibst, führe `rclone obscure 'your-device-password'` aus und füge die Ausgabe ein.
+
+Danach nutzt du es wie jedes andere Remote.
+
+```bash
+rclone lsd privasync:                       # Sync-Ordner auflisten
+rclone copy ./photos privasync:Photos       # einen Ordner hochladen
+rclone sync privasync:Documents ./backup    # eine Kopie herunterladen
+rclone mount privasync: ~/privasync         # als Laufwerk einbinden
+```
+  </TabItem>
+  <TabItem label="Windows-Explorer">
+1. Öffne im Explorer **Dieser PC** und wähle in der Symbolleiste oder im Menü **...** die Option **Netzlaufwerk verbinden**.
+2. Wähle einen Laufwerksbuchstaben.
+3. Gib als **Ordner** die WebDAV-Adresse ein, zum Beispiel `https://cloud.example.com:8081/`.
+4. Setze das Häkchen bei **Verbindung mit anderen Anmeldeinformationen herstellen** und wähle **Fertig stellen**.
+5. Gib deinen PrivaSync-Benutzernamen und das Geräte-Passwort ein.
+
+Windows sendet ein Passwort über WebDAV nur, wenn die Adresse mit `https` beginnt. Eine einfache `http`-Adresse wird standardmäßig abgelehnt. Frag deinen Administrator nach einer HTTPS-Adresse.
+
+Bei großen Dateien begrenzt Windows die WebDAV-Dateigröße standardmäßig. Für größere Übertragungen nutzt du deshalb besser rclone oder den Desktop-Client.
+  </TabItem>
+  <TabItem label="macOS-Finder">
+1. Wähle im Finder **Gehe zu** und dann **Mit Server verbinden…** (`Cmd+K`).
+2. Gib die WebDAV-Adresse ein, zum Beispiel `https://cloud.example.com:8081/`, und wähle **Verbinden**.
+3. Wähle **Registrierter Benutzer** und gib deinen PrivaSync-Benutzernamen und das Geräte-Passwort ein.
+4. Optional kannst du es zum Schlüsselbund hinzufügen, damit du es nicht erneut eintippen musst.
+
+Deine Sync-Ordner erscheinen als Netzwerkvolume in der Finder-Seitenleiste.
+  </TabItem>
+  <TabItem label="Linux (GNOME Dateien)">
+1. Öffne **Dateien** und wähle **Andere Orte**.
+2. Gib unten bei **Mit Server verbinden** die Adresse mit dem Schema `davs://` ein, zum Beispiel `davs://cloud.example.com:8081/`. Für einfaches HTTP nimmst du `dav://`.
+3. Wähle **Verbinden** und gib deinen PrivaSync-Benutzernamen und das Geräte-Passwort ein.
+  </TabItem>
+  <TabItem label="Linux (davfs2)">
+Installiere davfs2 mit deinem Paketmanager und binde die Freigabe dann ein.
+
+```bash
+sudo mkdir -p /mnt/privasync
+sudo mount -t davfs https://cloud.example.com:8081/ /mnt/privasync
+```
+
+Du wirst nach deinem Benutzernamen und dem Geräte-Passwort gefragt. Um sie dauerhaft einzubinden, trage die Zugangsdaten in `/etc/davfs2/secrets` und einen Eintrag in `/etc/fstab` ein.
+
+```text
+# /etc/davfs2/secrets (Berechtigungen 600)
+https://cloud.example.com:8081/  your-username  your-device-password
+```
+  </TabItem>
+</Tabs>
+
+## Gut zu wissen
+
+- Auf oberster Ebene stehen deine **eigenen Sync-Ordner** mit ihrem Namen. Alles darunter ist der Ordnerbaum, den du aus der Weboberfläche kennst.
+- Dateien, die du über WebDAV löschst, landen wie überall im [Papierkorb](/priva-sync/de/guide/trash/).
+- Der Server begrenzt, wie schnell ein Client Anfragen senden darf. Für den normalen Gebrauch ist das großzügig, aber ein Tool, das Tausende Dateien pro Sekunde durchsucht, wird unter Umständen gebremst.
+- Du kannst beliebig viele Geräte-Passwörter haben. Erstelle eines pro Gerät, damit du sie getrennt widerrufen kannst.
+- Schlägt eine Verbindung mit einem Authentifizierungsfehler fehl, prüfe, ob du das **Geräte-Passwort** und deinen genauen **Benutzernamen** verwendet hast, nicht dein Konto-Passwort oder deine E-Mail-Adresse.
+
+Siehe auch [Konto und Sicherheit](/priva-sync/de/guide/account-security/).

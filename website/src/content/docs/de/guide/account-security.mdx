@@ -1,0 +1,109 @@
+---
+title: Konto und Sicherheit
+description: Schütze dein PrivaSync-Konto mit einem starken Passwort, Zwei-Faktor-Authentifizierung, Passkeys und Geräte-Passwörtern.
+sidebar:
+  order: 7
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components';
+
+Alles rund um dein Konto findest du unter **Einstellungen** in der Weboberfläche. Die Seite ist in **Konto**, **Sicherheit** und **Darstellung** unterteilt.
+
+## Profil
+
+Unter **Profil** kannst du deinen Benutzernamen mit **Benutzernamen ändern** und deine E-Mail-Adresse mit **E-Mail-Adresse ändern** ändern. Benutzernamen sind 3 bis 64 Zeichen lang und dürfen Buchstaben, Ziffern und die Zeichen `.`, `_` und `-` enthalten.
+
+Wenn du deine E-Mail-Adresse änderst, schickt PrivaSync einen **Bestätigungslink** an die neue Adresse. Die Änderung wird erst wirksam, nachdem du diesen Link geöffnet hast. Unter **Profilbild** kannst du mit **Bild hochladen** ein Bild (PNG oder JPG, bis 1 MB) hochladen oder es mit **Entfernen** wieder löschen. Das Profil zeigt außerdem deine Rolle und deine Speichernutzung.
+
+## Passwort ändern
+
+Wähle unter **Passwort ändern** ein Passwort mit mindestens 12 Zeichen. Fülle **Aktuelles Passwort**, **Neues Passwort** und **Passwort bestätigen** aus und wähle dann **Passwort aktualisieren**.
+
+Nach einer Passwortänderung werden **alle deine anderen Sitzungen abgemeldet**, damit eine gestohlene Sitzung nicht angemeldet bleiben kann.
+
+Wenn du dein Passwort einmal vergisst, wähle auf der Anmeldeseite **Passwort vergessen?**. PrivaSync schickt dir per E-Mail einen Link zum Zurücksetzen, der eine Stunde gültig ist.
+
+## Zwei-Faktor-Authentifizierung (2FA)
+
+Mit 2FA reicht ein gestohlenes Passwort allein nicht aus, um in dein Konto zu kommen. Nach deinem Passwort gibst du zusätzlich einen 6-stelligen Code aus einer Authenticator-App auf deinem Handy ein, zum Beispiel Aegis oder Google Authenticator.
+
+### Einschalten
+
+<Steps>
+
+1. Wähle unter **Zwei-Faktor-Authentifizierung** die Option **2FA einrichten**. Möglicherweise musst du zuerst dein Passwort bestätigen.
+
+2. Scanne den QR-Code mit deiner Authenticator-App. Wenn du ihn nicht scannen kannst, gib stattdessen den Schlüssel ein, der unter **Oder gib den Schlüssel manuell ein** angezeigt wird.
+
+3. Wähle **Weiter zur Bestätigung** und gib den **6-stelligen Code aus der App** ein.
+
+4. Wähle **Bestätigen & aktivieren**. Der Status ändert sich zu **2FA ist aktiv**.
+
+5. PrivaSync zeigt dir jetzt deine **Backup-Codes**. **Speichere diese Backup-Codes jetzt.** Wähle **Als Datei speichern** oder schreib sie auf, und wähle dann **Ich habe die Codes gesichert**.
+
+</Steps>
+
+<Aside type="caution">
+Die Backup-Codes werden nur einmal angezeigt. Bewahre sie an einem sicheren Ort getrennt von deinem Handy auf, zum Beispiel in deinem Passwortmanager oder ausgedruckt in einer Schublade.
+</Aside>
+
+### Backup-Codes
+
+Ein Backup-Code ersetzt den Authenticator-Code, wenn du deine App nicht erreichen kannst, etwa weil du dein Handy verloren hast. **Jeder Code funktioniert nur einmal.** Wähle auf der Anmeldeseite **Backup-Code verwenden** und gib einen ein.
+
+Die Einstellungsseite zeigt, wie viele deiner Codes noch unbenutzt sind, in der Form *x von y unbenutzt*. Mit **Neu erzeugen** bekommst du einen frischen Satz. Die alten Codes werden sofort ungültig.
+
+### Ausschalten
+
+Wähle unter **Zwei-Faktor-Authentifizierung** die Option **Deaktivieren**. PrivaSync bittet dich eventuell, dein Passwort zu bestätigen. Dein Konto ist danach nur noch durch das Passwort geschützt, und PrivaSync schickt dir dazu eine Sicherheitsbenachrichtigung per E-Mail.
+
+Auch der Desktop-Client unterstützt die Zwei-Faktor-Anmeldung mit deinem Authenticator-Code oder einem Backup-Code.
+
+## Passkeys
+
+Mit einem Passkey meldest du dich ohne Passwort an. Dein Gerät prüft deinen Fingerabdruck, dein Gesicht oder eine PIN, oder du tippst einen Sicherheitsschlüssel an. Passkeys lassen sich nicht phishen, und es gibt kein Geheimnis, das du dir merken musst oder das abfließen kann.
+
+### Passkey hinzufügen
+
+1. Wähle unter **Passkeys** die Option **Passkey hinzufügen**.
+2. Gib ihm einen Namen, zum Beispiel `Arbeitslaptop`, und folge der Aufforderung deines Browsers oder Geräts.
+3. Der Passkey erscheint in der Liste mit seinem Namen und dem Zeitpunkt der letzten Verwendung.
+
+Füge mehrere hinzu, wenn du mehrere Geräte nutzt. Unterstützt dein Browser keine Passkeys, weist die Seite darauf hin.
+
+### Mit einem Passkey anmelden
+
+Wähle auf der Anmeldeseite **Mit Passkey anmelden** und bestätige auf deinem Gerät. Du musst weder Benutzernamen noch Passwort oder Authenticator-Code eingeben.
+
+Um einen Passkey zu entfernen, den du nicht mehr nutzt, wähle daneben **Entfernen**. Danach kann er nicht mehr zur Anmeldung verwendet werden.
+
+<Aside type="tip">
+Behalte für dein Konto ein Passwort und entweder 2FA oder mindestens zwei Passkeys, damit dich der Verlust eines Geräts nicht aussperrt.
+</Aside>
+
+## Geräte-Passwörter
+
+Geräte-Passwörter geben Programmen wie rclone, deinem Dateimanager oder einem Backup-Tool per WebDAV Zugriff auf deine Dateien. Du erstellst eines pro Gerät und kannst es jederzeit widerrufen. Die Details stehen auf der [WebDAV-Seite](/priva-sync/de/guide/webdav/).
+
+Der Desktop-Client verwendet kein Geräte-Passwort. Er meldet sich mit deinen normalen Zugangsdaten an, einschließlich deines zweiten Faktors.
+
+## Deine Geräte
+
+Jeder Desktop-Client, der sich bei deinem Konto anmeldet, wird auf dem Server registriert. Dein Administrator sieht diese Clients im Verwaltungsbereich, jeweils mit Plattform und Version, und kann so prüfen, ob alle aktualisiert haben. Wenn du einen Laptop verlierst, ändere dein Passwort. Dadurch werden deine anderen Sitzungen abgemeldet.
+
+## E-Mail-Benachrichtigungen
+
+Wenn dein Administrator auf dem Server ausgehende E-Mails eingerichtet hat, schickt PrivaSync kurze, rein funktionale E-Mails. Werbung gibt es nicht. Sie sind in der Sprache verfasst, die du in deinen Einstellungen gewählt hast. Du kannst Folgendes erhalten:
+
+- eine Willkommensnachricht mit einem Link zum Festlegen deines Passworts, wenn dein Konto angelegt wird,
+- einen Link zum Zurücksetzen des Passworts,
+- einen Hinweis, wenn dir jemand etwas freigibt oder eine Freigabe entfernt,
+- eine tägliche Zusammenfassung neuer Sync-Konflikte,
+- eine Warnung, wenn dein Speicher 80 % und 95 % deines Kontingents erreicht,
+- Sicherheitshinweise, zum Beispiel wenn 2FA deaktiviert, ein Passkey hinzugefügt, deine E-Mail-Adresse geändert wurde oder es wiederholte fehlgeschlagene Zwei-Faktor-Versuche gab.
+
+Benachrichtigungen zu Freigaben, Konflikten und Kontingent werden standardmäßig gesendet. Einen Schalter zum Ausschalten bietet die Einstellungsseite bisher nicht.
+
+## Darstellung und Sprache
+
+Unter **Darstellung** wählst du **Hell**, **Dunkel** oder **System** und legst fest, ob der **Datei-Baum** und die **Auswahl-Checkboxen** im Dateibrowser angezeigt werden. Unter **Sprache** wechselst du zwischen Deutsch und Englisch. Das bestimmt auch die Sprache der E-Mails, die du erhältst.

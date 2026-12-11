@@ -1,0 +1,28 @@
+---
+import Section from './Section.astro';
+import { t, type Lang } from './i18n';
+import desktopPkg from '../../../apps/desktop/package.json';
+const { lang = 'en' } = Astro.props as { lang?: Lang };
+const s = t[lang].dl;
+const version: string = desktopPkg.version; // single source of the release version (ADR-0054)
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const guide = lang === 'de' ? `${base}/de/admin/installation/` : `${base}/admin/installation/`;
+const releases = 'https://github.com/Jeansy91/priva-sync/releases/latest';
+---
+<Section eyebrow={s.eyebrow} title={s.title} lead={s.lead} alt>
+  <div class="ps-download not-content">
+    <div>
+      <span class="ps-badge">{s.latest}: v{version}</span>
+      <h3>{s.client}</h3>
+      <p>{s.clientText}</p>
+      <p><a class="ps-btn ps-btn-primary" href={releases}>{s.clientBtn}</a></p>
+    </div>
+    <div>
+      <h3>{s.server}</h3>
+      <p>{s.serverText}</p>
+      <p><code>ghcr.io/jeansy91/privasync-server:{version}</code></p>
+      <p><a class="ps-btn" href={guide}>{s.guide}</a></p>
+    </div>
+  </div>
+  <p class="ps-foot not-content">{t[lang].foot} <a href="https://github.com/Jeansy91/priva-sync/blob/main/LICENSE">AGPL-3.0</a> - <a href="https://ko-fi.com/jeansy91">{t[lang].support}</a></p>
+</Section>

@@ -6,6 +6,7 @@ sind englisch.
 | Dokument | Inhalt |
 | --- | --- |
 | [`../README.md`](../README.md) | Projektüberblick, Quick start, Installation (englisch) |
+| [Projekt-Website und Handbuch](https://jeansy91.github.io/priva-sync/) | Installation, Betrieb und Bedienung als Handbuch (Englisch und Deutsch), Quelle in [`../website/`](../website/), siehe [ADR-0092](adr/0092-projekt-website-mit-starlight.md) |
 | [`deployment.md`](deployment.md) | Betrieb: Docker Compose, Konfiguration, Reverse-Proxy, WebDAV, Office-Vorschau |
 | [`../SPEC.md`](../SPEC.md) | Stabile Design-Spezifikation (Ziele, API, Sicherheit, Deployment) |
 | [`architecture.md`](architecture.md) | Architekturüberblick: Komponenten, Datenfluss, Konsistenzmodell |

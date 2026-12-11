@@ -1,0 +1,13 @@
+---
+import { Image } from 'astro:assets';
+import light from '../assets/screenshots/files-light.png';
+import dark from '../assets/screenshots/files-dark.png';
+const { alt } = Astro.props as { alt: string };
+---
+<div class="ps-hero-shot not-content">
+  <div class="ps-frame">
+    <div class="ps-frame-bar" aria-hidden="true"><i></i><i></i><i></i></div>
+  <Image class="shot-light" src={light} alt={alt} widths={[960, 1440, 1920]} sizes="(min-width: 1100px) 1088px, 94vw" loading="eager" />
+  <Image class="shot-dark" src={dark} alt={alt} widths={[960, 1440, 1920]} sizes="(min-width: 1100px) 1088px, 94vw" loading="eager" />
+  </div>
+</div>

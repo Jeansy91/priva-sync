@@ -1,0 +1,92 @@
+---
+title: Your files. Your server. In sync.
+description: PrivaSync is self-hosted file sync for individuals and small teams. A Go server, a web UI and desktop clients, with plain files on your disk.
+template: splash
+editUrl: false
+prev: false
+next: false
+hero:
+  tagline: Self-hosted file sync that keeps your data as plain files on your own server. No lock-in, no conflicts that lose work.
+  actions:
+    - text: Get started
+      link: /priva-sync/getting-started/quick-start/
+      icon: right-arrow
+    - text: View on GitHub
+      link: https://github.com/Jeansy91/priva-sync
+      icon: github
+      variant: minimal
+---
+
+import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+import HeroShot from '../../components/HeroShot.astro';
+import HowItWorks from '../../components/HowItWorks.astro';
+import Gallery from '../../components/Gallery.astro';
+import Download from '../../components/Download.astro';
+import Section from '../../components/Section.astro';
+
+<HeroShot alt="The PrivaSync web UI with folder tree and detail panel" />
+
+<HowItWorks lang="en" />
+
+<Section eyebrow="Features" title="Everything a sync server should do" lead="Correctness comes before speed: no data loss, not even on conflicts.">
+
+<CardGrid>
+  <Card title="Bidirectional sync" icon="random">
+    Between the server and any number of desktop clients, with a custom sync engine written in Rust.
+  </Card>
+  <Card title="Delta sync, resumable uploads" icon="rocket">
+    BLAKE3 delta sync and chunked, resumable uploads for large files.
+  </Card>
+  <Card title="Conflicts never overwrite" icon="warning">
+    The losing version is kept as a copy and can be resolved in the web UI.
+  </Card>
+  <Card title="Windows placeholders" icon="window">
+    Files appear in Explorer through Cloud Files placeholders and are downloaded on demand.
+  </Card>
+  <Card title="Web UI" icon="laptop">
+    Browse, upload, search, preview and manage files, in German and English.
+  </Card>
+  <Card title="Trash with restore" icon="document">
+    The trash counts toward the user quota and lets you restore deleted files.
+  </Card>
+  <Card title="Sharing" icon="link">
+    Public share links with optional password and expiry, and shares with other users (read or read and write).
+  </Card>
+  <Card title="Office documents" icon="pen">
+    Optional preview and editing through an external OnlyOffice-compatible document server.
+  </Card>
+  <Card title="WebDAV" icon="server">
+    Access for rclone, Windows Explorer and other clients, using per-device app passwords.
+  </Card>
+  <Card title="Strong sign-in" icon="padlock">
+    TOTP two-factor authentication with backup codes, or passkeys (WebAuthn).
+  </Card>
+  <Card title="Admin area and e-mail" icon="setting">
+    Users, quotas, audit log, devices and background jobs, plus opt-in e-mail notifications through your own SMTP server.
+  </Card>
+  <Card title="Self-updating clients" icon="download">
+    Signed updates. The server always offers the client version that matches its own.
+  </Card>
+</CardGrid>
+
+</Section>
+
+<Gallery lang="en" />
+
+<Section eyebrow="Self-hosting" title="Self-host in minutes" lead="One Docker Compose stack: the server (with the web UI) and PostgreSQL.">
+
+```bash
+# docker-compose.yml: use image ghcr.io/jeansy91/privasync-server:latest
+echo "DB_PASSWORD=$(openssl rand -hex 16)" >  .env
+echo "JWT_SECRET=$(openssl rand -hex 32)"   >> .env
+mkdir -p ./data ./config && chown -R 10001:10001 ./data ./config
+docker compose up -d
+# Web UI: http://localhost:8080    WebDAV: port 8081
+```
+
+<LinkCard title="Quick start" description="The full five-minute walkthrough." href="/priva-sync/getting-started/quick-start/" />
+<LinkCard title="Administrator handbook" description="Installation, configuration, reverse proxy and operations." href="/priva-sync/admin/installation/" />
+
+</Section>
+
+<Download lang="en" />

@@ -1,0 +1,109 @@
+---
+title: Account and security
+description: Protect your PrivaSync account with a strong password, two-factor authentication, passkeys and device passwords.
+sidebar:
+  order: 7
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components';
+
+Everything about your account lives under **Settings** in the web interface. The page is split into **Account**, **Security** and **Appearance**.
+
+## Profile
+
+Under **Profile** you can change your **Username** and your e-mail address with **Change username** and **Change email address**. Usernames are 3 to 64 characters long and may contain letters, digits and the characters `.`, `_` and `-`.
+
+When you change your e-mail address, PrivaSync sends a **confirmation link** to the new address. The change only takes effect after you open that link. Under **Profile picture** you can **Upload image** (PNG or JPG, up to 1 MB) or **Remove** it. The profile also shows your role and your storage usage.
+
+## Change your password
+
+Choose a password with at least 12 characters under **Change password**. Enter your **Current password**, the **New password** and **Confirm password**, then choose **Update password**.
+
+After a password change, **all your other sessions are signed out**, so a stolen session cannot stay signed in.
+
+If you ever forget your password, choose **Forgot password?** on the sign-in page. PrivaSync sends a reset link by e-mail, valid for one hour.
+
+## Two-factor authentication (2FA)
+
+With 2FA, a stolen password alone is not enough to get into your account. After your password you also enter a 6-digit code from an authenticator app on your phone, for example Aegis or Google Authenticator.
+
+### Turn it on
+
+<Steps>
+
+1. Under **Two-factor authentication**, choose **Set up 2FA**. You may have to confirm your password first.
+
+2. Scan the QR code with your authenticator app. If you cannot scan it, enter the key shown under **Or enter the key manually** instead.
+
+3. Choose **Continue to confirmation** and enter the **6-digit code from the app**.
+
+4. Choose **Confirm & activate**. The status changes to **2FA is active**.
+
+5. PrivaSync now shows your **backup codes**. **Save these backup codes now.** Choose **Save as file** or write them down, then choose **I have saved the codes**.
+
+</Steps>
+
+<Aside type="caution">
+The backup codes are shown only once. Keep them somewhere safe and separate from your phone, for example in your password manager or printed in a drawer.
+</Aside>
+
+### Backup codes
+
+A backup code replaces the authenticator code if you cannot reach your app, for example when you lose your phone. **Each code works only once.** On the sign-in page, choose **Use backup code** and enter one.
+
+The settings page shows how many of your codes are still unused, in the form *x of y unused*. Choose **Regenerate** to get a fresh set. The old codes become invalid immediately.
+
+### Turn it off
+
+Choose **Disable** under **Two-factor authentication**. PrivaSync may ask you to confirm your password. Your account then falls back to the password alone, and it sends you a security notice by e-mail.
+
+The desktop client also supports two-factor sign-in with your authenticator code or a backup code.
+
+## Passkeys
+
+A passkey lets you sign in without typing a password. Your device checks your fingerprint, your face or a PIN, or you tap a security key. Passkeys cannot be phished, and there is no secret to remember or leak.
+
+### Add a passkey
+
+1. Under **Passkeys**, choose **Add passkey**.
+2. Give it a name, for example `Work laptop`, and follow the prompt of your browser or device.
+3. The passkey appears in the list with its name and when it was last used.
+
+Add more than one if you use several devices. If your browser does not support passkeys, the page tells you.
+
+### Sign in with a passkey
+
+On the sign-in page, choose **Sign in with passkey** and confirm on your device. You do not need to enter a username, password or authenticator code.
+
+To remove a passkey that you no longer use, choose **Remove** next to it. It can no longer be used to sign in after that.
+
+<Aside type="tip">
+Keep a password and either 2FA or at least two passkeys on your account, so that losing one device does not lock you out.
+</Aside>
+
+## Device passwords
+
+Device passwords give programs such as rclone, your file manager or a backup tool access to your files over WebDAV. You create one per device and can revoke it at any time. The details are on the [WebDAV page](/priva-sync/guide/webdav/).
+
+The desktop client does not use a device password. It signs in with your normal credentials, including your second factor.
+
+## Your devices
+
+Each desktop client that signs in to your account is registered with the server. Your administrator can see these clients in the administration area, with the platform and version of each one, and can use that to check that everyone has updated. If you lose a laptop, change your password. That signs out your other sessions.
+
+## E-mail notifications
+
+If your administrator has set up outgoing e-mail on the server, PrivaSync sends short, transactional e-mails. It sends no advertising. They are written in the language you chose in your settings. You may receive:
+
+- a welcome message with a link to choose your password when your account is created,
+- a password reset link,
+- a note when someone shares something with you or removes a share,
+- a daily summary of new sync conflicts,
+- a warning when your storage reaches 80 % and 95 % of your quota,
+- security notices, for example when 2FA was disabled, a passkey was added, your e-mail address changed or there were repeated failed two-factor attempts.
+
+Notifications about shares, conflicts and quota are sent by default. The settings page does not offer a switch to turn them off yet.
+
+## Appearance and language
+
+Under **Appearance** you choose **Light**, **Dark** or **System** and decide whether to show the **File tree** and the **Selection checkboxes** in the file browser. Under **Language** you switch between German and English. This also sets the language of e-mails you receive.
