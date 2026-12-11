@@ -18,7 +18,7 @@
     "@privasync/i18n": "workspace:*",
     "@privasync/ui": "workspace:*",
     "@tanstack/react-table": "^8.21.3",
-    "@tanstack/react-virtual": "^3.14.31",
+    "@tanstack/react-virtual": "^3.14.32",
     "@types/three": "^0.187.0",
     "epubjs": "^0.3.93",
     "i18next": "^27.2.10",
