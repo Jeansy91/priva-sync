@@ -24,7 +24,7 @@
     "i18next": "^27.2.10",
     "jszip": "^3.10.2",
     "libheif-js": "^1.23.5",
-    "lucide-react": "^0.577.0",
+    "lucide-react": "^1.87.0",
     "monaco-editor": "^0.58.0",
     "node-unrar-js": "^2.0.2",
     "opentype.js": "^2.0.0",
