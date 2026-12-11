@@ -4,8 +4,11 @@ import desktopPkg from '../../../apps/desktop/package.json';
 const version: string = desktopPkg.version; // same source as Download.astro (ADR-0054)
 const lang = Astro.locals.starlightRoute.locale === 'de' ? 'de' : 'en';
 const label = lang === 'de' ? 'Open Source' : 'Open source';
+import logo from '../assets/logo.png';
+const vlabel = lang === 'de' ? 'Version' : 'Version';
 ---
 <div class="ps-hero-wrap">
-  <p class="ps-pill"><span class="ps-dot" aria-hidden="true"></span>{label} · AGPL-3.0 · v{version}</p>
+  <img class="ps-hero-logo" src={logo.src} alt="" width="64" height="64" />
+  <p class="ps-pill"><span class="ps-dot" aria-hidden="true"></span>{label} · AGPL-3.0 · {vlabel} {version}</p>
   <Default {...Astro.props}><slot /></Default>
 </div>

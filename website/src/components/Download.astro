@@ -11,11 +11,11 @@ const releases = 'https://github.com/Jeansy91/priva-sync/releases/latest';
 ---
 <Section eyebrow={s.eyebrow} title={s.title} lead={s.lead} alt>
   <div class="ps-download not-content">
-    <div>
+    <div class="ps-card-rec">
       <span class="ps-badge">{s.latest}: v{version}</span>
       <h3>{s.client}</h3>
       <p>{s.clientText}</p>
-      <p><a class="ps-btn ps-btn-primary" href={releases}>{s.clientBtn}</a></p>
+      <p><a class="ps-btn ps-btn-primary" href={releases}><svg class="ps-ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/></svg>{s.clientBtn}</a></p>
     </div>
     <div>
       <h3>{s.server}</h3>

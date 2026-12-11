@@ -1,0 +1,12 @@
+---
+import logo from '../assets/logo.png';
+const { siteTitle, siteTitleHref, locale } = Astro.locals.starlightRoute;
+const label = locale === 'de' ? 'Handbuch' : 'Docs';
+---
+<a href={siteTitleHref} class="ps-brand">
+  <img src={logo.src} alt="" width="28" height="28" />
+  <span class="ps-brand-text">
+    <span class="ps-brand-name" translate="no">{siteTitle}</span>
+    <span class="ps-brand-sub">{label}</span>
+  </span>
+</a>
