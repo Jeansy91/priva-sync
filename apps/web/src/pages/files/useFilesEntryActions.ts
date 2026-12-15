@@ -2,7 +2,7 @@ import { useCallback } from 'react'
 import type { SyncRoot } from '@privasync/api-client'
 import { apiClient } from '../../store/auth'
 import { startBrowserDownload } from '../../lib/browserDownload'
-import type { DirEntry } from './helpers'
+import { parentPath, type DirEntry } from './helpers'
 
 interface UseFilesEntryActionsInput {
   selectedRoot: SyncRoot | null
@@ -16,6 +16,9 @@ interface UseFilesEntryActionsInput {
   deleteTarget:     DirEntry | null
   setDeleteTarget:  (e: DirEntry | null) => void
   setDeleteLoading: (loading: boolean) => void
+  // Leaves a deleted directory (the tree menu can delete the open folder or
+  // one of its ancestors).
+  navigate:         (path: string) => void
 }
 
 /**
@@ -27,7 +30,7 @@ export function useFilesEntryActions(input: UseFilesEntryActionsInput) {
   const {
     selectedRoot, currentPath, mountMode, t,
     loadFiles, bumpTreeReload, setError,
-    deleteTarget, setDeleteTarget, setDeleteLoading,
+    deleteTarget, setDeleteTarget, setDeleteLoading, navigate,
   } = input
 
   const handleDownload = useCallback(async (entry: DirEntry) => {
@@ -59,7 +62,12 @@ export function useFilesEntryActions(input: UseFilesEntryActionsInput) {
         await apiClient.files.delete(selectedRoot.id, targetPath)
       }
       setDeleteTarget(null)
-      await loadFiles(selectedRoot.id, currentPath)
+      if (currentPath === targetPath || currentPath.startsWith(targetPath + '/')) {
+        // The open folder is gone — reloading it would only show an error.
+        navigate(parentPath(targetPath))
+      } else {
+        await loadFiles(selectedRoot.id, currentPath)
+      }
       bumpTreeReload()
     } catch {
       // stay open on error
@@ -68,7 +76,7 @@ export function useFilesEntryActions(input: UseFilesEntryActionsInput) {
     }
   }, [
     selectedRoot, deleteTarget, currentPath, mountMode,
-    loadFiles, bumpTreeReload, setDeleteTarget, setDeleteLoading,
+    loadFiles, bumpTreeReload, setDeleteTarget, setDeleteLoading, navigate,
   ])
 
   return { handleDownload, handleDelete }

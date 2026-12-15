@@ -3,6 +3,7 @@ import type { NavigateFunction } from 'react-router-dom'
 import type { SyncRoot, SharedMount } from '@privasync/api-client'
 import { FileTree } from './FileTree'
 import { toFilesUrl, toMountUrl } from './helpers'
+import type { OnTreeContextMenu } from './FileTree'
 import type { FilesDnd } from './filesViewTypes'
 
 interface FilesPageTreeProps {
@@ -22,6 +23,9 @@ interface FilesPageTreeProps {
 
   // Drag-and-drop move drop targets for tree nodes.
   dnd?:            Pick<FilesDnd, 'dropProps' | 'isDropActive'>
+
+  // Right-click / Shift+F10 on a tree node.
+  onContextMenu?:  OnTreeContextMenu
 }
 
 /**
@@ -34,7 +38,7 @@ interface FilesPageTreeProps {
 export function FilesPageTree(props: FilesPageTreeProps) {
   const {
     syncRoots, mounts, activeRootID, activePath, reloadToken, go,
-    width, min, max, startResize, onKeyDown, dnd,
+    width, min, max, startResize, onKeyDown, dnd, onContextMenu,
   } = props
   const { t } = useTranslation()
 
@@ -51,6 +55,7 @@ export function FilesPageTree(props: FilesPageTreeProps) {
           activePath={activePath}
           reloadToken={reloadToken}
           dnd={dnd}
+          onContextMenu={onContextMenu}
           onNavigate={(rootID, path) => {
             // rootID is either an own sync-root id or a mount id; dispatch to
             // the matching URL space (mounts live under the reserved /_m/).

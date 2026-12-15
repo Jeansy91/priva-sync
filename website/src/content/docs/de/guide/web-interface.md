@@ -61,6 +61,8 @@ Mit dem Ansichtswechsler in der Werkzeugleiste schaltest du zwischen **Tabelle**
 
 Der Baum links listet deine Sync-Ordner auf und öffnet Unterordner, sobald du sie aufklappst. Zieh am Rand der Seitenleiste, um ihre Breite zu ändern. Wenn du es lieber aufgeräumter magst, kannst du den Baum in den **Einstellungen** unter **Datei-Baum** ausschalten.
 
+Mit einem Rechtsklick auf einen Ordner im Baum, oder mit Umschalt+F10, wenn er den Fokus hat, öffnest du sein Menü. Im Sync-Ordner, in dem du gerade arbeitest, bekommst du dieselben Aktionen wie in der Dateiliste, etwa **Neuer Ordner**, **Hochladen**, **Teilen**, **Umbenennen**, **Verschieben**, **Kopieren** und **Löschen**. Für Ordner in anderen Sync-Ordnern bietet das Menü **Öffnen**, **Als ZIP herunterladen**, **Teilen**, **Lokal anzeigen**, **Neuer Ordner** und **Hochladen**. Ein Sync-Ordner ganz oben im Baum hat dasselbe Menü wie in der Liste der Sync-Ordner, und einen mit dir geteilten Ordner kannst du dort verlassen.
+
 ### Detailbereich
 
 Wähle eine Datei oder einen Ordner aus und klicke auf **Details einblenden**, um rechts den Detailbereich zu öffnen. Er zeigt Typ, Größe, Änderungszeit, Pfad, Eigentümer und **Letzte Änderung von**. Bei geteilten Elementen steht dort außerdem, wer lesen und wer schreiben darf. Der Bereich bietet Kurzbefehle für **Teilen**, **Herunterladen** und **Vorschau öffnen**. Mit **Details ausblenden** schließt du ihn wieder.

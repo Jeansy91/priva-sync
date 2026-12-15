@@ -6,6 +6,11 @@ import type { SyncRoot, FileEntry, SharedMount } from '@privasync/api-client'
 import { apiClient } from '../../store/auth'
 import { directSubdirs } from './dirNodes'
 import type { FilesDnd } from './filesViewTypes'
+import { entryRowContextProps } from './entryRowContext'
+
+// Right-click / Shift+F10 target. rootID is an own sync-root id or a mount id.
+export type TreeContextTarget = { rootID: string; path: string; name: string }
+export type OnTreeContextMenu = (target: TreeContextTarget, x: number, y: number) => void
 
 interface FileTreeProps {
   roots: SyncRoot[]
@@ -21,6 +26,9 @@ interface FileTreeProps {
   // Drag-and-drop move drop targets. Only nodes of the active root accept a
   // drop — the move endpoint works within a single root.
   dnd?: Pick<FilesDnd, 'dropProps' | 'isDropActive'>
+  // Opens the owner's context menu for a node. Absent: the browser's native
+  // menu stays untouched.
+  onContextMenu?: OnTreeContextMenu
 }
 
 // Cache key for loaded directory contents: rootID + parentPath.
@@ -69,7 +77,7 @@ function ancestorPaths(path: string): string[] {
 // Expand state lives in component state and survives as long as the tree is
 // mounted (the sidebar isn't unmounted until the user disables it in the
 // settings).
-export function FileTree({ roots, mounts = [], activeRootID, activePath, onNavigate, reloadToken = 0, dnd }: FileTreeProps) {
+export function FileTree({ roots, mounts = [], activeRootID, activePath, onNavigate, reloadToken = 0, dnd, onContextMenu }: FileTreeProps) {
   const { t } = useTranslation()
   // Only dir-mounts are browsable; file-mounts have no directory children.
   const dirMounts = mounts.filter((m) => !m.is_file)
@@ -175,6 +183,7 @@ export function FileTree({ roots, mounts = [], activeRootID, activePath, onNavig
       onNavigate={onNavigate}
       expandLabel={t('files.treeExpand', { name: rootName })}
       dnd={dnd}
+      onContextMenu={onContextMenu}
     />
   )
 
@@ -213,6 +222,7 @@ interface TreeNodeProps {
   onNavigate: (rootID: string, path: string) => void
   expandLabel: string
   dnd?: Pick<FilesDnd, 'dropProps' | 'isDropActive'>
+  onContextMenu?: OnTreeContextMenu
 }
 
 function TreeNode(props: TreeNodeProps) {
@@ -220,7 +230,7 @@ function TreeNode(props: TreeNodeProps) {
     rootID, label, path, depth,
     expanded, files, loading,
     activeRootID, activePath,
-    onToggle, onNavigate, expandLabel, dnd,
+    onToggle, onNavigate, expandLabel, dnd, onContextMenu,
   } = props
   const { t } = useTranslation()
   const key = cacheKey(rootID, path)
@@ -237,6 +247,12 @@ function TreeNode(props: TreeNodeProps) {
     <li role="treeitem" aria-expanded={isExpanded}>
       <div
         {...(dropTarget ? dnd.dropProps(path) : {})}
+        // On the row (not a button) so the key handler also fires from the
+        // expand chevron and the menu is centred on the whole row.
+        {...entryRowContextProps(
+          { kind: 'dir', name: label, path },
+          onContextMenu && ((_entry, x, y) => onContextMenu({ rootID, path, name: label }, x, y)),
+        )}
         className={cn(
           'flex items-center gap-1 mx-1.5 px-2 py-1 cursor-pointer hover:bg-accent/40 rounded-sm',
           isActive && 'bg-primary/15 text-primary font-medium ring-1 ring-primary/30',

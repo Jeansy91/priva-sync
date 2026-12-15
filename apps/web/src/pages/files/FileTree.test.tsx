@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import userEvent from '@testing-library/user-event'
+import { fireEvent } from '@testing-library/react'
 import { renderWithI18n } from '../../test/renderWithI18n'
 import { FileTree } from './FileTree'
 import { apiClient } from '../../store/auth'
@@ -254,5 +255,63 @@ describe('<FileTree>', () => {
     rerender(<FileTree roots={roots} activeRootID="r1" activePath="/Sub" onNavigate={() => {}} />)
     // 'Sub' bleibt sichtbar
     expect(await findByText('Sub')).toBeInTheDocument()
+  })
+
+  describe('Kontextmenue', () => {
+    it('Rechtsklick auf Root- und Unterordner-Knoten ruft onContextMenu mit Ziel und Cursor-Position', async () => {
+      vi.spyOn(apiClient.files, 'list').mockResolvedValue(listResp([dir('d1', '/Sub')]))
+      const onContextMenu = vi.fn()
+      const u = userEvent.setup()
+      const { getByText, getByLabelText, findByText } = renderWithI18n(
+        <FileTree roots={roots} activeRootID={null} activePath="/" onNavigate={() => {}} onContextMenu={onContextMenu} />
+      )
+      const rootEvt = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 11, clientY: 22 })
+      fireEvent(getByText('Photos'), rootEvt)
+      expect(rootEvt.defaultPrevented).toBe(true)
+      expect(onContextMenu).toHaveBeenLastCalledWith({ rootID: 'r1', path: '/', name: 'Photos' }, 11, 22)
+
+      await u.click(getByLabelText('Photos erweitern'))
+      const sub = await findByText('Sub')
+      fireEvent.contextMenu(sub, { clientX: 33, clientY: 44 })
+      expect(onContextMenu).toHaveBeenLastCalledWith({ rootID: 'r1', path: '/Sub', name: 'Sub' }, 33, 44)
+    })
+
+    it('Mount-Knoten meldet die Mount-ID', () => {
+      const onContextMenu = vi.fn()
+      const { getByText } = renderWithI18n(
+        <FileTree
+          roots={roots} mounts={[mount('m1', 'Team')]}
+          activeRootID={null} activePath="/" onNavigate={() => {}} onContextMenu={onContextMenu}
+        />
+      )
+      fireEvent.contextMenu(getByText('Team'), { clientX: 1, clientY: 2 })
+      expect(onContextMenu).toHaveBeenCalledWith({ rootID: 'm1', path: '/', name: 'Team' }, 1, 2)
+    })
+
+    it('Shift+F10 und ContextMenu-Taste auf dem Knoten-Button oeffnen das Menue', () => {
+      const onContextMenu = vi.fn()
+      const { getByText } = renderWithI18n(
+        <FileTree roots={roots} activeRootID={null} activePath="/" onNavigate={() => {}} onContextMenu={onContextMenu} />
+      )
+      const button = getByText('Docs').closest('button')!
+      fireEvent.keyDown(button, { key: 'F10', shiftKey: true })
+      expect(onContextMenu).toHaveBeenCalledTimes(1)
+      expect(onContextMenu.mock.calls[0][0]).toEqual({ rootID: 'r2', path: '/', name: 'Docs' })
+      fireEvent.keyDown(button, { key: 'ContextMenu' })
+      expect(onContextMenu).toHaveBeenCalledTimes(2)
+      // Plain F10 is not a menu key.
+      fireEvent.keyDown(button, { key: 'F10' })
+      expect(onContextMenu).toHaveBeenCalledTimes(2)
+    })
+
+    it('ohne Prop bleibt das native Kontextmenue unangetastet', () => {
+      const { getByText } = renderWithI18n(
+        <FileTree roots={roots} activeRootID={null} activePath="/" onNavigate={() => {}} />
+      )
+      const evt = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
+      fireEvent(getByText('Docs'), evt)
+      expect(evt.defaultPrevented).toBe(false)
+      fireEvent.keyDown(getByText('Docs').closest('button')!, { key: 'F10', shiftKey: true })
+    })
   })
 })

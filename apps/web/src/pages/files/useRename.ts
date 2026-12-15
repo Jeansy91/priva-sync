@@ -13,7 +13,8 @@ import type { DirEntry } from './helpers'
 export function useRename(args: {
   selectedRoot: SyncRoot | null
   allFiles:     FileEntry[]
-  refresh:      () => Promise<void> | void
+  // Gets the old and new path so the owner can follow a renamed open folder.
+  refresh:      (fromPath: string, toPath: string) => Promise<void> | void
 }) {
   const { t } = useTranslation()
   const { selectedRoot, allFiles, refresh } = args
@@ -59,7 +60,7 @@ export function useRename(args: {
     try {
       await apiClient.files.rename(selectedRoot.id, fromPath, toPath)
       setTarget(null)
-      await refresh()
+      await refresh(fromPath, toPath)
     } catch (err: any) {
       setError(err?.body?.error ?? t('files.renameError'))
     } finally {
