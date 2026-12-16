@@ -122,3 +122,4 @@ Positive + negative Folgen, Aufwand, was später anders gemacht werden müsste.
 - [ADR-0090 — Ein öffentlicher Link pro Pfad, mit umschaltbarer Rolle und Passwort](0090-ein-oeffentlicher-link-mit-passwort.md)
 - [ADR-0091 — Uploads ohne Selbstunterbrechung und Barrieren](0091-uploads-ohne-selbstunterbrechung.md)
 - [ADR-0092 — Projekt-Website und Handbuch mit Astro Starlight](0092-projekt-website-mit-starlight.md)
+- [ADR-0093 — PDF-Vorschau mit pdf.js, wo der Browser keinen PDF-Viewer hat](0093-pdf-vorschau-mit-pdfjs-ohne-browser-viewer.md)
