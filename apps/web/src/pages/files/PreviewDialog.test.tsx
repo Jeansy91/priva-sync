@@ -1,8 +1,16 @@
-import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest'
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest'
 import { renderWithI18n } from '../../test/renderWithI18n'
 import { PreviewDialog } from './PreviewDialog'
 import { apiClient } from '../../store/auth'
 import type { FileSource } from './fileSource'
+
+vi.mock('./PdfViewer', () => ({
+  PdfViewer: ({ name }: { name: string }) => <div data-testid="pdf-viewer">{name}</div>,
+}))
+
+function stubPdfViewer(enabled: boolean) {
+  Object.defineProperty(navigator, 'pdfViewerEnabled', { value: enabled, configurable: true })
+}
 
 const rootSrc: FileSource  = { kind: 'root',  rootID: 'r-1' }
 const mountSrc: FileSource = { kind: 'mount', mountID: 'm-1' }
@@ -21,6 +29,11 @@ beforeEach(() => {
   global.URL.createObjectURL = vi.fn(() => 'blob:mock')
   // @ts-expect-error jsdom-stub re-init
   global.URL.revokeObjectURL = vi.fn()
+})
+
+afterEach(() => {
+  // @ts-expect-error remove stub
+  delete navigator.pdfViewerEnabled
 })
 
 function mockDownload(blob: Blob) {
@@ -44,6 +57,7 @@ describe('PreviewDialog', () => {
   })
 
   it('rendert <iframe> für PDF', async () => {
+    stubPdfViewer(true)
     mockDownload(new Blob(['x'], { type: 'application/pdf' }))
 
     const { container } = renderWithI18n(
@@ -56,6 +70,35 @@ describe('PreviewDialog', () => {
       expect(frame).not.toBeNull()
       expect(frame).toHaveAttribute('src', 'blob:mock')
     })
+  })
+
+  it('rendert PdfViewer statt <iframe>, wenn der Browser keinen PDF-Viewer hat', async () => {
+    stubPdfViewer(false)
+    mockDownload(new Blob(['x'], { type: 'application/pdf' }))
+
+    const { findByTestId, container } = renderWithI18n(
+      <PreviewDialog source={rootSrc} path="/d.pdf" name="d.pdf" onClose={() => {}} />,
+      { lang: 'de' },
+    )
+
+    await findByTestId('pdf-viewer')
+    expect(container.querySelector('iframe')).toBeNull()
+  })
+
+  it('rendert PdfViewer auch für Datei-Mounts', async () => {
+    stubPdfViewer(false)
+    const spy = vi.spyOn(apiClient.sharedMounts, 'download').mockResolvedValue({
+      ok:   true,
+      blob: () => Promise.resolve(new Blob(['x'], { type: 'application/pdf' })),
+    } as any)
+
+    const { findByTestId } = renderWithI18n(
+      <PreviewDialog source={mountSrc} path="/" name="d.pdf" onClose={() => {}} />,
+      { lang: 'de' },
+    )
+
+    await findByTestId('pdf-viewer')
+    expect(spy).toHaveBeenCalledWith('m-1', '/')
   })
 
   it('rendert <video> für Videos', async () => {
