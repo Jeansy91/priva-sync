@@ -896,8 +896,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION:  ${{ needs.tag-release.outputs.version }}
+        # Hand-written bilingual notes (.github/release-notes/<version>.md) go
+        # in front of the generated PR list when the file exists.
         run: |
-          gh release create "v${VERSION}" release-assets/*             --repo "${GITHUB_REPOSITORY}"             --verify-tag             --title "v${VERSION}"             --generate-notes             --latest
+          notes=()
+          if [ -f ".github/release-notes/${VERSION}.md" ]; then
+            notes=(--notes-file ".github/release-notes/${VERSION}.md")
+          fi
+          gh release create "v${VERSION}" release-assets/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --title "v${VERSION}" \
+            --generate-notes \
+            "${notes[@]}" \
+            --latest
 
       # Only the signatures and the file list travel on: the server-image job
       # turns them into the embedded manifest (the binaries are not needed
