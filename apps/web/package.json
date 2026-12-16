@@ -11,8 +11,8 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@fontsource/inter": "^5.3.0",
-    "@hookform/resolvers": "^7.0.10",
+    "@fontsource/inter": "^5.3.1",
+    "@hookform/resolvers": "^7.0.12",
     "@monaco-editor/react": "^4.7.0",
     "@privasync/api-client": "workspace:*",
     "@privasync/i18n": "workspace:*",
@@ -21,17 +21,17 @@
     "@tanstack/react-virtual": "^3.14.32",
     "@types/three": "^0.187.0",
     "epubjs": "^0.3.93",
-    "i18next": "^27.2.10",
+    "i18next": "^27.2.11",
     "jszip": "^3.10.2",
-    "libheif-js": "^1.23.5",
-    "lucide-react": "^1.87.0",
+    "libheif-js": "^1.23.7",
+    "lucide-react": "^1.89.0",
     "monaco-editor": "^0.58.0",
     "node-unrar-js": "^2.0.2",
     "opentype.js": "^2.0.0",
     "pdfjs-dist": "^6.5.438",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "react-hook-form": "^7.92.0",
+    "react-hook-form": "^7.93.0",
     "react-i18next": "^18.0.3",
     "react-qr-code": "^2.2.0",
     "react-router-dom": "^7.18.7",
@@ -54,7 +54,7 @@
     "jsdom": "^31.0.1",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
-    "vite": "8.4.1",
+    "vite": "8.4.2",
     "vitest": "^4.1.12"
   }
 }
