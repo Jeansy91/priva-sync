@@ -1,9 +1,19 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { AlertCircle, Loader2, Music2 } from 'lucide-react'
 import { Dialog, DialogContent, DialogClose, FileIcon } from '@privasync/ui'
 import { useTranslation } from '@privasync/i18n'
 import { previewKindFor, mimeForName, type PreviewKind } from './previewKind'
 import { downloadFrom, type FileSource } from './fileSource'
+
+// pdf.js is heavy; only load it where the browser has no built-in PDF viewer
+// (e.g. Android Chromium).
+const PdfViewer = lazy(() =>
+  import('./PdfViewer').then((m) => ({ default: m.PdfViewer })),
+)
+
+function hasNativePdfViewer(): boolean {
+  return typeof navigator !== 'undefined' && navigator.pdfViewerEnabled === true
+}
 
 type Props = {
   source:  FileSource
@@ -16,6 +26,7 @@ export function PreviewDialog({ source, path, name, onClose }: Props) {
   const { t }   = useTranslation()
   const kind    = previewKindFor(name)
   const [url,    setUrl]    = useState<string | null>(null)
+  const [blob,   setBlob]   = useState<Blob | null>(null)
   const [error,  setError]  = useState<string | null>(null)
 
   useEffect(() => {
@@ -39,6 +50,7 @@ export function PreviewDialog({ source, path, name, onClose }: Props) {
         const objUrl = URL.createObjectURL(typed)
         revoke = objUrl
         setUrl(objUrl)
+        setBlob(typed)
       } catch {
         if (!cancelled) setError(t('files.previewLoadFailed'))
       }
@@ -84,14 +96,14 @@ export function PreviewDialog({ source, path, name, onClose }: Props) {
             <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
           </div>
         ) : (
-          <PreviewBody kind={kind!} url={url} name={name} />
+          <PreviewBody kind={kind!} url={url} blob={blob} name={name} />
         )}
       </DialogContent>
     </Dialog>
   )
 }
 
-function PreviewBody({ kind, url, name }: { kind: PreviewKind; url: string; name: string }) {
+function PreviewBody({ kind, url, blob, name }: { kind: PreviewKind; url: string; blob: Blob | null; name: string }) {
   switch (kind) {
     case 'image':
       return (
@@ -100,6 +112,17 @@ function PreviewBody({ kind, url, name }: { kind: PreviewKind; url: string; name
         </div>
       )
     case 'pdf':
+      if (!hasNativePdfViewer() && blob) {
+        return (
+          <Suspense fallback={
+            <div className="flex-1 min-h-0 flex items-center justify-center bg-muted/30">
+              <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+            </div>
+          }>
+            <PdfViewer blob={blob} name={name} />
+          </Suspense>
+        )
+      }
       return (
         <iframe
           src={url}
