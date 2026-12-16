@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   Folder, Upload,
@@ -10,7 +10,7 @@ import { useResizableSidebar } from '../hooks/useResizableSidebar'
 import type { SyncRoot, SharedMount } from '@privasync/api-client'
 import { useTranslation } from '@privasync/i18n'
 import {
-  buildDirSelection, parentPath,
+  buildDirSelection, parentPath, rebasePath,
   toFilesUrl, toMountUrl, type DirEntry,
 } from './files/helpers'
 import { parseFilesUrl } from './files/filesUrl'
@@ -63,6 +63,7 @@ import { useFilesNavigation, type PendingAction, type ShareTarget } from './file
 import { useFilesLasso } from './files/useFilesLasso'
 import { useFilesRootActions } from './files/useFilesRootActions'
 import { useFilesEntryActions } from './files/useFilesEntryActions'
+import { useTreeContextMenu } from './files/useTreeContextMenu'
 import { useFilesKeyboardShortcuts } from './files/useFilesKeyboardShortcuts'
 import { DeleteEntryDialog } from './files/DeleteEntryDialog'
 import { DeleteRootDialog } from './files/DeleteRootDialog'
@@ -282,8 +283,12 @@ export default function FilesPage() {
   const rename = useRename({
     selectedRoot,
     allFiles,
-    refresh: async () => {
-      if (selectedRoot) await loadFiles(selectedRoot.id, currentPath)
+    refresh: async (from, to) => {
+      // The tree menu can rename the open folder or one of its ancestors:
+      // follow it to its new path instead of reloading the vanished one.
+      const next = rebasePath(currentPath, from, to)
+      if (next !== currentPath) navigate(next)
+      else if (selectedRoot) await loadFiles(selectedRoot.id, currentPath)
       bumpTreeReload()
     },
   })
@@ -344,7 +349,7 @@ export default function FilesPage() {
   const { handleDownload, handleDelete } = useFilesEntryActions({
     selectedRoot, currentPath, mountMode, t,
     loadFiles, bumpTreeReload, setError,
-    deleteTarget, setDeleteTarget, setDeleteLoading,
+    deleteTarget, setDeleteTarget, setDeleteLoading, navigate,
   })
 
   // ─── Render ────────────────────────────────────────────────────────────────
@@ -424,14 +429,24 @@ export default function FilesPage() {
     if (multi.selected.size > 1 && detailSelection !== null) setDetailSelection(null)
   }, [multi.selected.size, detailSelection])
 
+  // Set when a move relocated the open folder (tree menu): the listing then
+  // follows via navigation, so the post-move reload must not hit the old path.
+  const listingMoved = useRef(false)
   const bulk = useBulkActions({
     selectedRoot,
     currentPath,
     multi,
     mountMode,
     onError: setError,
+    onMoved: (from, to) => {
+      const next = rebasePath(currentPath, from, to)
+      if (next === currentPath) return
+      listingMoved.current = true
+      navigate(next)
+    },
     refresh: async () => {
-      if (selectedRoot) await loadFiles(selectedRoot.id, currentPath)
+      if (listingMoved.current) listingMoved.current = false
+      else if (selectedRoot) await loadFiles(selectedRoot.id, currentPath)
       bumpTreeReload()
     },
   })
@@ -463,7 +478,9 @@ export default function FilesPage() {
     onDelete:   () => bulk.delete.openDialog(),
   })
 
-  const rootViewCallbacks: FilesViewCallbacks = useMemo(() => {
+  // Row actions of the root list (own roots + shared mounts). Shared by the
+  // `...`-trigger, the row right-click and the tree's mount-node menu.
+  const rootListCallbacks: EntryMenuCallbacks = useMemo(() => {
     // Look up the SyncRoot behind a synthetic entry — by Name, weil die
     // Root-Liste DirEntries baut, die name = root.name tragen. Mount-
     // Eintraege duerfen hier nicht mit eigenen Roots verwechselt werden,
@@ -510,6 +527,11 @@ export default function FilesPage() {
         setMountLeaveTarget(e.mount)
       },
     }
+    return cb
+  }, [rootByName, downloadRoot, enterSyncRoot, openMountFilePreview, syncRootRename])
+
+  const rootViewCallbacks: FilesViewCallbacks = useMemo(() => {
+    const cb = rootListCallbacks
     return {
       onSelect: (sel) => {
         // Root-Liste hat keinen Multi-Select. Mount-Selection traegt
@@ -551,7 +573,13 @@ export default function FilesPage() {
       // Kein Multi-Select auf Root-Ebene — Sync-Ordner werden einzeln geoeffnet.
       multiselect:    undefined,
     }
-  }, [rootByName, downloadRoot, enterSyncRoot, openMountFilePreview, syncRootRename])
+  }, [rootByName, downloadRoot, enterSyncRoot, openMountFilePreview, syncRootRename, rootListCallbacks])
+
+  const onTreeContextMenu = useTreeContextMenu({
+    go, syncRoots, mounts, selectedRoot, mountMode, setCtxMenu, setError,
+    entryCallbacks, syncRootCallbacks, mountCallbacks: rootListCallbacks,
+    openShare, triggerNewFolder, triggerUpload,
+  })
 
   const makeViewCallbacks = (root: SyncRoot): FilesViewCallbacks => {
     const cb = entryCallbacks(root)
@@ -639,6 +667,7 @@ export default function FilesPage() {
             startResize={sidebar.startResize}
             onKeyDown={sidebar.onKeyDown}
             dnd={dnd}
+            onContextMenu={onTreeContextMenu}
           />
         )}
         <div className="flex flex-col flex-1 min-w-0">

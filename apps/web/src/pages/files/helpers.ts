@@ -137,6 +137,15 @@ export function parentPath(path: string): string {
   return path.slice(0, idx)
 }
 
+// Re-bases `path` after `from` was renamed/moved to `to`: paths at or below
+// `from` follow it, everything else is returned unchanged (same reference
+// semantics as a plain string, so callers can compare against the input).
+export function rebasePath(path: string, from: string, to: string): string {
+  if (path === from) return to
+  if (path.startsWith(from + '/')) return to + path.slice(from.length)
+  return path
+}
+
 // Build a /files/... URL from sync-root name + internal path.
 export function toFilesUrl(rootName: string, path = '/'): string {
   const parts = [encodeURIComponent(rootName)]

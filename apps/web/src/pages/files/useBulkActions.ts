@@ -22,9 +22,12 @@ type Options = {
   // Sink for move errors raised outside the dialog (drag-and-drop has no
   // dialog to host the inline error).
   onError?:     (msg: string) => void
+  // Called after each moved entry, so the owner can follow an open folder
+  // that was moved (or sits below a moved one).
+  onMoved?:     (from: string, to: string) => void
 }
 
-export function useBulkActions({ selectedRoot, currentPath, multi, refresh, mountMode = false, onError }: Options) {
+export function useBulkActions({ selectedRoot, currentPath, multi, refresh, mountMode = false, onError, onMoved }: Options) {
   const { t } = useTranslation()
 
   const [deleteOpen,   setDeleteOpen]   = useState(false)
@@ -84,6 +87,7 @@ export function useBulkActions({ selectedRoot, currentPath, multi, refresh, moun
         if (to === path) continue
         if (mountMode) await apiClient.sharedMounts.move(selectedRoot.id, path, to)
         else           await apiClient.files.move(selectedRoot.id, path, to)
+        onMoved?.(path, to)
       }
       multi.clear()
       setMoveOpen(false)
@@ -93,7 +97,7 @@ export function useBulkActions({ selectedRoot, currentPath, multi, refresh, moun
     } finally {
       setMoveLoading(false)
     }
-  }, [selectedRoot, mountMode, multi, refresh, t])
+  }, [selectedRoot, mountMode, multi, refresh, onMoved, t])
 
   const handleMove = useCallback((targetDir: string) => {
     setMoveError(null)

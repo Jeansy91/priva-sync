@@ -61,6 +61,8 @@ Switch between **Table** and **Grid** with the view switcher in the toolbar. The
 
 The tree on the left lists your sync folders and opens sub-folders as you expand them. Drag the edge of the sidebar to resize it. If you prefer a cleaner view, you can turn the tree off in **Settings** under **File tree**.
 
+Right-click a folder in the tree, or press Shift+F10 while it has focus, to open its menu. In the folder you are currently working in you get the same actions as in the file list, such as **New folder**, **Upload**, **Share**, **Rename**, **Move**, **Copy** and **Delete**. For folders in other sync folders the menu offers **Open**, **Download as ZIP**, **Share**, **Show in local folder**, **New folder** and **Upload**. A sync folder at the top of the tree has the same menu as in the list of sync folders, and a folder shared with you can be left from there.
+
 ### Detail panel
 
 Select a file or folder and choose **Show details** to open the detail panel on the right. It shows the type, size, modification time, path, owner and who **Last modified by**. For shared items it also shows who can read and who can write. The panel has shortcuts for **Share**, **Download** and **Open preview**. Choose **Hide details** to close it.
