@@ -54,6 +54,13 @@ Die Namen sind ein Vertrag zwischen `publish-client-release` und
 
 `make release` pusht. Vorher also bewusst entscheiden, ob der Stand wirklich raus soll.
 
+### Release-Notes
+
+`publish-client-release` erzeugt die Liste der PRs automatisch (`--generate-notes`). Gibt es
+`.github/release-notes/x.y.z.md`, steht dieser Text davor. Er beschreibt die Änderungen für
+Nutzer in Englisch und Deutsch (je ein Abschnitt `## English` und `## Deutsch`) und kommt
+mit in den Release-PR.
+
 ## Was `scripts/bump-version.sh` ändert
 
 Das Skript setzt die Version in:
