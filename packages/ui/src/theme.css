@@ -67,3 +67,28 @@
     border-color: var(--color-gray-200, currentcolor);
   }
 }
+
+/*
+ * Tailwind 4 dropped the v3 preflight rule that gave buttons a pointer
+ * cursor, so they fall back to the browser default arrow. Restore it for
+ * everything clickable in web and desktop, but leave disabled controls
+ * alone. It lives in the base layer, so `cursor-*` utilities still win.
+ */
+@layer base {
+  :is(
+      button,
+      [role='button'],
+      [role='tab'],
+      [role='menuitem'],
+      [role='menuitemcheckbox'],
+      [role='menuitemradio'],
+      [role='option'],
+      [role='switch'],
+      [role='checkbox'],
+      summary,
+      select,
+      input:is([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file'])
+    ):not(:disabled, [aria-disabled='true'], [data-disabled]) {
+    cursor: pointer;
+  }
+}
