@@ -29,7 +29,7 @@ rusqlite                  = { version = "0.43", features = ["bundled"] }
 blake3                    = "1"
 fs2                       = "0.4"
 base64                    = "0.23"
-walkdir                   = "2"
+walkdir                   = "3"
 ignore                    = "0.4"
 anyhow                    = "1"
 tracing                   = "0.1"
