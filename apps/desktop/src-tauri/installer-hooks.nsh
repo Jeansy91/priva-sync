@@ -30,6 +30,14 @@
 !define PRIVASYNC_PS_INSTALL_CERT_2 `');if($$c.Thumbprint -ne '${PRIVASYNC_CERT_THUMBPRINT}'){exit 2};$$s=[Security.Cryptography.X509Certificates.X509Store]::new('TrustedPeople',2);$$s.Open(1);try{if($$s.Certificates.Find(0,$$c.Thumbprint,$$false).Count -eq 0){$$s.Add($$c);try{[Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine',256).CreateSubKey('Software\PrivaSync\ExplorerIdentity\Certificates\'+$$c.Thumbprint).SetValue('Owned',1,4)}catch{$$s.Remove($$c);exit 1}}}finally{$$s.Close()};exit 0`
 !define PRIVASYNC_PS_REMOVE_CERT `$$ErrorActionPreference='Stop';if(@(Get-AppxPackage -AllUsers -Name PrivaSync.Shell).Count){exit 0};$$b=[Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine',256);$$p='Software\PrivaSync\ExplorerIdentity\Certificates';$$r=$$b.OpenSubKey($$p,$$true);if(!$$r){exit 0};$$s=[Security.Cryptography.X509Certificates.X509Store]::new('TrustedPeople',2);$$s.Open(1);try{foreach($$t in $$r.GetSubKeyNames()){$$o=$$r.OpenSubKey($$t);$$w=$$o.GetValue('Owned',0) -eq 1;$$o.Close();if($$w){foreach($$x in $$s.Certificates.Find(0,$$t,$$false)){$$s.Remove($$x)}};$$r.DeleteSubKeyTree($$t)}}finally{$$s.Close();$$r.Close()};$$b.DeleteSubKeyTree($$p);exit 0`
 
+; Started from PowerShell 7, the installer inherits a PSModulePath that names
+; PowerShell 7 module folders. Windows PowerShell 5.1 then fails to load
+; Get-AuthenticodeSignature, the script exits non-zero and the install aborts.
+; Removed from this process only; PowerShell then builds its default path.
+!macro PRIVASYNC_RESET_PSMODULEPATH
+  System::Call 'kernel32::SetEnvironmentVariable(t "PSModulePath", p 0)'
+!macroend
+
 ; Double every single quote so $0 can sit inside a PowerShell '...' literal.
 ; In: string on the stack. Out: escaped string on the stack.
 Function PrivaSyncPsQuote
@@ -151,6 +159,7 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
+  !insertmacro PRIVASYNC_RESET_PSMODULEPATH
   ; Runs the PREVIOUSLY installed script. Three generations:
   ;  (c) register-context-menu-v2.ps1 present: supports PrepareInstall.
   ;  (a) register-context-menu.ps1 + register-context-menu-elevated.ps1: old
@@ -177,11 +186,13 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  !insertmacro PRIVASYNC_RESET_PSMODULEPATH
   !insertmacro PRIVASYNC_REMOVE_LEGACY_SCRIPTS
   !insertmacro PRIVASYNC_CONTEXTMENU_ACTION Install
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  !insertmacro PRIVASYNC_RESET_PSMODULEPATH
   !insertmacro PRIVASYNC_CONTEXTMENU_UNINSTALL
   IfFileExists "$INSTDIR\privasync_shell.dll" 0 privasync_shell_uninst_done
     Delete "$INSTDIR\privasync_shell.dll"
