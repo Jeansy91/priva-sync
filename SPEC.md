@@ -34,7 +34,6 @@ priva-sync/
 ├── packages/
 │   ├── ui/        # Shared Design-System (shadcn/ui)
 │   └── api-client/# Typsichere API-Bindings
-├── mobile/        # Flutter (spätere Phase)
 ├── docs/
 │   └── adr/       # Architecture Decision Records
 ├── docker-compose.yml
@@ -81,8 +80,9 @@ Architekturüberblick in [`docs/architecture.md`](docs/architecture.md).
 
 ### 5.1 REST-API (Port 8080)
 
-Endpunkt-Übersicht (vollständige OpenAPI-Spec generiert
-`packages/api-client/`):
+Endpunkt-Übersicht. Die TypeScript-Bindings in `packages/api-client/` sind von
+Hand gepflegt; eine OpenAPI-Beschreibung für die Endpunkte der mobilen App ist
+geplant ([ADR-0094](docs/adr/0094-android-app-mit-flutter-im-eigenen-repo.md)):
 
 **Auth** — `POST /auth/login`, `POST /auth/logout`, `POST /auth/2fa`
 
@@ -287,7 +287,10 @@ State**).
 
 ## 11. Mobile (Phase 2)
 
-Flutter, iOS + Android. Phase-2-Scope:
+Flutter, zuerst nur Android (iOS später aus derselben Codebasis), in einem
+eigenen Repository mit eigenem Release-Takt, siehe
+[ADR-0094](docs/adr/0094-android-app-mit-flutter-im-eigenen-repo.md).
+Phase-2-Scope:
 - Login mit 2FA
 - Dateibrowser (read-only)
 - Foto-/Video-Upload vom Gerät (unidirektional, Kamera-Backup)
