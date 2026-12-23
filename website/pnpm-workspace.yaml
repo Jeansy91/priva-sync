@@ -15,3 +15,9 @@ trustPolicy: no-downgrade
 # GHSA-9j36-46c5-8qff, GHSA-2xp8-p559-r942, GHSA-4x64-245j-54h4.
 overrides:
   css-what@<8.1.0: ^8.1.0
+  # svgo/css-select 6 pull domutils 3: GHSA-42h4-gpjh-8xhf, GHSA-67qx-9g9r-35qr,
+  # GHSA-qx47-vpjg-465w, GHSA-f3vc-4w2g-4762, GHSA-5pwf-qwq7-cwxj,
+  # GHSA-pvqx-4ghw-x6gp.
+  # domutils 4 no longer exports isTag, so css-select 6's default adapter would
+  # break; svgo, its only user here, passes its own adapter.
+  domutils@<4.1.0: ^4.1.0
