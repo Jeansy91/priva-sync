@@ -22,6 +22,10 @@ const fakeUser: Me = {
 beforeEach(() => {
   useAuthStore.setState({ user: fakeUser, accessToken: 't', isAuthenticated: true })
   vi.spyOn(console, 'error').mockImplementation(() => {})
+  // Both sections load on mount. Unmocked, the real request can settle after
+  // jsdom is gone and fail the run with "window is not defined".
+  vi.spyOn(apiClient.auth, 'listPasskeys').mockResolvedValue([])
+  vi.spyOn(apiClient.auth, 'listAppPasswords').mockResolvedValue({ app_passwords: [] })
 })
 
 describe('SettingsPage — DE', () => {
