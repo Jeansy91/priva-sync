@@ -9,7 +9,9 @@
 //! sandboxed App Extension; Linux FUSE would need a separate mount point —
 //! both are tracked as future work.)
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::api::AuthedApi;
 use crate::db::LocalDb;
@@ -71,6 +73,106 @@ pub struct HydrationCtx {
     pub is_mount:       bool,
 }
 
+// ─── Active connections ───────────────────────────────────────────────────────
+//
+// Windows refuses to unregister a sync root that is still connected
+// (`0x8007017C`) and keeps listing the folder as a cloud root. The engine loop
+// owns the connections' lifetime, but a root can be removed at any moment from
+// a command, so both meet in this registry. It is generic so that the rules are
+// testable without the Cloud Files API.
+
+/// Comparison key for a local path: case- and separator-insensitive, without
+/// the verbatim prefix or trailing separators. The Windows rule, applied on
+/// every platform so it is testable where CI runs.
+fn normalize_path(path: &str) -> String {
+    let mut normalized = path.replace('/', "\\").to_lowercase();
+    if let Some(without_prefix) = normalized.strip_prefix("\\\\?\\") {
+        normalized = without_prefix.to_string();
+    }
+    while normalized.len() > 3 && normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    normalized
+}
+
+struct Registry<C> {
+    /// Path key to (id of the registration, connection). No `C` is ever
+    /// dropped while this is locked: disconnecting blocks.
+    entries: Option<HashMap<String, (u64, C)>>,
+    next_id: u64,
+}
+
+struct ConnectionRegistry<C>(Mutex<Registry<C>>);
+
+impl<C> ConnectionRegistry<C> {
+    const fn new() -> Self {
+        Self(Mutex::new(Registry { entries: None, next_id: 0 }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Registry<C>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take(&self, path: &Path) -> Option<C> {
+        let key = normalize_path(&path.to_string_lossy());
+        let entry = self.lock().entries.as_mut()?.remove(&key);
+        entry.map(|(_, connection)| connection)
+    }
+
+    /// Disconnects `path`, if connected, and only then runs `then`.
+    fn disconnect_then<T>(&self, path: &Path, then: impl FnOnce() -> T) -> T {
+        drop(self.take(path));
+        then()
+    }
+}
+
+/// Owns the connections added through it; dropping it disconnects those which
+/// are still its own — not the ones already taken by [`unregister`], and not a
+/// newer lease's connection for the same path.
+pub struct Lease<'a, C> {
+    registry: &'a ConnectionRegistry<C>,
+    held:     Vec<(String, u64)>,
+}
+
+impl<'a, C> Lease<'a, C> {
+    fn new(registry: &'a ConnectionRegistry<C>) -> Self {
+        Self { registry, held: Vec::new() }
+    }
+
+    pub fn hold(&mut self, path: &Path, connection: C) {
+        let key = normalize_path(&path.to_string_lossy());
+        let replaced = {
+            let mut registry = self.registry.lock();
+            registry.next_id += 1;
+            let id = registry.next_id;
+            self.held.push((key.clone(), id));
+            registry.entries.get_or_insert_default().insert(key, (id, connection))
+        };
+        drop(replaced);
+    }
+}
+
+impl<C> Drop for Lease<'_, C> {
+    fn drop(&mut self) {
+        let mut own = Vec::with_capacity(self.held.len());
+        if let Some(entries) = self.registry.lock().entries.as_mut() {
+            for (key, id) in self.held.drain(..) {
+                if entries.get(&key).is_some_and(|(current, _)| *current == id) {
+                    own.extend(entries.remove(&key));
+                }
+            }
+        }
+        drop(own);
+    }
+}
+
+static CONNECTIONS: ConnectionRegistry<Connection> = ConnectionRegistry::new();
+
+/// A lease on the process-wide connection registry.
+pub fn connection_lease() -> Lease<'static, Connection> {
+    Lease::new(&CONNECTIONS)
+}
+
 // ─── Platform dispatch ────────────────────────────────────────────────────────
 
 #[cfg(target_os = "windows")]
@@ -122,11 +224,15 @@ pub async fn register(local_path: &std::path::Path, display_name: &str) -> anyho
         .map_err(|e| anyhow::anyhow!("spawn_blocking: {e}"))?
 }
 
-/// Unregisters a Cloud Files sync root. See [`register`] for why this runs
-/// on a blocking thread.
+/// Unregisters a Cloud Files sync root, disconnecting it first if the engine
+/// loop still holds its connection. See [`register`] for why this runs on a
+/// blocking thread; disconnecting additionally waits for running hydration
+/// callbacks, which themselves need the Tokio runtime.
 pub async fn unregister(local_path: &std::path::Path) -> anyhow::Result<()> {
     let local_path = local_path.to_path_buf();
-    tokio::task::spawn_blocking(move || platform_unregister(&local_path))
+    tokio::task::spawn_blocking(move || {
+        CONNECTIONS.disconnect_then(&local_path, || platform_unregister(&local_path))
+    })
         .await
         .map_err(|e| anyhow::anyhow!("spawn_blocking: {e}"))?
 }
@@ -358,5 +464,71 @@ mod hydration_tests {
             supports_placeholders(),
             "a directory inside the volume is limited only by the platform",
         );
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    type Log = Arc<Mutex<Vec<&'static str>>>;
+
+    struct Fake(&'static str, Log);
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            self.1.lock().unwrap().push(self.0);
+        }
+    }
+
+    fn dropped(log: &Log) -> Vec<&'static str> {
+        log.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn unregistering_disconnects_that_root_first_and_only_that_one() {
+        let (registry, log) = (ConnectionRegistry::new(), Log::default());
+        let mut lease = Lease::new(&registry);
+        lease.hold(Path::new(r"C:\Sync\a"), Fake("a", log.clone()));
+        lease.hold(Path::new(r"C:\Sync\b"), Fake("b", log.clone()));
+
+        registry.disconnect_then(Path::new(r"C:\Sync\a"), || {
+            log.lock().unwrap().push("unregister");
+        });
+        assert_eq!(dropped(&log), ["a", "unregister"]);
+
+        drop(lease);
+        assert_eq!(dropped(&log), ["a", "unregister", "b"], "the lease drops the rest, once");
+    }
+
+    #[test]
+    fn unregistering_an_unconnected_path_still_runs() {
+        let registry = ConnectionRegistry::<Fake>::new();
+        assert_eq!(registry.disconnect_then(Path::new(r"C:\never"), || 7), 7);
+    }
+
+    #[test]
+    fn an_old_lease_does_not_drop_a_newer_connection_for_the_same_path() {
+        let (registry, log) = (ConnectionRegistry::new(), Log::default());
+        let path = Path::new(r"C:\Sync\a");
+        let mut old = Lease::new(&registry);
+        old.hold(path, Fake("old", log.clone()));
+        let mut new = Lease::new(&registry);
+        new.hold(path, Fake("new", log.clone()));
+        assert_eq!(dropped(&log), ["old"], "a replaced connection is disconnected");
+
+        drop(old);
+        assert_eq!(dropped(&log), ["old"]);
+        drop(new);
+        assert_eq!(dropped(&log), ["old", "new"]);
+    }
+
+    #[test]
+    fn a_connection_is_found_under_any_spelling_of_its_path() {
+        let (registry, log) = (ConnectionRegistry::new(), Log::default());
+        let mut lease = Lease::new(&registry);
+        lease.hold(Path::new(r"C:\Users\Alice\Sync"), Fake("a", log.clone()));
+
+        assert!(registry.take(Path::new(r"C:\Users\Alice\Sync2")).is_none());
+        assert!(registry.take(Path::new(r"\\?\c:/users/ALICE/sync\")).is_some());
     }
 }

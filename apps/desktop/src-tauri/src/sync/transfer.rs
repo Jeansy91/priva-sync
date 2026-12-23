@@ -26,6 +26,7 @@ use super::{
     BULK_DELETE_ABSOLUTE_THRESHOLD, BULK_DELETE_MIN_FILES, BULK_DELETE_THRESHOLD,
     PRIORITY_YIELD_EVERY, TOTAL_REFRESH_INTERVAL, UPLOAD_BATCH_LIMIT, UPLOAD_CONCURRENCY_DEFAULT,
 };
+use super::engine_loop::root_is_skipped;
 use crate::api::is_auth_failure;
 use crate::cloud_files;
 use crate::db::SyncRootEntry;
@@ -228,6 +229,13 @@ impl SyncEngine {
             if more_waiting {
                 self.sync_now.notify_one();
             }
+            return Ok(());
+        }
+
+        // A pause or removal may have landed while the batch was assembled.
+        // Removal scrubs placeholders, which stages deletions that must not go
+        // out — nor raise the bulk-delete warning.
+        if self.should_skip(&root.id) {
             return Ok(());
         }
 
@@ -525,6 +533,10 @@ impl SyncEngine {
                             }
                         }
                     }
+                    // Checked here, after the row was read and the file
+                    // probed: a deletion caused by removing the root can only
+                    // be seen once the root is already paused. The row stays.
+                    UploadAction::Delete if root_is_skipped(&db, &root_id) => {}
                     UploadAction::Delete => {
                         if let Err(error) = snapshot_store.discard_session(
                             &db, &root_server_id, &file.path,

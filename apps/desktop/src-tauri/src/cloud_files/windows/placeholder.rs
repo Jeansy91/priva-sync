@@ -685,4 +685,37 @@ mod tests {
         let info = PlaceholderInfo { relative_path: "/plain.3mf", size: 10, mtime: 1_700_000_000 };
         assert_eq!(ensure_placeholder(&root, &info).unwrap(), PlaceholderOutcome::NeedsFullDownload);
     }
+
+    /// Unregistering a connected root used to fail with 0x8007017C and leave
+    /// the folder listed as a cloud root: the connection has to go first.
+    #[tokio::test]
+    async fn unregistering_a_connected_root_removes_it_from_windows() {
+        use std::sync::Arc;
+        use crate::api::{ApiClient, AuthedApi, TransferStats};
+        use super::super::registration::{is_registered, sync_root_id};
+
+        let dir  = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        crate::cloud_files::register(&root, "privasync-unregister-test").await.unwrap();
+        let _guard = Unregister(root.clone());
+        let id = sync_root_id(&root).unwrap();
+        assert!(is_registered(&id).unwrap());
+
+        // No hydration happens here, so the API is never called.
+        let db = Arc::new(crate::db::LocalDb::open(dir.path().join("db.sqlite")).unwrap());
+        let client = ApiClient::new("http://127.0.0.1:9", Arc::new(TransferStats::default()));
+        let ctx = Arc::new(crate::cloud_files::HydrationCtx {
+            api: AuthedApi::new(Arc::new(tokio::sync::RwLock::new(client)), db.clone(), || {}),
+            db,
+            rt: tokio::runtime::Handle::current(),
+            server_root_id: "test".into(),
+            is_mount: false,
+        });
+        let mut lease = crate::cloud_files::connection_lease();
+        lease.hold(&root, crate::cloud_files::connect(&root, ctx).unwrap());
+
+        crate::cloud_files::unregister(&root).await.unwrap();
+        assert!(!is_registered(&id).unwrap(), "Windows still lists {id}");
+    }
 }

@@ -6,7 +6,7 @@ use tauri::Emitter;
 use tracing::{error, info, warn};
 
 use crate::cloud_files::{self, HydrationCtx};
-use crate::db::SyncRootEntry;
+use crate::db::{LocalDb, SyncRootEntry};
 use crate::watcher::{start_watcher, FileEvent};
 
 use super::{SyncEngine, POLL_INTERVAL, DEBOUNCE_MS, SAFETY_NET_INTERVAL};
@@ -152,38 +152,38 @@ impl SyncEngine {
             }
 
             // Connect Cloud Files hydration callbacks for every root.
-            // The connections are dropped automatically when the inner loop
-            // ends (watcher restart), which calls CfDisconnectSyncRoot.
+            // The lease disconnects (CfDisconnectSyncRoot) when the inner loop
+            // ends (watcher restart); removing a root disconnects it earlier,
+            // through cloud_files::unregister.
             let rt_handle = tokio::runtime::Handle::current();
-            let _cf_connections: Vec<cloud_files::Connection> = roots.iter()
+            let mut cf_connections = cloud_files::connection_lease();
+            for root in roots.iter()
                 .filter(|root| cloud_files::placeholders_available_for(
                     std::path::Path::new(&root.local_path)))
-                .filter_map(|root| {
-                    let ctx = Arc::new(HydrationCtx {
-                        api:            self.api.clone(),
-                        db:             self.db.clone(),
-                        rt:             rt_handle.clone(),
-                        server_root_id: root.server_root_id.clone(),
-                        is_mount:       root.is_mount(),
-                    });
-                    match cloud_files::connect(
-                        std::path::Path::new(&root.local_path), ctx)
-                    {
-                        Ok(conn) => {
-                            info!("CF provider connected: '{}' (Explorer Status-Spalte aktiv)", root.name);
-                            Some(conn)
-                        }
-                        Err(e) => {
-                            // Without an active CfConnectSyncRoot, Explorer shows a
-                            // briefcase icon for dehydrated placeholders instead of
-                            // a cloud icon — the Status column is degraded.
-                            error!("CF provider connect failed for '{}': {e} \
-                                   — Explorer Synchronisierungsstatus-Spalte zeigt Fallback-Icons", root.name);
-                            None
-                        }
+            {
+                let ctx = Arc::new(HydrationCtx {
+                    api:            self.api.clone(),
+                    db:             self.db.clone(),
+                    rt:             rt_handle.clone(),
+                    server_root_id: root.server_root_id.clone(),
+                    is_mount:       root.is_mount(),
+                });
+                match cloud_files::connect(
+                    std::path::Path::new(&root.local_path), ctx)
+                {
+                    Ok(conn) => {
+                        info!("CF provider connected: '{}' (Explorer Status-Spalte aktiv)", root.name);
+                        cf_connections.hold(std::path::Path::new(&root.local_path), conn);
                     }
-                })
-                .collect();
+                    Err(e) => {
+                        // Without an active CfConnectSyncRoot, Explorer shows a
+                        // briefcase icon for dehydrated placeholders instead of
+                        // a cloud icon — the Status column is degraded.
+                        error!("CF provider connect failed for '{}': {e} \
+                               — Explorer Synchronisierungsstatus-Spalte zeigt Fallback-Icons", root.name);
+                    }
+                }
+            }
 
             // Initial sync for all known roots (sync_cycle handles first-time
             // initial_scan internally when last_sync is absent). The watcher
@@ -600,10 +600,17 @@ impl SyncEngine {
     /// flagged as paused. Used both at the start of a cycle and between phases
     /// so a remove/pause that lands mid-cycle takes effect immediately.
     pub(super) fn should_skip(&self, root_id: &str) -> bool {
-        match self.db.get_sync_root(root_id).ok().flatten() {
-            None      => true,        // root was removed mid-cycle
-            Some(r)   => r.paused,
-        }
+        root_is_skipped(&self.db, root_id)
+    }
+}
+
+/// [`SyncEngine::should_skip`] for the transfer tasks, which hold only the DB.
+/// Also what keeps a root that is being removed from sending deletions: removal
+/// pauses the root before it scrubs the placeholders.
+pub(crate) fn root_is_skipped(db: &LocalDb, root_id: &str) -> bool {
+    match db.get_sync_root(root_id).ok().flatten() {
+        None    => true, // root was removed mid-cycle
+        Some(r) => r.paused,
     }
 }
 

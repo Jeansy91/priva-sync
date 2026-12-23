@@ -301,9 +301,35 @@ fn wait_for_filter(local_path: &Path) -> bool {
     }
 }
 
+/// Pause before the one retry of an `Unregister` that the filter refused.
+const UNREGISTER_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether Windows lists `id` as a registered sync root.
+pub(super) fn is_registered(id: &str) -> Result<bool> {
+    let current = StorageProviderSyncRootManager::GetCurrentSyncRoots()
+        .context("StorageProviderSyncRootManager::GetCurrentSyncRoots")?;
+    for index in 0..current.Size()? {
+        if current.GetAt(index)?.Id()? == id {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn unregister(local_path: &Path) -> Result<()> {
     let id = sync_root_id(local_path)?;
-    if let Err(e) = StorageProviderSyncRootManager::Unregister(&HSTRING::from(id.clone())) {
+    let id_h = HSTRING::from(id.as_str());
+    let mut result = StorageProviderSyncRootManager::Unregister(&id_h);
+    // The filter may still be detaching the connection that was just closed.
+    // Only for a root Windows actually lists, so that unregistering one that
+    // never existed costs no delay.
+    if result.as_ref().is_err_and(|e| super::is_filter_not_ready(e.code()))
+        && is_registered(&id).unwrap_or(false)
+    {
+        std::thread::sleep(UNREGISTER_RETRY_DELAY);
+        result = StorageProviderSyncRootManager::Unregister(&id_h);
+    }
+    if let Err(e) = result {
         warn!("StorageProviderSyncRootManager::Unregister({id}) failed: {e:#}");
     }
 

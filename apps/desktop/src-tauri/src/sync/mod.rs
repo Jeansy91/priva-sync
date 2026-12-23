@@ -16,6 +16,8 @@ pub(crate) mod delta;
 mod download;
 mod engine_emit;
 mod engine_loop;
+#[cfg(test)]
+pub(crate) use engine_loop::root_is_skipped;
 mod engine_placeholders;
 mod events;
 mod failure;

@@ -25,6 +25,8 @@ use windows::Win32::UI::Shell::{
     SHCNF_PATHW,
 };
 
+use crate::cloud_files::normalize_path;
+
 const NAMESPACE_CLSID: &str = "{A95133A0-8C8E-4BB3-9D25-37DC3B8F56B4}";
 const SHELL_FOLDER_INSTANCE_CLSID: &str = "{0E5AAE11-A475-4c5b-AB00-C66DE400274E}";
 const SYNC_ROOT_MANAGER_KEY: &str =
@@ -344,17 +346,6 @@ fn namespace_dir(roots: &[(String, String)]) -> Result<PathBuf> {
     }
 
     anyhow::bail!("could not locate the PrivaSync Explorer namespace folder")
-}
-
-fn normalize_path(path: &str) -> String {
-    let mut normalized = path.replace('/', "\\").to_lowercase();
-    if let Some(without_prefix) = normalized.strip_prefix("\\\\?\\") {
-        normalized = without_prefix.to_string();
-    }
-    while normalized.len() > 3 && normalized.ends_with('\\') {
-        normalized.pop();
-    }
-    normalized
 }
 
 fn path_contains(parent: &str, child: &Path) -> bool {
