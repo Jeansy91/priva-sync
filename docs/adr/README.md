@@ -125,3 +125,4 @@ Positive + negative Folgen, Aufwand, was später anders gemacht werden müsste.
 - [ADR-0093 — PDF-Vorschau mit pdf.js, wo der Browser keinen PDF-Viewer hat](0093-pdf-vorschau-mit-pdfjs-ohne-browser-viewer.md)
 - [ADR-0094 — Android-App mit Flutter in einem eigenen Repository](0094-android-app-mit-flutter-im-eigenen-repo.md)
 - [ADR-0095 — Client-Updates von zwei Repository-Adressen](0095-client-updates-von-zwei-repo-adressen.md)
+- [ADR-0096 — Verlorene Dateisystem-Ereignisse lösen sofort einen Voll-Walk aus](0096-verlorene-watcher-ereignisse-loesen-walk-aus.md)

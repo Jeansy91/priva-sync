@@ -141,6 +141,9 @@ impl SyncEngine {
                 self.stage_one(roots, &from, StageKind::Delete);
                 self.stage_one(roots, &to,   StageKind::Upload);
             }
+            // Nothing to stage: noted for the next debounced cycle, which
+            // every caller asks for with `sync_now` (ADR-0096).
+            FileEvent::Rescan => self.events_lost.store(true, std::sync::atomic::Ordering::Relaxed),
         }
     }
 

@@ -45,13 +45,42 @@ impl SyncEngine {
     /// scanning a materialised list of every pending row on the system — that
     /// list is the whole root during a first sync (ADR-0056).
     pub(super) fn overall_status(&self) -> &'static str {
-        match self.db.pending_summary_all() {
-            Ok((true, _))      => "conflict",
-            Ok((false, true))  => "syncing",
-            Ok((false, false)) => "idle",
-            // A DB error is not evidence that everything is synced; keep the
-            // cycle's own "syncing" reading rather than claiming idle.
-            Err(_)             => "syncing",
+        // Read before the queue: a walk releases its root only after it has
+        // staged everything.
+        let walking = !self.active_walks.lock().unwrap().is_empty();
+        status_for(self.db.pending_summary_all().ok(), walking)
+    }
+}
+
+/// The settled status from `(has_conflict, has_pending)` — `None` if the
+/// database could not answer — and whether any walk is in flight. An empty
+/// queue means nothing while a walk is still looking for work (ADR-0096).
+fn status_for(summary: Option<(bool, bool)>, walking: bool) -> &'static str {
+    match summary {
+        Some((true, _)) => "conflict",
+        Some((false, false)) if !walking => "idle",
+        // A DB error is not evidence that everything is synced; keep the
+        // cycle's own "syncing" reading rather than claiming idle.
+        _ => "syncing",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::status_for;
+
+    #[test]
+    fn status_matrix() {
+        let cases = [
+            (Some((true,  false)), false, "conflict"),
+            (Some((true,  true)),  true,  "conflict"),
+            (Some((false, true)),  false, "syncing"),
+            (Some((false, false)), true,  "syncing"),
+            (Some((false, false)), false, "idle"),
+            (None,                 false, "syncing"),
+        ];
+        for (summary, walking, want) in cases {
+            assert_eq!(status_for(summary, walking), want, "{summary:?}, walking={walking}");
         }
     }
 }

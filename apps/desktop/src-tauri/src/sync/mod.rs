@@ -68,7 +68,7 @@ const CHANGES_PAGE_LIMIT: u32 = 1000;
 /// ~26 requests at this size instead of one per row.
 pub(super) const RETRY_STAT_BATCH_SIZE: usize = 500;
 /// Periodic full local walk (ADR-0037) -- backstop for OS watcher event
-/// loss (e.g. a kernel event-queue overflow during a burst). The live
+/// loss nobody announced (an announced overflow walks at once, ADR-0096). The live
 /// watcher is the primary change-detection path; this only catches what it
 /// might have missed. Deliberately far less frequent than POLL_INTERVAL --
 /// an unmeasured starting value, calibration is a follow-up.
@@ -241,12 +241,16 @@ pub struct SyncEngine {
     /// gedeckelten Upload-Zyklus hinweg (ADR-0056); der Eintrag wird geloescht,
     /// sobald die Warteschlange des Roots leer ist.
     pub(super) upload_progress: std::sync::Mutex<std::collections::HashMap<String, usize>>,
-    /// Root IDs with a chunked full walk currently in flight (ADR-0037) —
+    /// Roots with a chunked full walk currently in flight (ADR-0037) —
     /// the overlap guard. A second trigger for the same root (e.g. the
     /// safety net firing while a startup walk is still running on a huge
-    /// root) finds its ID already present and skips instead of racing a
-    /// second walk chain against the first.
-    pub(super) active_walks: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// root) finds its ID already present and does not race a second walk
+    /// chain against the first: it skips, or, after lost events, asks the
+    /// running one for another pass (ADR-0096).
+    pub(super) active_walks: Arc<std::sync::Mutex<walk::ActiveWalks>>,
+    /// Set when the watcher reports that the OS dropped events (ADR-0096).
+    /// Consumed by the debounced branch, which turns it into a full walk.
+    pub(super) events_lost: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Clone)]
@@ -296,7 +300,8 @@ impl SyncEngine {
             )),
             dirty_dirs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             upload_progress: std::sync::Mutex::new(std::collections::HashMap::new()),
-            active_walks: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            active_walks: Arc::new(std::sync::Mutex::new(Default::default())),
+            events_lost: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
