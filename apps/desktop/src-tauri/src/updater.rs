@@ -65,12 +65,21 @@ const POLL_GRACE: Duration = Duration::from_secs(2);
 /// installed. Updates never go below it (downgrade protection).
 const MIN_VERSION_KEY: &str = "min_client_version";
 
-/// Base of every client release asset URL. Must equal
+/// The two accepted bases of a client release asset URL: the repository under
+/// its current owner and under the `priva-sync` organization it moves to
+/// (ADR-0095). A fixed list, not configuration (ADR-0088): the update feed
+/// comes from the server, but the bytes may only come from one of these
+/// repositories' release for exactly the announced version.
+///
+/// The server still announces the first (old) one, because clients <= 0.18.4
+/// accept nothing else; it must equal
 /// `clientrelease.RepoURL + "/releases/download/v"` in
-/// `apps/server/internal/clientrelease/clientrelease.go` (a constant there as
-/// well, ADR-0088): the update feed comes from the server, but the bytes may
-/// only come from this repository's release for exactly the announced version.
-const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/Jeansy91/priva-sync/releases/download/v";
+/// `apps/server/internal/clientrelease/clientrelease.go`. GitHub redirects the
+/// old release URLs after the transfer.
+const RELEASE_DOWNLOAD_BASES: [&str; 2] = [
+    "https://github.com/Jeansy91/priva-sync/releases/download/v",
+    "https://github.com/priva-sync/priva-sync/releases/download/v",
+];
 
 fn parse_version(v: &str) -> Result<semver::Version, String> {
     semver::Version::parse(v.trim().trim_start_matches('v'))
@@ -81,10 +90,9 @@ fn parse_version(v: &str) -> Result<semver::Version, String> {
 /// installed. All of these must hold:
 /// - the announced version is strictly greater than the running version and
 ///   than the persisted minimum (`stored_min`, the highest version ever seen),
-/// - the download URL starts exactly with
-///   `https://github.com/Jeansy91/priva-sync/releases/download/v<version>/`
-///   followed by a plain asset name (no path separators, query, fragment or
-///   percent escapes).
+/// - the download URL starts exactly with one of [`RELEASE_DOWNLOAD_BASES`]
+///   followed by `<version>/` and a plain asset name (no path separators,
+///   query, fragment or percent escapes).
 ///
 /// The updater signature check stays on top of this: a genuine signature on an
 /// old release is exactly what this guards against.
@@ -100,8 +108,11 @@ fn vet_update(current: &str, stored_min: Option<&str>, version: &str, url: &str)
         return Err(format!("update {announced} is not newer than {floor}; refusing"));
     }
 
-    let prefix = format!("{RELEASE_DOWNLOAD_BASE}{}/", version.trim().trim_start_matches('v'));
-    let Some(asset) = url.strip_prefix(&prefix) else {
+    let tag = version.trim().trim_start_matches('v');
+    let Some(asset) = RELEASE_DOWNLOAD_BASES
+        .iter()
+        .find_map(|base| url.strip_prefix(format!("{base}{tag}/").as_str()))
+    else {
         return Err("update download URL is outside the release of the announced version".into());
     };
     if asset.is_empty()
@@ -510,10 +521,18 @@ mod tests {
     }
 
     const BASE: &str = "https://github.com/Jeansy91/priva-sync/releases/download";
+    const NEW_BASE: &str = "https://github.com/priva-sync/priva-sync/releases/download";
 
     #[test]
     fn update_vetting_accepts_newer_version_from_the_fixed_release_url() {
         let url = format!("{BASE}/v1.3.0/privasync-linux-x86_64.AppImage");
+        assert!(vet_update("1.2.0", None, "1.3.0", &url).is_ok());
+        assert!(vet_update("1.2.0", None, "v1.3.0", &url).is_ok());
+    }
+
+    #[test]
+    fn update_vetting_accepts_newer_version_from_the_organization_release_url() {
+        let url = format!("{NEW_BASE}/v1.3.0/privasync-linux-x86_64.AppImage");
         assert!(vet_update("1.2.0", None, "1.3.0", &url).is_ok());
         assert!(vet_update("1.2.0", None, "v1.3.0", &url).is_ok());
     }
@@ -555,6 +574,31 @@ mod tests {
             format!("{BASE}/v9.0.0/a.exe?x=1"),
             format!("{BASE}/v9.0.0/%2e%2e"),
             format!("{BASE}/v9.0.0/"),
+        ] {
+            assert!(vet_update("1.2.0", None, "9.0.0", &url).is_err(), "must reject: {url}");
+        }
+    }
+
+    #[test]
+    fn update_vetting_rejects_lookalikes_of_the_organization_release_url() {
+        for url in [
+            // old release, announced as new
+            format!("{NEW_BASE}/v1.0.0/a.exe"),
+            format!("{BASE}/v8.0.0/a.exe"),
+            "https://github.com/priva-sync/priva-sync-evil/releases/download/v9.0.0/a.exe".to_string(),
+            "https://github.com/priva-sync-evil/priva-sync/releases/download/v9.0.0/a.exe".to_string(),
+            "https://github.com/priva-sync/other/releases/download/v9.0.0/a.exe".to_string(),
+            "http://github.com/priva-sync/priva-sync/releases/download/v9.0.0/a.exe".to_string(),
+            "https://github.com.evil.example/priva-sync/priva-sync/releases/download/v9.0.0/a.exe".to_string(),
+            "https://github.com@evil.example/priva-sync/priva-sync/releases/download/v9.0.0/a.exe".to_string(),
+            "https://evil.example@github.com/priva-sync/priva-sync/releases/download/v9.0.0/a.exe".to_string(),
+            format!("{NEW_BASE}/v9.0.01/a.exe"),
+            format!("{NEW_BASE}/v9.0.0/../v1.0.0/a.exe"),
+            format!("{NEW_BASE}/v9.0.0/sub/a.exe"),
+            format!("{NEW_BASE}/v9.0.0/a.exe?x=1"),
+            format!("{NEW_BASE}/v9.0.0/a.exe#x"),
+            format!("{NEW_BASE}/v9.0.0/%2e%2e"),
+            format!("{NEW_BASE}/v9.0.0/"),
         ] {
             assert!(vet_update("1.2.0", None, "9.0.0", &url).is_err(), "must reject: {url}");
         }
