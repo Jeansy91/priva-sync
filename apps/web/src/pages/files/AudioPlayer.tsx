@@ -368,13 +368,10 @@ export function AudioPlayer() {
   )
 }
 
-// Lädt die Datei und gibt nach loadedmetadata die Duration zurück.
-// Browser stoppt die Übertragung intern, sobald wir den Blob nicht weiter
-// brauchen — die Datei wird trotzdem heruntergeladen, weil unser Endpoint
-// kein Range-Streaming bietet. Akzeptable Kosten gegen Anzeigen der Dauer.
-// Läuft über dieselbe Grant-URL wie die Wiedergabe (ADR-0067) — der Browser
-// holt für preload="metadata" nur den nötigen Range-Ausschnitt, kein
-// Voll-Download mehr nötig, nur um an die Dauer zu kommen.
+// Resolves a track's duration from its metadata. Goes through the same grant
+// URL as playback (ADR-0067), and that endpoint answers Range (ADR-0047), so
+// with preload="metadata" the browser only fetches the part it needs rather
+// than the whole file.
 function loadDurationFor(source: FileSource, path: string): Promise<number> {
   return new Promise((resolve, reject) => {
     mediaStreamUrlFrom(source, path).then(({ url }) => {
