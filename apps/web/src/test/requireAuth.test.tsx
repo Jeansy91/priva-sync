@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
 
 /**
  * Routing guard after a reload (audit #33): no token in memory, so the guard
@@ -29,6 +29,9 @@ describe('RequireAuth — Session-Wiederherstellung beim Laden', () => {
     vi.stubGlobal('EventSource', FakeEventSource)
   })
   afterEach(() => {
+    // Before the stubs go: the app is still loading its page and would open
+    // the event stream without a fake EventSource.
+    cleanup()
     fetchSpy.mockRestore()
     vi.unstubAllGlobals()
   })
