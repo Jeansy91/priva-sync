@@ -14,6 +14,7 @@ import (
 	"privasync/server/internal/auth"
 	"privasync/server/internal/config"
 	"privasync/server/internal/model"
+	"privasync/server/internal/repository"
 	"privasync/server/internal/version"
 )
 
@@ -29,7 +30,7 @@ func TestDiskUsageZero_ReturnsZeroValues(t *testing.T) {
 
 func newAdminStatsHandlerForTest(env *testEnv) *AdminStatsHandler {
 	cfg := config.AuthConfig{MaxLoginAttempts: 5, LoginLockoutWindow: 15 * time.Minute}
-	h := NewAdminStatsHandler(env.users, env.pool, env.storDir, cfg)
+	h := NewAdminStatsHandler(env.users, repository.NewStatsRepository(env.pool), env.storDir, cfg)
 	h.DiskUsage = func(string) (free, total int64, err error) { return 1000, 2000, nil }
 	h.StartedAt = time.Now().Add(-time.Hour)
 	return h

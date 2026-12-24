@@ -121,7 +121,7 @@ func NewRouter(d Deps) *Router {
 	deltaH := handler.NewDeltaHandler(files, syncRoots, stor, coord, cfg.Storage.MaxUploadSizeMB, quotaSvc)
 	shareH := handler.NewShareHandler(shares, files, syncRoots, users, conflicts, audits, stor, mailer, hub, quotaSvc, coord, cfg.Server.BaseURL, cfg.Storage.MaxUploadSizeMB, officeCfg, []byte(cfg.Auth.JWTSecret))
 	adminH := handler.NewAdminHandler(users, audits, mailer, quotaSvc, cfg.Auth, cfg.Server.BaseURL)
-	statsH := handler.NewAdminStatsHandler(users, pool, cfg.Storage.DataPath, cfg.Auth)
+	statsH := handler.NewAdminStatsHandler(users, repository.NewStatsRepository(pool), cfg.Storage.DataPath, cfg.Auth)
 	statsH.DiskUsage = handler.RealDiskUsage
 	jobsH := handler.NewAdminJobsHandler(jobReg)
 	clientsH := handler.NewAdminClientsHandler(clientsRepo)

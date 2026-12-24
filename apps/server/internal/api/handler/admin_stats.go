@@ -1,10 +1,9 @@
 package handler
 
 import (
+	"context"
 	"net/http"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"privasync/server/internal/config"
 	"privasync/server/internal/model"
@@ -16,19 +15,33 @@ import (
 // hosting dir. Injected so tests run without touching the OS.
 type DiskUsageFunc func(dir string) (free, total int64, err error)
 
+// adminStatsStore is the set of server-wide aggregates the board shows
+// (ADR-0029).
+type adminStatsStore interface {
+	CountSyncRoots(ctx context.Context) (int, error)
+	CountFiles(ctx context.Context) (live, trash int, err error)
+	CountOpenConflicts(ctx context.Context) (int, error)
+	SumStorageBytes(ctx context.Context) (used, trash, quota int64, err error)
+	CountLogins24h(ctx context.Context) (succeeded, failed int, err error)
+	CountPendingOutbox(ctx context.Context) (int, error)
+	DatabaseSizeBytes(ctx context.Context) (int64, error)
+	CountQuotaStates(ctx context.Context) (warning80, critical95 int, err error)
+	CountShares(ctx context.Context) (total, active, withPassword int, err error)
+}
+
 // AdminStatsHandler serves the read-only admin info board.
 type AdminStatsHandler struct {
 	users     *repository.UserRepository
-	pool      *pgxpool.Pool
+	stats     adminStatsStore
 	dataDir   string
 	auth      config.AuthConfig
 	DiskUsage DiskUsageFunc
 	StartedAt time.Time
 }
 
-func NewAdminStatsHandler(users *repository.UserRepository, pool *pgxpool.Pool, dataDir string, auth config.AuthConfig) *AdminStatsHandler {
+func NewAdminStatsHandler(users *repository.UserRepository, stats adminStatsStore, dataDir string, auth config.AuthConfig) *AdminStatsHandler {
 	return &AdminStatsHandler{
-		users: users, pool: pool, dataDir: dataDir, auth: auth,
+		users: users, stats: stats, dataDir: dataDir, auth: auth,
 		DiskUsage: diskUsageZero,
 		StartedAt: time.Now(),
 	}
@@ -67,59 +80,18 @@ func (h *AdminStatsHandler) GetStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var syncRoots int
-	_ = h.pool.QueryRow(ctx, `SELECT COUNT(*) FROM sync_roots`).Scan(&syncRoots)
-
-	var filesLive, filesTrash int
-	_ = h.pool.QueryRow(ctx, `
-		SELECT
-			COUNT(*) FILTER (WHERE is_deleted = FALSE),
-			COUNT(*) FILTER (WHERE is_deleted = TRUE  AND trash_path IS NOT NULL)
-		FROM files
-	`).Scan(&filesLive, &filesTrash)
-
-	var conflicts int
-	_ = h.pool.QueryRow(ctx, `SELECT COUNT(*) FROM conflicts WHERE resolved_at IS NULL`).Scan(&conflicts)
-
-	var usedSum, trashSum, quotaSum int64
-	_ = h.pool.QueryRow(ctx, `
-		SELECT COALESCE(SUM(used_bytes),0), COALESCE(SUM(trash_bytes),0), COALESCE(SUM(quota_bytes),0)
-		FROM users
-	`).Scan(&usedSum, &trashSum, &quotaSum)
-
+	// A statistic that cannot be read shows as zero instead of failing the
+	// whole board.
+	syncRoots, _ := h.stats.CountSyncRoots(ctx)
+	filesLive, filesTrash, _ := h.stats.CountFiles(ctx)
+	conflicts, _ := h.stats.CountOpenConflicts(ctx)
+	usedSum, trashSum, quotaSum, _ := h.stats.SumStorageBytes(ctx)
 	diskFree, diskTotal, _ := h.DiskUsage(h.dataDir)
-
-	var actLogins, actFailed int
-	_ = h.pool.QueryRow(ctx, `
-		SELECT
-			COUNT(*) FILTER (WHERE event_type = 'auth.login.success'),
-			COUNT(*) FILTER (WHERE event_type = 'auth.login.fail')
-		FROM audit_log
-		WHERE created_at > NOW() - INTERVAL '24 hours'
-	`).Scan(&actLogins, &actFailed)
-
-	var outboxPending int
-	_ = h.pool.QueryRow(ctx, `SELECT COUNT(*) FROM outbox WHERE done_at IS NULL`).Scan(&outboxPending)
-
-	var dbSize int64
-	_ = h.pool.QueryRow(ctx, `SELECT pg_database_size(current_database())`).Scan(&dbSize)
-
-	var qWarn, qCrit int
-	_ = h.pool.QueryRow(ctx, `
-		SELECT
-			COUNT(*) FILTER (WHERE quota_state = 'warning80'),
-			COUNT(*) FILTER (WHERE quota_state = 'critical95')
-		FROM users
-	`).Scan(&qWarn, &qCrit)
-
-	var sharesTotal, sharesActive, sharesPwd int
-	_ = h.pool.QueryRow(ctx, `
-		SELECT
-			COUNT(*),
-			COUNT(*) FILTER (WHERE expires_at IS NULL OR expires_at > NOW()),
-			COUNT(*) FILTER (WHERE password_hash IS NOT NULL)
-		FROM shares
-	`).Scan(&sharesTotal, &sharesActive, &sharesPwd)
+	actLogins, actFailed, _ := h.stats.CountLogins24h(ctx)
+	outboxPending, _ := h.stats.CountPendingOutbox(ctx)
+	dbSize, _ := h.stats.DatabaseSizeBytes(ctx)
+	qWarn, qCrit, _ := h.stats.CountQuotaStates(ctx)
+	sharesTotal, sharesActive, sharesPwd, _ := h.stats.CountShares(ctx)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version": version.Version,
