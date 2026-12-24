@@ -31,10 +31,9 @@ dev-server:
 dev-web:
 	pnpm --filter @privasync/web dev
 
-## Startet Server + Web gleichzeitig (benötigt: brew install overmind oder foreman)
+## Zeigt, wie Server und Web im Dev-Modus gestartet werden
 dev:
-	@command -v overmind >/dev/null 2>&1 && overmind start -f Procfile \
-	  || echo "Bitte 'make dev-server' und 'make dev-web' in separaten Terminals starten"
+	@echo "Bitte 'make dev-server' und 'make dev-web' in separaten Terminals starten"
 
 # ─── Build ───────────────────────────────────────────────────────────────────
 
@@ -85,7 +84,7 @@ test-server-coverage:
 	cd apps/server && go test ./... -p 1 -timeout 20m -coverpkg=./... -coverprofile=coverage.out -covermode=atomic
 	cd apps/server && go tool cover -html=coverage.out -o coverage.html
 
-## Checks server coverage against the threshold (default 60%, see Issue #85 baseline)
+## Checks server coverage against the threshold (default 80%, see ADR-0028)
 COVERAGE_THRESHOLD_SERVER ?= 80
 check-coverage-server: test-server-coverage
 	cd apps/server && ../../scripts/check-coverage-go.sh coverage.out $(COVERAGE_THRESHOLD_SERVER)

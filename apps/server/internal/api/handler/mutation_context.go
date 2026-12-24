@@ -22,7 +22,7 @@ import (
 // the actor who actually performed it, and the target root. Own-root writes
 // set Owner == Actor; shared-mount writes set Owner to the giver and Actor to
 // the recipient (ADR-0013). This is a code struct, not domain vocabulary — it
-// deliberately stays out of CONTEXT.md.
+// deliberately stays out of docs/glossary.md.
 type MutationContext struct {
 	Owner  uuid.UUID
 	Actor  uuid.UUID

@@ -4,7 +4,7 @@
 // Same-TX-Hook). HTTP handlers degrade to thin adapters that translate
 // requests/responses; everything that matters happens here.
 //
-// See apps/server/CONTEXT.md → "Sync Coordinator".
+// See docs/glossary.md → "Sync Coordinator".
 package sync
 
 import (
