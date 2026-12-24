@@ -355,15 +355,11 @@ func (h *DeltaHandler) DeltaApply(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var ifMatch *int64
-	if hdr := r.Header.Get("If-Match"); hdr != "" && hdr != "*" {
-		v, perr := strconv.ParseInt(hdr, 10, 64)
-		if perr != nil {
-			_ = h.storage.DeleteFile(claims.UserID, root.ID.String(), stagingPath)
-			writeError(w, http.StatusBadRequest, ErrUploadFields, "invalid If-Match header")
-			return
-		}
-		ifMatch = &v
+	ifMatch, err := ifMatchVersion(r)
+	if err != nil {
+		_ = h.storage.DeleteFile(claims.UserID, root.ID.String(), stagingPath)
+		writeError(w, http.StatusBadRequest, ErrUploadFields, "invalid If-Match header")
+		return
 	}
 
 	result, err := h.coordinator.UploadFile(r.Context(), syncpkg.UploadCmd{

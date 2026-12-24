@@ -490,16 +490,12 @@ func (h *UploadHandler) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 // ifMatchOverride parses the If-Match header, if any. It reports false once it
 // has answered the request itself.
 func ifMatchOverride(w http.ResponseWriter, r *http.Request) (*int64, bool) {
-	hdr := r.Header.Get("If-Match")
-	if hdr == "" || hdr == "*" {
-		return nil, true
-	}
-	v, err := strconv.ParseInt(hdr, 10, 64)
+	v, err := ifMatchVersion(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, ErrUploadFields, "invalid If-Match header")
 		return nil, false
 	}
-	return &v, true
+	return v, true
 }
 
 // writeSessionState answers a complete from the session row: 202 while the
