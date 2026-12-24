@@ -15,6 +15,14 @@ pub struct ChunkedUploadSession {
     pub mtime: SystemTime,
 }
 
+/// The local file a chunked session was opened for, as recorded in the ledger.
+pub(crate) struct ChunkedSessionMetadata<'a> {
+    pub file_size: u64,
+    pub mtime: SystemTime,
+    pub snapshot_id: &'a str,
+    pub content_hash: &'a [u8],
+}
+
 impl LocalDb {
     /// Return the resumable session for this file, if it references a managed
     /// snapshot. The caller verifies the source and snapshot hashes before use.
@@ -78,7 +86,7 @@ impl LocalDb {
         root_server_id: &str,
         server_path: &str,
         upload_id: &str,
-        metadata: crate::sync::chunked::ChunkedSessionMetadata<'_>,
+        metadata: ChunkedSessionMetadata<'_>,
     ) -> Result<()> {
         let since_epoch = metadata
             .mtime
@@ -122,31 +130,6 @@ impl LocalDb {
     }
 }
 
-/// Ledger access as the chunked upload path needs it. Failures here only cost
-/// a re-upload, so they are logged and swallowed rather than failing a
-/// transfer that is otherwise fine.
-impl crate::sync::chunked::ChunkedSessionStore for LocalDb {
-    fn remember(
-        &self,
-        root_server_id: &str,
-        server_path: &str,
-        upload_id: &str,
-        metadata: crate::sync::chunked::ChunkedSessionMetadata<'_>,
-    ) {
-        if let Err(e) =
-            self.remember_chunked_upload(root_server_id, server_path, upload_id, metadata)
-        {
-            tracing::warn!("chunked upload ledger: remember failed for {server_path}: {e}");
-        }
-    }
-
-    fn forget(&self, root_server_id: &str, server_path: &str) {
-        if let Err(e) = self.forget_chunked_upload(root_server_id, server_path) {
-            tracing::warn!("chunked upload ledger: forget failed for {server_path}: {e}");
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::db::SyncStatus;
@@ -164,7 +147,7 @@ mod tests {
             "r1",
             "/mod.pak",
             upload_id,
-            crate::sync::chunked::ChunkedSessionMetadata {
+            crate::db::ChunkedSessionMetadata {
                 file_size: 4096,
                 mtime: SystemTime::UNIX_EPOCH + Duration::new(1700, 123_456_789),
                 snapshot_id,

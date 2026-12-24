@@ -6,6 +6,7 @@ use tracing::info;
 mod config;
 pub use config::DEFAULT_IGNORE_PATTERNS;
 mod chunked_uploads;
+pub(crate) use chunked_uploads::ChunkedSessionMetadata;
 mod failed_changes;
 mod files;
 mod sync_roots;

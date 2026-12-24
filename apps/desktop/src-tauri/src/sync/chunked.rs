@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 use tracing::{info, warn};
 
 use super::retry::with_retry_throttled;
+use crate::db::{ChunkedSessionMetadata, LocalDb};
 use crate::api::{await_assembly, AuthedApi, CompleteAck, UploadSessionGone, ASSEMBLY_POLL_WAIT};
 
 /// Run one single-shot network call gated on the upload-concurrency
@@ -40,13 +41,6 @@ pub(crate) struct ChunkedUploadRequest<'a> {
     pub content_hash: &'a [u8],
 }
 
-pub(crate) struct ChunkedSessionMetadata<'a> {
-    pub file_size: u64,
-    pub mtime: SystemTime,
-    pub snapshot_id: &'a str,
-    pub content_hash: &'a [u8],
-}
-
 /// The slice of the local ledger a chunked upload needs. A freshly opened
 /// session is recorded before the first chunk goes out, so an interrupted
 /// upload can resume instead of re-sending everything; it is dropped once the
@@ -61,6 +55,31 @@ pub(crate) trait ChunkedSessionStore: Send + Sync {
         metadata: ChunkedSessionMetadata<'_>,
     );
     fn forget(&self, root_server_id: &str, server_path: &str);
+}
+
+/// Ledger access as the chunked upload path needs it. Failures here only cost
+/// a re-upload, so they are logged and swallowed rather than failing a
+/// transfer that is otherwise fine.
+impl ChunkedSessionStore for LocalDb {
+    fn remember(
+        &self,
+        root_server_id: &str,
+        server_path: &str,
+        upload_id: &str,
+        metadata: ChunkedSessionMetadata<'_>,
+    ) {
+        if let Err(e) =
+            self.remember_chunked_upload(root_server_id, server_path, upload_id, metadata)
+        {
+            tracing::warn!("chunked upload ledger: remember failed for {server_path}: {e}");
+        }
+    }
+
+    fn forget(&self, root_server_id: &str, server_path: &str) {
+        if let Err(e) = self.forget_chunked_upload(root_server_id, server_path) {
+            tracing::warn!("chunked upload ledger: forget failed for {server_path}: {e}");
+        }
+    }
 }
 
 /// Bounds and target for the per-chunk size heuristic (ADR-0066). Client-side
