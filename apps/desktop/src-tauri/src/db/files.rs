@@ -1,6 +1,6 @@
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
-use super::{LocalDb, LocalFile};
+use super::{LocalDb, LocalFile, LOCAL_FILE_COLUMNS, LOCAL_FILE_COLUMNS_LF};
 
 /// Upload-queue lanes, served highest first (ADR-0059): a change the live
 /// watcher registered goes before the walk's backlog.
@@ -47,7 +47,7 @@ fn pending_lane(
     priority:     i64,
 ) -> Result<Vec<LocalFile>> {
     let sql = format!(
-        "SELECT sync_root_id, path, size, mtime, content_hash, sync_status, server_hash, server_version, attempt_count, last_error, next_retry_at, is_dir
+        "SELECT {LOCAL_FILE_COLUMNS}
          FROM local_files
          WHERE sync_root_id = ?1
            AND priority = {priority}
@@ -160,10 +160,10 @@ impl LocalDb {
 
     pub fn get_file(&self, sync_root_id: &str, path: &str) -> Result<Option<LocalFile>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT sync_root_id, path, size, mtime, content_hash, sync_status, server_hash, server_version, attempt_count, last_error, next_retry_at, is_dir, file_identity, disappeared_seen
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {LOCAL_FILE_COLUMNS}
              FROM local_files WHERE sync_root_id = ?1 AND path = ?2"
-        )?;
+        ))?;
         let mut rows = stmt.query(params![sync_root_id, path])?;
         match rows.next()? {
             Some(row) => Ok(Some(LocalFile::from_row(row)?)),
@@ -414,15 +414,13 @@ impl LocalDb {
     /// the global status stuck on "syncing" forever.
     pub fn list_pending_all(&self) -> Result<Vec<LocalFile>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT lf.sync_root_id, lf.path, lf.size, lf.mtime, lf.content_hash,
-                    lf.sync_status, lf.server_hash, lf.server_version,
-                    lf.attempt_count, lf.last_error, lf.next_retry_at, lf.is_dir
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {LOCAL_FILE_COLUMNS_LF}
              FROM local_files lf
              JOIN sync_roots sr ON sr.id = lf.sync_root_id
              WHERE lf.sync_status IN ('pending', 'pending_delete', 'conflict')
                AND sr.paused = 0"
-        )?;
+        ))?;
         let rows = stmt.query_map([], LocalFile::from_row)?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
@@ -438,14 +436,12 @@ impl LocalDb {
     /// tray status doesn't get stuck on "syncing" (see its own doc comment).
     pub fn list_all_local_failures(&self) -> Result<Vec<LocalFile>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT sync_root_id, path, size, mtime, content_hash,
-                    sync_status, server_hash, server_version,
-                    attempt_count, last_error, next_retry_at, is_dir
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {LOCAL_FILE_COLUMNS}
              FROM local_files
              WHERE sync_status IN ('pending_failed', 'blocked_remote_quota', 'in_use')
              ORDER BY next_retry_at IS NULL, next_retry_at ASC"
-        )?;
+        ))?;
         let rows = stmt.query_map([], LocalFile::from_row)?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
@@ -517,11 +513,11 @@ impl LocalDb {
     #[cfg(test)]
     pub fn list_all_files(&self, sync_root_id: &str) -> Result<Vec<LocalFile>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT sync_root_id, path, size, mtime, content_hash, sync_status, server_hash, server_version, attempt_count, last_error, next_retry_at, is_dir
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {LOCAL_FILE_COLUMNS}
              FROM local_files
              WHERE sync_root_id = ?1"
-        )?;
+        ))?;
         let rows = stmt.query_map(params![sync_root_id], LocalFile::from_row)?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
@@ -534,13 +530,12 @@ impl LocalDb {
         server_path:    &str,
     ) -> Result<Option<LocalFile>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT lf.sync_root_id, lf.path, lf.size, lf.mtime,
-                    lf.content_hash, lf.sync_status, lf.server_hash, lf.server_version, lf.attempt_count, lf.last_error, lf.next_retry_at, lf.is_dir
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {LOCAL_FILE_COLUMNS_LF}
              FROM local_files lf
              JOIN sync_roots  sr ON sr.id = lf.sync_root_id
              WHERE sr.server_root_id = ?1 AND lf.path = ?2"
-        )?;
+        ))?;
         let mut rows = stmt.query(params![server_root_id, server_path])?;
         match rows.next()? {
             Some(row) => Ok(Some(LocalFile::from_row(row)?)),
@@ -796,11 +791,11 @@ impl LocalDb {
     /// cycle clears the guard without tripping it.
     pub fn list_pending_incoming_deletes(&self, sync_root_id: &str) -> Result<Vec<LocalFile>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT sync_root_id, path, size, mtime, content_hash, sync_status, server_hash, server_version, attempt_count, last_error, next_retry_at, is_dir, file_identity, disappeared_seen
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {LOCAL_FILE_COLUMNS}
              FROM local_files
              WHERE sync_root_id = ?1 AND sync_status = 'pending_incoming_delete'"
-        )?;
+        ))?;
         let rows = stmt.query_map(params![sync_root_id], LocalFile::from_row)?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
@@ -822,11 +817,11 @@ impl LocalDb {
     /// pass tries to join against a freshly staged path (ADR-0063).
     pub fn list_disappeared(&self, sync_root_id: &str) -> Result<Vec<LocalFile>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT sync_root_id, path, size, mtime, content_hash, sync_status, server_hash, server_version, attempt_count, last_error, next_retry_at, is_dir, file_identity, disappeared_seen
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {LOCAL_FILE_COLUMNS}
              FROM local_files
              WHERE sync_root_id = ?1 AND sync_status = 'disappeared'"
-        )?;
+        ))?;
         let rows = stmt.query_map(params![sync_root_id], LocalFile::from_row)?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
@@ -837,11 +832,11 @@ impl LocalDb {
     /// like a file's `To` stages as a pending upload.
     pub fn list_staged_files(&self, sync_root_id: &str) -> Result<Vec<LocalFile>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT sync_root_id, path, size, mtime, content_hash, sync_status, server_hash, server_version, attempt_count, last_error, next_retry_at, is_dir, file_identity, disappeared_seen
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {LOCAL_FILE_COLUMNS}
              FROM local_files
              WHERE sync_root_id = ?1 AND sync_status = 'pending'"
-        )?;
+        ))?;
         let rows = stmt.query_map(params![sync_root_id], LocalFile::from_row)?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
@@ -1012,6 +1007,35 @@ mod tests {
     fn test_db() -> LocalDb {
         let tmp = tempfile::tempdir().unwrap();
         LocalDb::open(tmp.path().join("db.sqlite")).unwrap()
+    }
+
+    #[test]
+    fn every_reader_fills_the_identity_columns() {
+        let db = LocalDb::open(":memory:").unwrap();
+        db.upsert_sync_root("r1", "R", "/r", "srv", "eager", false, crate::db::ROOT_KIND_OWNED).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.set_file_identity("r1", "/a.txt", b"id-1").unwrap();
+        db.mark_disappeared_missed("r1", "/a.txt").unwrap();
+
+        let check = |rows: Vec<LocalFile>| {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].file_identity, Some(b"id-1".to_vec()));
+            assert!(rows[0].disappeared_seen);
+        };
+        check(db.get_file("r1", "/a.txt").unwrap().into_iter().collect());
+        check(db.get_file_by_server_path("srv", "/a.txt").unwrap().into_iter().collect());
+        check(db.list_pending_batch("r1", 10).unwrap());
+        check(db.list_pending_all().unwrap());
+        check(db.list_all_files("r1").unwrap());
+        check(db.list_staged_files("r1").unwrap());
+
+        db.set_failed("r1", "/a.txt", "boom", 0).unwrap();
+        check(db.list_all_local_failures().unwrap());
+        db.mark_disappeared("r1", "/a.txt").unwrap();
+        db.mark_disappeared_missed("r1", "/a.txt").unwrap();
+        check(db.list_disappeared("r1").unwrap());
+        db.mark_pending_incoming_delete("r1", "/a.txt").unwrap();
+        check(db.list_pending_incoming_deletes("r1").unwrap());
     }
 
     #[test]
