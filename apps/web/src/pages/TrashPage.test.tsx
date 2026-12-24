@@ -551,10 +551,12 @@ describe('TrashPage — Multiselect (Liste)', () => {
 
   it('Shift-Klick selektiert Range zwischen Anchor und Ziel', async () => {
     vi.spyOn(apiClient.files, 'listSyncRoots').mockResolvedValue([root])
+    // Fixed times: the list is ordered by them, and "now" can tick over between
+    // two entries and move one out of the range.
     vi.spyOn(apiClient.trash, 'list').mockResolvedValue([
-      { id: 'f-1', path: '/a.txt', size: 1, content_hash: '', deleted_at: new Date().toISOString() },
-      { id: 'f-2', path: '/b.txt', size: 2, content_hash: '', deleted_at: new Date().toISOString() },
-      { id: 'f-3', path: '/c.txt', size: 3, content_hash: '', deleted_at: new Date().toISOString() },
+      { id: 'f-1', path: '/a.txt', size: 1, content_hash: '', deleted_at: '2026-01-03T00:00:00Z' },
+      { id: 'f-2', path: '/b.txt', size: 2, content_hash: '', deleted_at: '2026-01-02T00:00:00Z' },
+      { id: 'f-3', path: '/c.txt', size: 3, content_hash: '', deleted_at: '2026-01-01T00:00:00Z' },
     ])
     const u = (await import('@testing-library/user-event')).default.setup()
     const { findByRole } = renderWithI18n(<TrashPage />, { lang: 'de' })
@@ -567,6 +569,29 @@ describe('TrashPage — Multiselect (Liste)', () => {
     await u.keyboard('{/Shift}')
     // The range is applied by a state update after the click; on a loaded CI
     // runner it has not always landed when the click promise resolves.
+    await waitFor(() => expect(b.checked).toBe(true))
+    expect(a.checked).toBe(true)
+    expect(c.checked).toBe(true)
+  })
+
+  it('Shift-Klick folgt der angezeigten Reihenfolge, nicht der Lade-Reihenfolge', async () => {
+    vi.spyOn(apiClient.files, 'listSyncRoots').mockResolvedValue([root])
+    // Loaded newest first: b, c, a. Sorted by name: a, b, c.
+    vi.spyOn(apiClient.trash, 'list').mockResolvedValue([
+      { id: 'f-1', path: '/a.txt', size: 1, content_hash: '', deleted_at: '2026-01-01T00:00:00Z' },
+      { id: 'f-2', path: '/b.txt', size: 2, content_hash: '', deleted_at: '2026-01-03T00:00:00Z' },
+      { id: 'f-3', path: '/c.txt', size: 3, content_hash: '', deleted_at: '2026-01-02T00:00:00Z' },
+    ])
+    const u = (await import('@testing-library/user-event')).default.setup()
+    const { findByRole } = renderWithI18n(<TrashPage />, { lang: 'de' })
+    await u.click(await findByRole('button', { name: 'Datei' }))
+    const a = await findByRole('checkbox', { name: 'a.txt' }) as HTMLInputElement
+    const b = await findByRole('checkbox', { name: 'b.txt' }) as HTMLInputElement
+    const c = await findByRole('checkbox', { name: 'c.txt' }) as HTMLInputElement
+    await u.click(a)
+    await u.keyboard('{Shift>}')
+    await u.click(c)
+    await u.keyboard('{/Shift}')
     await waitFor(() => expect(b.checked).toBe(true))
     expect(a.checked).toBe(true)
     expect(c.checked).toBe(true)
