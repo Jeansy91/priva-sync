@@ -835,6 +835,8 @@ describe('FilesPage — Suche', () => {
 
     const { findByLabelText, findByText } = renderFilesPage({ lang: 'de', route: '/files/Photos' })
     const input = await findByLabelText('Suchen…')
+    // Opening the root resets the query in an effect; let it run before typing.
+    await act(async () => {})
 
     fireEvent.change(input, { target: { value: 'report' } })
     await act(async () => {
