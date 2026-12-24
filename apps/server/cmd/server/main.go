@@ -308,9 +308,22 @@ func run() error {
 		return fmt.Errorf("outbox handlers: %w", err)
 	}
 	outboxWorker := outbox.NewWorker(outboxRepo, outboxHandlers)
+	outboxWorker.Effect = syncpkg.OutboxEffect
 	outboxCtx, outboxCancel := context.WithCancel(context.Background())
-	defer outboxCancel()
-	go outboxWorker.Run(outboxCtx)
+	outboxStopped := make(chan struct{})
+	go func() {
+		defer close(outboxStopped)
+		outboxWorker.Run(outboxCtx)
+	}()
+	// Let the worker mark what it has executed before the pool closes.
+	defer func() {
+		outboxCancel()
+		select {
+		case <-outboxStopped:
+		case <-time.After(10 * time.Second):
+			slog.Warn("outbox worker did not stop in time")
+		}
+	}()
 
 	// DomainEventBus: in-process Pub/Sub for domain events.
 	// Critical subscribers run sync in the publisher's TX; reactive

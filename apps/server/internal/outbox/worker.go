@@ -5,8 +5,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"sync"
+	"path"
+	"strings"
 	"time"
+
+	"github.com/google/uuid"
+)
+
+const (
+	// batchSize is how many rows one claim returns, and so the most a crash can
+	// make the worker run again.
+	batchSize = 500
+	// markTimeout bounds the marking of executed rows, which also happens while
+	// the worker is shutting down.
+	markTimeout = 10 * time.Second
 )
 
 // Handler executes one Kind of side-effect. Returning nil marks the entry
@@ -22,9 +34,14 @@ type Worker struct {
 	handlers     map[Kind]Handler
 	PollInterval time.Duration
 	Backoff      func(attempts int) time.Duration
+	// Effect classifies a row for batching. When nil, every row is marked done
+	// on its own right after its handler.
+	Effect func(kind Kind, payload json.RawMessage) Effect
 
 	wake chan struct{}
-	mu   sync.Mutex
+	// unmarked holds the rows that ran but are not marked done yet. It survives
+	// a failed mark, so the next drain marks them instead of running them again.
+	unmarked unmarkedRows
 }
 
 // NewWorker builds a worker. handlers maps every Kind that may appear in the
@@ -65,40 +82,144 @@ func (w *Worker) Run(ctx context.Context) {
 	}
 }
 
-// drain runs entries until ClaimNext reports nothing pending.
+// drain runs batches until ClaimBatch reports nothing runnable.
 func (w *Worker) drain(ctx context.Context) {
-	for {
-		if ctx.Err() != nil {
+	for ctx.Err() == nil {
+		if !w.flush(ctx) {
 			return
 		}
-		e, err := w.repo.ClaimNext(ctx)
-		if err == ErrNotFound {
-			return
-		}
+		batch, err := w.repo.ClaimBatch(ctx, batchSize)
 		if err != nil {
 			slog.Warn("outbox: claim failed", "error", err)
 			return
 		}
-		w.execute(ctx, e)
+		ran, ok := w.runBatch(ctx, batch)
+		if !w.flush(ctx) || !ok || ran == 0 {
+			return
+		}
 	}
 }
 
-func (w *Worker) execute(ctx context.Context, e *Entry) {
+// runBatch executes the rows of one claim in order. It reports how many rows it
+// attempted, and false when the database could not record an outcome, in which
+// case nothing further may run.
+//
+// Rows that need a fresh claim afterwards end the batch early: a successful
+// retry (its group was held back and is older than the rest of the batch) and a
+// conflict mail (its handler marks sibling rows done, which may be in here).
+func (w *Worker) runBatch(ctx context.Context, batch []Entry) (ran int, ok bool) {
+	succeeded := make(map[uuid.UUID]int) // group -> last seq that ran
+	once := make(map[string]bool)
+	for i := range batch {
+		if ctx.Err() != nil {
+			break
+		}
+		e := &batch[i]
+		if e.prevPending != nil {
+			if last, hit := succeeded[e.GroupID]; !hit || last != *e.prevPending {
+				continue
+			}
+		}
+		var eff Effect
+		if w.Effect != nil {
+			eff = w.Effect(e.Kind, e.Payload)
+		}
+		if w.unmarked.overlaps(eff.Paths) && !w.flush(ctx) {
+			return ran, false
+		}
+		ran++
+		if eff.Once == "" || !once[eff.Once] {
+			if err := w.execute(ctx, e); err != nil {
+				// A shutdown is not the row's fault: leave it as it was.
+				if ctx.Err() != nil {
+					break
+				}
+				slog.Warn("outbox: handler failed", "kind", e.Kind, "id", e.ID, "attempts", e.Attempts+1, "error", err)
+				if err := w.repo.MarkRetry(ctx, e.ID, err.Error(), w.Backoff(e.Attempts)); err != nil {
+					slog.Warn("outbox: mark retry failed", "id", e.ID, "error", err)
+					return ran, false
+				}
+				continue
+			}
+			once[eff.Once] = true
+		}
+		succeeded[e.GroupID] = e.Seq
+		w.unmarked.add(e.ID, eff.Paths)
+		if !eff.Deferrable && !w.flush(ctx) {
+			return ran, false
+		}
+		if e.Attempts > 0 || e.Kind == KindMailSyncConflict {
+			break
+		}
+	}
+	return ran, true
+}
+
+func (w *Worker) execute(ctx context.Context, e *Entry) error {
 	h, ok := w.handlers[e.Kind]
 	if !ok {
-		err := fmt.Errorf("no handler for kind %q", e.Kind)
-		_ = w.repo.MarkRetry(ctx, e.ID, err.Error(), w.Backoff(e.Attempts))
-		slog.Warn("outbox: missing handler", "kind", e.Kind, "id", e.ID)
-		return
+		return fmt.Errorf("no handler for kind %q", e.Kind)
 	}
-	if err := h(ctx, e.Payload); err != nil {
-		_ = w.repo.MarkRetry(ctx, e.ID, err.Error(), w.Backoff(e.Attempts))
-		slog.Warn("outbox: handler failed", "kind", e.Kind, "id", e.ID, "attempts", e.Attempts+1, "error", err)
-		return
+	return h(ctx, e.Payload)
+}
+
+// flush marks the executed rows done in one commit.
+func (w *Worker) flush(ctx context.Context) bool {
+	if len(w.unmarked.ids) == 0 {
+		return true
 	}
-	if err := w.repo.MarkDone(ctx, e.ID); err != nil {
-		slog.Warn("outbox: mark done failed", "id", e.ID, "error", err)
+	markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), markTimeout)
+	defer cancel()
+	if err := w.repo.MarkManyDone(markCtx, w.unmarked.ids); err != nil {
+		slog.Warn("outbox: mark done failed", "rows", len(w.unmarked.ids), "error", err)
+		return false
 	}
+	w.unmarked = unmarkedRows{}
+	return true
+}
+
+// unmarkedRows collects executed rows and the paths they touched.
+type unmarkedRows struct {
+	ids     []uuid.UUID
+	paths   map[string]bool // touched paths
+	parents map[string]bool // every directory above a touched path
+}
+
+func (u *unmarkedRows) add(id uuid.UUID, paths []string) {
+	u.ids = append(u.ids, id)
+	for _, p := range paths {
+		if u.paths == nil {
+			u.paths, u.parents = map[string]bool{}, map[string]bool{}
+		}
+		p = pathKey(p)
+		u.paths[p] = true
+		for d := path.Dir(p); d != "/" && d != "."; d = path.Dir(d) {
+			u.parents[d] = true
+		}
+	}
+}
+
+// overlaps reports whether any of paths equals, contains or lies below a path
+// an unmarked row touched.
+func (u *unmarkedRows) overlaps(paths []string) bool {
+	for _, p := range paths {
+		p = pathKey(p)
+		if u.parents[p] {
+			return true
+		}
+		for d := p; d != "/" && d != "."; d = path.Dir(d) {
+			if u.paths[d] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// pathKey folds case so that a case-insensitive data volume is covered; a false
+// overlap only costs one commit.
+func pathKey(p string) string {
+	return strings.ToLower(path.Clean("/" + p))
 }
 
 // defaultBackoff: exponential with cap, jitter-free for predictability in

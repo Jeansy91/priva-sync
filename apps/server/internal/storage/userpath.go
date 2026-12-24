@@ -72,6 +72,12 @@ func isStagingName(seg string) bool {
 	return !strings.HasPrefix(seg, tmpPrefix) && IsReservedSegment(seg)
 }
 
+// IsStagingPath reports whether p names a staging file. Each one belongs to
+// exactly one rename.
+func IsStagingPath(p string) bool {
+	return isStagingName(path.Base(p))
+}
+
 func isTrashPath(p string) bool {
 	return strings.HasPrefix(strings.TrimLeft(p, "/"), TrashDirName+"/")
 }
