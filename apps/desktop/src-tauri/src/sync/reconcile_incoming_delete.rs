@@ -8,9 +8,10 @@
 
 use std::path::{Path, PathBuf};
 use anyhow::Result;
+use tracing::warn;
 use crate::db::LocalDb;
 use super::{mark_server_initiated_remove, remove_local_entry, ServerRemoves};
-use super::paths::{canonicalize_server_path, make_conflict_path};
+use super::paths::{canonicalize_server_path, make_conflict_path, resolve_row_path};
 use super::transfer::bulk_delete_should_trigger;
 
 /// What a pull cycle should do about its currently-staged
@@ -82,8 +83,15 @@ pub(super) fn flush_incoming_deletes(
             db.delete_file_record(root_id, &row.path)?;
             continue;
         }
+        // An unresolvable path leaves the row staged for the next pull.
+        let abs = match resolve_row_path(db, root_id, local_path, &row.path) {
+            Ok(abs) => abs,
+            Err(e) => {
+                warn!("incoming delete of '{}': cannot resolve: {e}", row.path);
+                continue;
+            }
+        };
         mark_server_initiated_remove(removes, root_id, &row.path);
-        let abs = local_path.join(row.path.trim_start_matches('/'));
         if row.is_dir {
             outcome.rescued.extend(rescue_unsynced_descendants(db, root_id, local_path, &row.path, &abs)?);
         }
@@ -117,7 +125,9 @@ fn rescue_unsynced_descendants(
         let Some(below) = rel.strip_prefix(dir_path).map(|s| s.trim_start_matches('/')) else {
             continue;
         };
-        let src = root_local_path.join(rel.trim_start_matches('/'));
+        // Propagated: the directory must not be removed around a file that
+        // could not be looked at.
+        let src = resolve_row_path(db, root_id, root_local_path, rel)?;
         if !src.is_file() {
             continue;
         }
@@ -236,5 +246,22 @@ mod tests {
         assert_eq!(rel, "/docs/never-uploaded.txt");
         assert!(conflict_copy.exists(), "rescued bytes must actually land on disk");
         assert_eq!(std::fs::read(conflict_copy).unwrap(), b"local only");
+    }
+
+    #[test]
+    fn flush_incoming_deletes_removes_the_nfd_file_of_an_nfc_row() {
+        let tmp = temp_dir();
+        let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let dir = tmp.path().join("o\u{0308}");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("cafe\u{0301}.txt"), b"x").unwrap();
+        let rel = "/\u{00F6}/caf\u{00E9}.txt";
+        db.upsert_file("r1", rel, 1, 1, b"h", SyncStatus::PendingIncomingDelete, None).unwrap();
+
+        let removes: ServerRemoves = std::sync::Mutex::new(std::collections::HashMap::new());
+        flush_incoming_deletes(&db, &removes, "r1", tmp.path()).unwrap();
+
+        assert!(!dir.join("cafe\u{0301}.txt").exists());
+        assert!(db.get_file("r1", rel).unwrap().is_none());
     }
 }

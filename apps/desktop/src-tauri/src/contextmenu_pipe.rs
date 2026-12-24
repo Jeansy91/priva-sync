@@ -41,6 +41,20 @@ pub fn db_root_refs(db: &LocalDb) -> Vec<RootRef> {
         .collect()
 }
 
+/// [`contextmenu::locate`] with the relative path spelled like the row's key:
+/// NFC, unless a row carries the exact on-disk spelling (ADR-0099).
+fn locate_row(db: &LocalDb, roots: &[RootRef], path: &Path) -> Option<Located> {
+    use unicode_normalization::UnicodeNormalization as _;
+    let mut loc = contextmenu::locate(roots, path)?;
+    let normalised: String = loc.relative_path.nfc().collect();
+    if normalised != loc.relative_path
+        && !matches!(db.get_file(&roots[loc.root_index].id, &loc.relative_path), Ok(Some(_)))
+    {
+        loc.relative_path = normalised;
+    }
+    Some(loc)
+}
+
 /// Verbs that act on the file itself only apply inside a registered sync root.
 fn require_in_sync_root(roots: &[RootRef], path: &Path) -> Result<(), String> {
     contextmenu::locate(roots, path)
@@ -68,7 +82,7 @@ impl DaemonBackend {
     /// Classify a path into the state the menu is gated on.
     fn gather_state(&self, path: &Path) -> PathMenuState {
         let roots = self.root_refs();
-        let Some(loc) = contextmenu::locate(&roots, path) else {
+        let Some(loc) = locate_row(&self.db, &roots, path) else {
             // The context menu is only available inside a registered sync root.
             return PathMenuState::default();
         };
@@ -257,7 +271,7 @@ impl MenuBackend for DaemonBackend {
 
     fn invoke(&self, verb: MenuVerb, path: &Path) -> Result<(), String> {
         let roots = self.root_refs();
-        let loc = contextmenu::locate(&roots, path);
+        let loc = locate_row(&self.db, &roots, path);
         let is_dir = path.is_dir();
         match verb {
             MenuVerb::OpenWeb => {
@@ -450,6 +464,7 @@ fn browser_url(url: &str) -> Result<&str, String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::db::SyncStatus;
     use super::*;
 
     #[test]
@@ -487,5 +502,18 @@ mod tests {
     #[test]
     fn pipe_name_is_per_user() {
         assert_ne!(pipe_name::pipe_name_for_sid("S-1-5-21-1"), pipe_name::pipe_name_for_sid("S-1-5-21-2"));
+    }
+
+    #[test]
+    fn an_nfd_file_is_located_under_its_rows_spelling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let roots = vec![root(&tmp.path().to_string_lossy())];
+        let file = tmp.path().join("cafe\u{0301}.txt");
+        let rel = |db: &LocalDb| locate_row(db, &roots, &file).unwrap().relative_path;
+
+        assert_eq!(rel(&db), "/caf\u{00E9}.txt");
+        db.upsert_file("r1", "/cafe\u{0301}.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
+        assert_eq!(rel(&db), "/cafe\u{0301}.txt", "a server path in NFD keeps its row");
     }
 }

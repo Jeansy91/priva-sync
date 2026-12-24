@@ -22,6 +22,7 @@ use tracing::{info, warn};
 use crate::api::{AuthedApi, MoveOutcome};
 use crate::db::{LocalDb, SyncRootEntry};
 use super::{SyncEngine, match_disappeared_to_staged, MoveMatch};
+use super::paths::resolve_row_path;
 
 impl SyncEngine {
     pub(super) async fn resolve_disappeared(&self, root: &SyncRootEntry) -> anyhow::Result<()> {
@@ -49,6 +50,30 @@ pub(super) async fn resolve_disappeared_for_root(
     for d in &disappeared {
         if matched.contains(d.path.as_str()) {
             continue;
+        }
+        // Still on disk under another spelling: the row was not deleted. A
+        // file goes back to the upload check, which re-hashes it against
+        // `server_hash`; a directory has nothing to compare.
+        let base = std::path::Path::new(&root.local_path);
+        if !d.path.is_ascii() {
+            match resolve_row_path(db, &root.id, base, &d.path).and_then(|p| p.try_exists()) {
+                Ok(true) => {
+                    if d.is_dir {
+                        db.upsert_dir(&root.id, &d.path, SyncStatus::Synced)?;
+                    } else {
+                        db.upsert_file(
+                            &root.id, &d.path, d.size, d.mtime, &d.content_hash,
+                            SyncStatus::Pending, d.server_hash.as_deref(),
+                        )?;
+                    }
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    warn!("resolve_disappeared: cannot check '{}': {e}", d.path);
+                    continue;
+                }
+            }
         }
         if d.disappeared_seen {
             // Survived a full resolve pass with no partner -- a genuine
@@ -255,5 +280,28 @@ mod tests {
         resolve_disappeared_for_root(&db, &api, &root).await.unwrap();
         let after_second = db.get_file("root-1", "/gone.txt").unwrap().unwrap();
         assert_eq!(after_second.sync_status, SyncStatus::PendingDelete, "survived a full pass unmatched -- a real deletion");
+    }
+
+    #[tokio::test]
+    async fn a_row_still_on_disk_in_nfd_is_not_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("cafe\u{0301}.txt"), b"x").unwrap();
+        let db = test_db();
+        let rel = "/caf\u{00E9}.txt";
+        db.upsert_file("root-1", rel, 1, 100, b"h", SyncStatus::Synced, Some(b"h")).unwrap();
+        db.set_file_identity("root-1", rel, b"id-1").unwrap();
+        db.mark_disappeared("root-1", rel).unwrap();
+
+        let server = mockito::Server::new_async().await;
+        let (api, _api_db) = api_for(server.url());
+        let mut root = test_root();
+        root.local_path = tmp.path().to_string_lossy().into_owned();
+
+        resolve_disappeared_for_root(&db, &api, &root).await.unwrap();
+        resolve_disappeared_for_root(&db, &api, &root).await.unwrap();
+
+        let row = db.get_file("root-1", rel).unwrap().unwrap();
+        assert_eq!(row.sync_status, SyncStatus::Pending);
+        assert_eq!(row.server_hash.as_deref(), Some(&b"h"[..]));
     }
 }

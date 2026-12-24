@@ -19,7 +19,7 @@ use super::failure::{leave_pending_on_auth_failure, record_failure};
 use super::retry::with_retry_throttled;
 use super::snapshot;
 use super::transfer_decide::{
-    decide_upload_action, probe_local, upload_is_settled, LocalPresence, UploadAction,
+    decide_upload_action, probe_row, upload_is_settled, LocalPresence, UploadAction,
 };
 use super::upload::{defer_in_use, upload_one, UploadScope};
 use super::{
@@ -109,14 +109,17 @@ impl SyncEngine {
                 break;
             }
 
-            let local_path = Path::new(&root.local_path).join(file.path.trim_start_matches('/'));
-
+            // Before any path lookup: a delete needs none.
             if file.sync_status == SyncStatus::PendingDelete {
                 to_upload.push(file.clone());
                 continue;
             }
 
-            match probe_local(&local_path) {
+            let (local_path, presence) = probe_row(
+                &self.db, &root.id, Path::new(&root.local_path), &file.path,
+            );
+
+            match presence {
                 LocalPresence::Gone => {
                     // Created and removed again before this cycle reached it —
                     // the server copy goes too.
@@ -447,15 +450,17 @@ impl SyncEngine {
                 // few persistently-failing files occupy every concurrency
                 // slot for the whole backoff window and starve the rest of
                 // the queue.
-                let local_path = Path::new(&root_local)
-                    .join(file.path.trim_start_matches('/'));
+                let (local_path, presence) = if file.sync_status == SyncStatus::PendingDelete {
+                    (std::path::PathBuf::new(), LocalPresence::Gone)
+                } else {
+                    probe_row(&db, &root_id, Path::new(&root_local), &file.path)
+                };
 
                 // Re-probed here because `process_uploads` ran before the queue
                 // did: the file may have vanished since. `Unreadable` stays out
                 // of the delete branch on purpose — it falls through to Upload,
                 // where opening the file fails and records a retryable failure.
-                let is_delete = file.sync_status == SyncStatus::PendingDelete
-                    || matches!(probe_local(&local_path), LocalPresence::Gone);
+                let is_delete = matches!(presence, LocalPresence::Gone);
                 let action    = if is_delete { "delete" } else { "upload" };
 
                 // Uploading, deleting or creating an entry clears the Explorer

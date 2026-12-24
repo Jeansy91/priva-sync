@@ -158,7 +158,8 @@ fn conflict_sides(
         .ok_or_else(|| CommandError::coded(codes::SYNC_ROOT_NOT_FOUND, "sync root not found"))?;
     let copy = db.conflict_copy_path(root_id, path).map_err(|e| e.to_string())?
         .ok_or_else(|| CommandError::coded(codes::CONFLICT_COPY_MISSING, "conflict copy path missing"))?;
-    let original = std::path::Path::new(&root.local_path).join(path.trim_start_matches('/'));
+    let original = crate::sync::resolve_row_path(db, root_id, std::path::Path::new(&root.local_path), path)
+        .map_err(|e| e.to_string())?;
     Ok((original, std::path::PathBuf::from(copy)))
 }
 
@@ -275,7 +276,8 @@ pub async fn resolve_conflict(
         None => return Err(CommandError::coded(codes::CONFLICT_COPY_MISSING, "conflict copy path missing")),
     };
 
-    let original = std::path::Path::new(&root.local_path).join(path.trim_start_matches('/'));
+    let original = crate::sync::resolve_row_path(&db, &root_id, std::path::Path::new(&root.local_path), &path)
+        .map_err(|e| e.to_string())?;
     let copy_path = std::path::PathBuf::from(&copy);
 
     let plan = plan_resolve(strategy, &copy_path);

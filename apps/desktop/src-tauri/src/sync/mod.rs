@@ -49,7 +49,7 @@ pub(crate) use predicates::{
 };
 
 // Re-export for the test module + other crates that referenced the old paths.
-pub(crate) use paths::remove_local_entry;
+pub(crate) use paths::{remove_local_entry, resolve_local_path, resolve_row_path};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// Minimum gap between transfer-summary OS notifications. Prevents toast
@@ -398,7 +398,7 @@ pub(crate) fn apply_server_dir_entry(
     entry: &crate::api::ServerFileEntry,
 ) -> Result<()> {
     let base = Path::new(&root.local_path);
-    let local_path = base.join(entry.path.trim_start_matches('/'));
+    let local_path = resolve_row_path(db, &root.id, base, &entry.path)?;
 
     std::fs::create_dir_all(&local_path)?;
 
@@ -455,7 +455,16 @@ pub(crate) fn adopt_server_files(
             continue;
         }
 
-        let local_path = base.join(entry.path.trim_start_matches('/'));
+        if paths::takes_over_nfc_file(db, &root.id, base, &entry.path)? {
+            continue;
+        }
+        let local_path = match resolve_row_path(db, &root.id, base, &entry.path) {
+            Ok(path) => path,
+            Err(e) => {
+                warn!("adopt: cannot resolve '{}': {e}", entry.path);
+                continue;
+            }
+        };
         if !local_path.is_file() {
             continue;
         }
@@ -900,5 +909,31 @@ mod tests {
                 .server_version,
             8
         );
+    }
+
+    #[test]
+    fn adopts_an_nfd_file_for_the_nfc_server_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root_path = tmp.path().join("root");
+        std::fs::create_dir_all(&root_path).unwrap();
+        std::fs::write(root_path.join("cafe\u{0301}.txt"), b"x").unwrap();
+        let root = sync_root("root-1", &root_path);
+        let entry = |path: &str| crate::api::ServerFileEntry {
+            id:             "f1".to_string(),
+            path:           path.to_string(),
+            size:           1,
+            mtime:          "2026-01-01T00:00:00Z".to_string(),
+            content_hash:   Some(hex::encode(blake3::hash(b"x").as_bytes())),
+            is_deleted:     false,
+            updated_at:     "2026-01-01T00:00:00Z".to_string(),
+            server_version: Some(1),
+            is_dir:         false,
+            seq:            1,
+        };
+
+        assert_eq!(adopt_server_files(&db, &root, &[entry("/caf\u{00E9}.txt")]).unwrap(), 1);
+        // The server's NFD twin must not claim the same file.
+        assert_eq!(adopt_server_files(&db, &root, &[entry("/cafe\u{0301}.txt")]).unwrap(), 0);
     }
 }

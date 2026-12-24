@@ -15,7 +15,9 @@ use crate::db::{LocalDb, SyncRootEntry};
 use crate::watcher::FileEvent;
 use super::{SyncEngine, hash_file, should_attempt_server_move, should_mark_disappeared, root_accepts_local_mutations};
 use super::ignore::IgnoreMatcher;
-use super::paths::{find_root, relative_path};
+use super::paths::{
+    find_root, is_row_file, raw_relative_path, row_key, surviving_spelling,
+};
 use super::transfer_decide::{is_staged_for_upload, upload_is_settled};
 
 /// Which staging function a watcher event routes to. Exists so `stage_event`
@@ -49,10 +51,18 @@ impl SyncEngine {
                     return;
                 }
                 if root_from.id == root_to.id {
-                    if let (Ok(from_rel), Ok(to_rel)) = (
-                        relative_path(Path::new(&root_from.local_path), from),
-                        relative_path(Path::new(&root_to.local_path), to),
-                    ) {
+                    let base = Path::new(&root_from.local_path);
+                    // A rename that only changed the normalisation: the row
+                    // and the server path stay as they are.
+                    if is_respelling(&self.db, &root_from.id, base, from, to) {
+                        let kind = if to.is_dir() { StageKind::DirCreated } else { StageKind::Upload };
+                        self.stage_one(roots, to, kind);
+                        self.sync_now.notify_one();
+                        return;
+                    }
+                    if let Some((from_rel, to_rel)) =
+                        movable_rows(&self.db, &root_from.id, base, from, to)
+                    {
                         // Only attempt a server-side move when the source is
                         // confirmed `synced` server-side. For pending / pending_delete
                         // / unknown sources the upload either never reached the
@@ -200,7 +210,13 @@ impl SyncEngine {
         if !Path::new(&root.local_path).is_dir() {
             return Ok(None);
         }
-        let rel = relative_path(Path::new(&root.local_path), path)?;
+        let base = Path::new(&root.local_path);
+        let rel = row_key(&self.db, &root.id, base, path)?;
+        // The row's file is still there under another spelling: nothing was
+        // deleted, at most its content changed hands.
+        if let Some(other) = surviving_spelling(&self.db, &root.id, base, &rel, path)? {
+            return if other.is_file() { stage_upload(&self.db, root, &other) } else { Ok(None) };
+        }
         // Global exclusions: an ignored path is never synced, so there is
         // no server-side copy to delete — drop the watcher delete event.
         if IgnoreMatcher::from_patterns(&self.db.get_ignore_patterns().unwrap_or_default())
@@ -210,7 +226,12 @@ impl SyncEngine {
         }
         // Wenn reconcile die Datei gerade selbst entfernt hat (Server-Delete),
         // ist dies kein echter lokaler Löschwunsch — Watcher-Event ignorieren.
-        if self.consume_server_initiated_remove(&root.id, &rel) {
+        // Noted under the server's spelling, which may be the exact one even
+        // when the row, and with it the exact key, is already gone.
+        let raw = raw_relative_path(base, path)?;
+        if self.consume_server_initiated_remove(&root.id, &rel)
+            || (raw != rel && self.consume_server_initiated_remove(&root.id, &raw))
+        {
             info!("stage_delete: skip '{rel}' (server-initiated remove)");
             return Ok(None);
         }
@@ -226,6 +247,31 @@ impl SyncEngine {
         }
         Ok(Some(rel))
     }
+}
+
+/// Whether `from` and `to` are two spellings of one row's name.
+fn is_respelling(db: &LocalDb, root_id: &str, base: &Path, from: &Path, to: &Path) -> bool {
+    matches!(
+        (row_key(db, root_id, base, from), row_key(db, root_id, base, to)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+/// The rows a rename from `from` to `to` moves, or `None` when it has to be
+/// staged as a removal and a new file instead: the source row's file is still
+/// there under another spelling, or the destination is a second spelling of an
+/// existing name.
+fn movable_rows(
+    db: &LocalDb, root_id: &str, base: &Path, from: &Path, to: &Path,
+) -> Option<(String, String)> {
+    let from_rel = row_key(db, root_id, base, from).ok()?;
+    let to_rel = row_key(db, root_id, base, to).ok()?;
+    if !matches!(surviving_spelling(db, root_id, base, &from_rel, from), Ok(None))
+        || !is_row_file(base, to, &to_rel)
+    {
+        return None;
+    }
+    Some((from_rel, to_rel))
 }
 
 /// Whether staging failed only because the file was removed between the
@@ -266,7 +312,8 @@ pub(super) fn stage_upload(db: &LocalDb, root: &SyncRootEntry, path: &Path) -> R
     if cloud_files::is_dehydrated(path) {
         return Ok(None);
     }
-    let rel  = relative_path(Path::new(&root.local_path), path)?;
+    let base = Path::new(&root.local_path);
+    let rel  = row_key(db, &root.id, base, path)?;
     // Global exclusions: never stage a matching file for upload.
     if IgnoreMatcher::from_patterns(&db.get_ignore_patterns().unwrap_or_default())
         .is_ignored_db_path(&rel, false)
@@ -274,6 +321,9 @@ pub(super) fn stage_upload(db: &LocalDb, root: &SyncRootEntry, path: &Path) -> R
         return Ok(None);
     }
     let meta = path.metadata()?;
+    if !is_row_file(base, path, &rel) {
+        return Ok(None);
+    }
     let size = meta.len() as i64;
     let mtime = meta.modified()
         .unwrap_or(UNIX_EPOCH)
@@ -362,7 +412,8 @@ pub(super) fn stage_dir_created(db: &LocalDb, root: &SyncRootEntry, path: &Path)
     if !root_accepts_local_mutations(root) {
         return Ok(None);
     }
-    let rel = relative_path(Path::new(&root.local_path), path)?;
+    let base = Path::new(&root.local_path);
+    let rel = row_key(db, &root.id, base, path)?;
     // Global exclusions: never stage a matching directory for upload.
     if IgnoreMatcher::from_patterns(&db.get_ignore_patterns().unwrap_or_default())
         .is_ignored_db_path(&rel, true)
@@ -372,7 +423,7 @@ pub(super) fn stage_dir_created(db: &LocalDb, root: &SyncRootEntry, path: &Path)
     let is_empty = std::fs::read_dir(path)
         .map(|mut entries| entries.next().is_none())
         .unwrap_or(false);
-    if !is_empty {
+    if !is_empty || !is_row_file(base, path, &rel) {
         return Ok(None);
     }
     // A directory the pull side just created is already known — staging it
@@ -762,5 +813,46 @@ mod tests {
 
         let rec = db.get_file(&root.id, "/small.txt").unwrap().expect("db row");
         assert_eq!(rec.file_identity, Some(crate::identity::read(&file).unwrap()));
+    }
+
+    #[test]
+    fn a_normalisation_rename_is_not_a_move_or_a_deletion() {
+        let tmp = temp_dir();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = sync_root("root-1", tmp.path());
+        let nfd = tmp.path().join("cafe\u{0301}.dat");
+        let nfc = tmp.path().join("caf\u{00E9}.dat");
+        std::fs::write(&nfd, b"x").unwrap();
+        assert!(stage_upload(&db, &root, &nfd).unwrap().is_some());
+
+        for (from, to) in [(&nfd, &nfc), (&nfc, &nfd)] {
+            std::fs::rename(from, to).unwrap();
+            assert!(is_respelling(&db, &root.id, tmp.path(), from, to));
+            assert_eq!(
+                surviving_spelling(&db, &root.id, tmp.path(), "/caf\u{00E9}.dat", from).unwrap(),
+                Some(to.clone()),
+                "the removal half must not count as a deletion",
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_spelling_is_neither_staged_nor_moved() {
+        let tmp = temp_dir();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = sync_root("root-1", tmp.path());
+        let nfc = tmp.path().join("caf\u{00E9}.dat");
+        let nfd = tmp.path().join("cafe\u{0301}.dat");
+        std::fs::write(&nfc, b"nfc").unwrap();
+        std::fs::write(&nfd, b"decomposed").unwrap();
+
+        assert!(stage_upload(&db, &root, &nfc).unwrap().is_some());
+        assert!(stage_upload(&db, &root, &nfd).unwrap().is_none());
+        assert_eq!(db.get_file(&root.id, "/caf\u{00E9}.dat").unwrap().unwrap().size, 3);
+
+        // Renaming the second spelling away must not move the first one's row.
+        let other = tmp.path().join("other.dat");
+        std::fs::rename(&nfd, &other).unwrap();
+        assert_eq!(movable_rows(&db, &root.id, tmp.path(), &nfd, &other), None);
     }
 }

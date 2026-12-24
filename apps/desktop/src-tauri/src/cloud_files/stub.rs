@@ -33,7 +33,7 @@ pub fn connect(
 /// Bring a placeholder in line with the server's state (no-op — there are no
 /// placeholders here, so the caller always writes the bytes itself).
 pub fn ensure_placeholder(
-    _base_path: &Path,
+    _local_path: &Path,
     _info: &PlaceholderInfo<'_>,
 ) -> Result<PlaceholderOutcome> {
     Ok(PlaceholderOutcome::NeedsFullDownload)

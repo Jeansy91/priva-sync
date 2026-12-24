@@ -55,6 +55,23 @@ pub(crate) fn probe_local(path: &std::path::Path) -> LocalPresence {
     }
 }
 
+/// [`probe_local`] for the row `rel`, wherever its file is spelled on disk
+/// (ADR-0099). A path that cannot be resolved is `Unreadable`, never `Gone`.
+pub(crate) fn probe_row(
+    db:      &crate::db::LocalDb,
+    root_id: &str,
+    base:    &std::path::Path,
+    rel:     &str,
+) -> (std::path::PathBuf, LocalPresence) {
+    match super::paths::resolve_row_path(db, root_id, base, rel) {
+        Ok(path) => {
+            let presence = probe_local(&path);
+            (path, presence)
+        }
+        Err(e) => (base.join(rel.trim_start_matches('/')), LocalPresence::Unreadable(e)),
+    }
+}
+
 /// Modification time as whole seconds since the epoch — the resolution the
 /// `local_files` rows store, so both sides of [`upload_is_settled`] are
 /// comparable.
@@ -405,5 +422,33 @@ mod tests {
         assert_eq!(strategy, UploadStrategy::DeltaThenPlain);
         assert!(strategy.tries_delta());
         assert!(!strategy.falls_back_to_chunked());
+    }
+}
+
+#[cfg(test)]
+mod normalisation_tests {
+    use super::*;
+
+    #[test]
+    fn an_nfd_file_is_present_for_its_nfc_row_not_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        std::fs::create_dir(tmp.path().join("o\u{0308}")).unwrap();
+        std::fs::write(tmp.path().join("o\u{0308}/cafe\u{0301}.txt"), b"x").unwrap();
+
+        let (path, presence) = probe_row(&db, "r", tmp.path(), "/\u{00F6}/caf\u{00E9}.txt");
+
+        assert!(matches!(presence, LocalPresence::Present { size: 1, .. }), "{presence:?}");
+        assert_eq!(path, tmp.path().join("o\u{0308}/cafe\u{0301}.txt"));
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_resolved_is_unreadable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+
+        let (_, presence) = probe_row(&db, "r", tmp.path(), "/caf\u{00E9}\0");
+
+        assert!(matches!(presence, LocalPresence::Unreadable(_)), "{presence:?}");
     }
 }
