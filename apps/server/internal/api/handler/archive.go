@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
 	"privasync/server/internal/api/middleware"
@@ -23,24 +22,40 @@ type archiveEntry struct {
 // der Client das Archiv nicht vollständig herunterladen, nur um es zu zeigen.
 func (h *FileHandler) ListArchive(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
-	rootID, err := uuid.Parse(chi.URLParam(r, "rootID"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrInvalidRootID, "invalid root id")
-		return
-	}
-	root, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
+	root, ok := requireSyncRoot(w, r, h.syncRoots)
+	if !ok {
 		return
 	}
 
-	cleanPath, err := sanitizePath(r.URL.Query().Get("path"))
+	h.writeArchiveListing(w, r, claims.UserID, root.ID, r.URL.Query().Get("path"))
+}
+
+// GET /api/v1/shared-mounts/{shareID}/archive?path=/foo.zip
+// Mount-scoped mirror of ListArchive so a recipient can preview a .zip
+// inside a Shared Mount without direct access to the giver's root. For a
+// file-mount `path` is "/". See ADR-0012.
+func (h *FileHandler) MountArchive(w http.ResponseWriter, r *http.Request) {
+	share := requireMount(w, r, h.shares)
+	if share == nil {
+		return
+	}
+	target, ok := mountSubPath(w, r, share, false)
+	if !ok {
+		return
+	}
+	h.writeArchiveListing(w, r, share.UserID, *share.SyncRootID, target)
+}
+
+// writeArchiveListing answers with the entries of the .zip at rawPath. The
+// caller has already authorised access to rootID, which ownerID owns.
+func (h *FileHandler) writeArchiveListing(w http.ResponseWriter, r *http.Request, ownerID, rootID uuid.UUID, rawPath string) {
+	cleanPath, err := sanitizePath(rawPath)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, ErrInvalidPath, "invalid path")
 		return
 	}
 	if !strings.EqualFold(filepath.Ext(cleanPath), ".zip") {
-		writeError(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_ARCHIVE_FORMAT",
+		writeError(w, http.StatusUnsupportedMediaType, ErrUnsupportedArchiveFormat,
 			"only .zip supported")
 		return
 	}
@@ -52,7 +67,7 @@ func (h *FileHandler) ListArchive(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// archive/zip reads through the file handle's ReaderAt; nothing is buffered.
-	f, err := h.storage.Open(claims.UserID, root.ID.String(), cleanPath)
+	f, err := h.storage.Open(ownerID, rootID.String(), cleanPath)
 	if err != nil {
 		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
 		return
@@ -66,58 +81,7 @@ func (h *FileHandler) ListArchive(w http.ResponseWriter, r *http.Request) {
 
 	reader, err := zip.NewReader(f, st.Size())
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "INVALID_ARCHIVE", "could not read archive")
-		return
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{"entries": zipEntries(reader)})
-}
-
-// GET /api/v1/shared-mounts/{shareID}/archive?path=/foo.zip
-// Mount-scoped mirror of ListArchive so a recipient can preview a .zip
-// inside a Shared Mount without direct access to the giver's root. For a
-// file-mount `path` is "/". See ADR-0012.
-func (h *FileHandler) MountArchive(w http.ResponseWriter, r *http.Request) {
-	share := h.resolveMountForThumb(w, r)
-	if share == nil {
-		return
-	}
-	target, ok := mountSubPath(w, r, share, false)
-	if !ok {
-		return
-	}
-	cleanPath, err := sanitizePath(target)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrInvalidPath, "invalid path")
-		return
-	}
-	if !strings.EqualFold(filepath.Ext(cleanPath), ".zip") {
-		writeError(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_ARCHIVE_FORMAT",
-			"only .zip supported")
-		return
-	}
-
-	dbFile, err := h.files.FindByPath(r.Context(), *share.SyncRootID, cleanPath)
-	if !isLiveFile(dbFile, err) {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
-		return
-	}
-
-	f, err := h.storage.Open(share.UserID, share.SyncRootID.String(), cleanPath)
-	if err != nil {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
-		return
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
-		return
-	}
-
-	reader, err := zip.NewReader(f, st.Size())
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "INVALID_ARCHIVE", "could not read archive")
+		writeError(w, http.StatusBadRequest, ErrInvalidArchive, "could not read archive")
 		return
 	}
 

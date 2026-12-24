@@ -6,6 +6,7 @@
 //! single-shot PUT, chunked uploads, deletes, and the upload-side `with_retry`
 //! invocations. Read-only and paused roots are short-circuited at the top.
 
+use crate::db::SyncStatus;
 use anyhow::Result;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -109,7 +110,7 @@ impl SyncEngine {
             }
 
             // Before any path lookup: a delete needs none.
-            if file.sync_status == "pending_delete" {
+            if file.sync_status == SyncStatus::PendingDelete {
                 to_upload.push(file.clone());
                 continue;
             }
@@ -449,7 +450,7 @@ impl SyncEngine {
                 // few persistently-failing files occupy every concurrency
                 // slot for the whole backoff window and starve the rest of
                 // the queue.
-                let (local_path, presence) = if file.sync_status == "pending_delete" {
+                let (local_path, presence) = if file.sync_status == SyncStatus::PendingDelete {
                     (std::path::PathBuf::new(), LocalPresence::Gone)
                 } else {
                     probe_row(&db, &root_id, Path::new(&root_local), &file.path)

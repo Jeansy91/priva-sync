@@ -126,9 +126,9 @@ func TestParseTrashTimestamp_InvertsTrashTimestamp(t *testing.T) {
 	now := time.Date(2026, 4, 17, 18, 22, 3, 0, time.UTC)
 	encoded := trashTimestamp(now)
 
-	got, err := parseTrashTimestamp(encoded)
+	got, err := ParseTrashTimestamp(encoded)
 	if err != nil {
-		t.Fatalf("parseTrashTimestamp(%q): %v", encoded, err)
+		t.Fatalf("ParseTrashTimestamp(%q): %v", encoded, err)
 	}
 	if !got.Equal(now) {
 		t.Fatalf("parseTrashTimestamp round-trip = %v, want %v", got, now)
@@ -136,7 +136,7 @@ func TestParseTrashTimestamp_InvertsTrashTimestamp(t *testing.T) {
 }
 
 func TestParseTrashTimestamp_InvalidInputRejected(t *testing.T) {
-	if _, err := parseTrashTimestamp("not-a-timestamp"); err == nil {
+	if _, err := ParseTrashTimestamp("not-a-timestamp"); err == nil {
 		t.Fatal("parseTrashTimestamp: want error for malformed input")
 	}
 }

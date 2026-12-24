@@ -8,6 +8,7 @@ import { useTranslation } from '@privasync/i18n'
 import { apiClient } from '../../store/auth'
 import type { AdminUser, AuditEvent, AuditLogListParams } from '@privasync/api-client'
 import { PageHeader } from '../../components/PageHeader'
+import { localeTag as toLocaleTag } from '../../lib/format'
 
 const PAGE_SIZE = 100
 
@@ -68,7 +69,7 @@ function toParams(f: Filters): AuditLogListParams {
 
 export default function AuditLogPage() {
   const { t, i18n } = useTranslation()
-  const localeTag = i18n.language === 'de' ? 'de-DE' : 'en-US'
+  const localeTag = toLocaleTag(i18n.language)
   const { scrolled, onScroll } = useScrolled()
   const [events, setEvents]   = useState<AuditEvent[]>([])
   const [users, setUsers]     = useState<AdminUser[]>([])

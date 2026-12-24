@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import type { FileSource } from '../pages/files/fileSource'
+import type { FileSource } from '../lib/fileSource'
 
 export type AudioTrack = { path: string; name: string }
 

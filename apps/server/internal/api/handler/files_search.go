@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
 	"privasync/server/internal/api/middleware"
@@ -215,16 +214,11 @@ func (h *FileHandler) SearchFilesGlobal(w http.ResponseWriter, r *http.Request) 
 // GET /api/v1/sync-roots/{rootID}/files/search?q=...&path=...&limit=...&cursor=...
 // Server-side trigram search under one sync root. See ADR-0008.
 func (h *FileHandler) SearchFiles(w http.ResponseWriter, r *http.Request) {
-	claims := middleware.ClaimsFromContext(r.Context())
-	rootID, err := uuid.Parse(chi.URLParam(r, "rootID"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrInvalidRootID, "invalid root id")
+	root, ok := requireSyncRoot(w, r, h.syncRoots)
+	if !ok {
 		return
 	}
-	if _, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID); err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
-		return
-	}
+	rootID := root.ID
 
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if q == "" {
@@ -236,7 +230,7 @@ func (h *FileHandler) SearchFiles(w http.ResponseWriter, r *http.Request) {
 	if prefix == "" {
 		prefix = "/"
 	}
-	prefix, err = sanitizePath(prefix)
+	prefix, err := sanitizePath(prefix)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, ErrInvalidPath, "invalid path")
 		return

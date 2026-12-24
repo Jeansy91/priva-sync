@@ -4,6 +4,7 @@
 //! Anything that turns server-side state into local-disk state lives here:
 //! downloads, deletions, conflict copies, and the failure-retry sweep.
 
+use crate::db::SyncStatus;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 use anyhow::Result;
@@ -533,7 +534,7 @@ impl SyncEngine {
         // so a server-side delete can clean up.
         if !entry.is_deleted {
             if let Ok(Some(f)) = self.db.get_file(&root.id, &entry.path) {
-                if f.sync_status == "conflict" {
+                if f.sync_status == SyncStatus::Conflict {
                     return Ok(());
                 }
             }
@@ -675,7 +676,7 @@ impl SyncEngine {
                     let _ = self.db.upsert_file(
                         &root.id, &entry.path,
                         size, mtime, hash,
-                        "synced", Some(hash),
+                        SyncStatus::Synced, Some(hash),
                     );
                 }
                 Ok(())
@@ -834,7 +835,7 @@ impl SyncEngine {
         self.db.upsert_file(
             &root.id, server_path,
             size, mtime, &hash,
-            "synced", Some(&hash),
+            SyncStatus::Synced, Some(&hash),
         )?;
 
         self.record_transfer(TransferOp::Downloaded, server_path, &root.name);
@@ -866,7 +867,7 @@ impl SyncEngine {
                 self.db.upsert_file(
                     &root.id, &server_entry.path,
                     size, mtime, hash,
-                    "synced", Some(hash),
+                    SyncStatus::Synced, Some(hash),
                 )?;
                 self.record_transfer(TransferOp::Downloaded, &server_entry.path, &root.name);
                 Ok(())
@@ -921,7 +922,7 @@ fn vet_rename(
     let row = db.get_file(&root.id, &old).ok().flatten()?;
     // `pending_incoming_delete` is the staged near side of a rename that the
     // tombstone arrived for first; `rename_file` clears it again.
-    if !matches!(row.sync_status.as_str(), "synced" | "pending_incoming_delete") {
+    if !matches!(row.sync_status, SyncStatus::Synced | SyncStatus::PendingIncomingDelete) {
         return None;
     }
     if matcher.is_ignored_db_path(&old, row.is_dir) || matcher.is_ignored_db_path(&new, row.is_dir) {
@@ -952,6 +953,7 @@ fn next_pagination_step(cursor: i64, page: &crate::api::ChangesPage) -> (i64, bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::sync_root;
     use crate::api::{ChangesPage, PrefixMoveEvent, ServerFileEntry};
 
     fn move_event(seq: i64) -> PrefixMoveEvent {
@@ -977,14 +979,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
         let root = SyncRootEntry {
-            id:             "r1".to_string(),
             name:           "n".to_string(),
-            local_path:     tmp.path().join("root").to_string_lossy().into_owned(),
             server_root_id: "srv".to_string(),
-            download_mode:  "on_demand".to_string(),
-            read_only:      false,
-            paused:         false,
-            kind:           crate::db::ROOT_KIND_OWNED.to_string(),
+            ..sync_root("r1", tmp.path().join("root"))
         };
         (tmp, db, root)
     }
@@ -994,11 +991,11 @@ mod tests {
     #[test]
     fn vet_rename_only_allows_tracked_synced_non_ignored_paths() {
         let (_tmp, db, root) = rename_fixture();
-        db.upsert_file("r1", "/tracked.txt", 1, 1, b"h", "synced", Some(b"h")).unwrap();
-        db.upsert_file("r1", "/queued.txt", 1, 1, b"h", "pending", None).unwrap();
-        db.upsert_file("r1", "/secret.bak", 1, 1, b"h", "synced", Some(b"h")).unwrap();
-        db.upsert_dir("r1", "/dir", "synced").unwrap();
-        db.upsert_dir("r1", "/secrets", "synced").unwrap();
+        db.upsert_file("r1", "/tracked.txt", 1, 1, b"h", SyncStatus::Synced, Some(b"h")).unwrap();
+        db.upsert_file("r1", "/queued.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
+        db.upsert_file("r1", "/secret.bak", 1, 1, b"h", SyncStatus::Synced, Some(b"h")).unwrap();
+        db.upsert_dir("r1", "/dir", SyncStatus::Synced).unwrap();
+        db.upsert_dir("r1", "/secrets", SyncStatus::Synced).unwrap();
         let matcher = IgnoreMatcher::from_patterns("*.bak\nsecrets/\n");
         let vet = |old: &str, new: &str| vet_rename(&db, &root, &matcher, old, new, false);
 
@@ -1029,7 +1026,7 @@ mod tests {
         std::fs::create_dir_all(base.join("dir/sub")).unwrap();
         std::fs::write(base.join("dir/sub/keep.txt"), b"k").unwrap();
         std::fs::write(base.join("new.txt"), b"not uploaded yet").unwrap();
-        db.upsert_file("r1", "/tracked.txt", 1, 1, b"h", "synced", Some(b"h")).unwrap();
+        db.upsert_file("r1", "/tracked.txt", 1, 1, b"h", SyncStatus::Synced, Some(b"h")).unwrap();
 
         for p in ["/", "", "//", "//new.txt", "/new.txt/", "/new.txt", "/dir", "/dir/sub"] {
             assert!(!stage_tombstone(&db, "r1", p).unwrap(), "{p:?} has no row");
@@ -1039,7 +1036,7 @@ mod tests {
         assert!(base.exists());
 
         assert!(stage_tombstone(&db, "r1", "/tracked.txt").unwrap(), "tracked rows are still staged");
-        assert_eq!(db.get_file("r1", "/tracked.txt").unwrap().unwrap().sync_status, "pending_incoming_delete");
+        assert_eq!(db.get_file("r1", "/tracked.txt").unwrap().unwrap().sync_status, SyncStatus::PendingIncomingDelete);
         drop(tmp);
     }
 

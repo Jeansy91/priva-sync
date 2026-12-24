@@ -185,19 +185,7 @@ fn is_temp_file(event: &FileEvent) -> bool {
 mod tests {
     use super::*;
     use notify::event::{CreateKind, Flag};
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new() -> Self {
-            let p = std::env::temp_dir()
-                .join(format!("priva-sync-watcher-test-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
-    }
+    use crate::test_support::temp_dir;
 
     // The gap this closes (ADR-0037): a Create event for a directory used to
     // be filtered out entirely (`.filter(|p| p.is_file())`), so an empty
@@ -206,8 +194,8 @@ mod tests {
     // once that walk runs only rarely (ADR-0037 trigger-gating).
     #[test]
     fn create_event_for_a_directory_becomes_dir_created() {
-        let tmp = TempDir::new();
-        let dir = tmp.0.join("sub");
+        let tmp = temp_dir();
+        let dir = tmp.path().join("sub");
         std::fs::create_dir_all(&dir).unwrap();
 
         let event = Event::new(EventKind::Create(CreateKind::Folder)).add_path(dir.clone());
@@ -217,8 +205,8 @@ mod tests {
 
     #[test]
     fn create_event_for_a_file_stays_modified() {
-        let tmp = TempDir::new();
-        let file = tmp.0.join("a.txt");
+        let tmp = temp_dir();
+        let file = tmp.path().join("a.txt");
         std::fs::write(&file, b"x").unwrap();
 
         let event = Event::new(EventKind::Create(CreateKind::File)).add_path(file.clone());
@@ -249,11 +237,11 @@ mod tests {
     #[tokio::test]
     async fn a_burst_of_new_files_is_reported_completely_or_as_a_rescan() {
         const FILES: usize = 4000;
-        let tmp = TempDir::new();
-        let mut rx = start_watcher(vec![tmp.0.clone()]).expect("watcher must start");
+        let tmp = temp_dir();
+        let mut rx = start_watcher(vec![tmp.path().to_path_buf()]).expect("watcher must start");
 
         for i in 0..FILES {
-            std::fs::write(tmp.0.join(format!("f{i:05}")), b"x").unwrap();
+            std::fs::write(tmp.path().join(format!("f{i:05}")), b"x").unwrap();
         }
 
         // Compared by file name: macOS reports the temp dir under its
@@ -284,8 +272,8 @@ mod tests {
     /// rather than guessed at.
     #[test]
     fn create_event_for_a_path_gone_before_stat_is_dropped() {
-        let tmp = TempDir::new();
-        let gone = tmp.0.join("never-existed.txt");
+        let tmp = temp_dir();
+        let gone = tmp.path().join("never-existed.txt");
 
         let event = Event::new(EventKind::Create(CreateKind::File)).add_path(gone);
 
@@ -299,8 +287,8 @@ mod tests {
     /// file copied in stayed staged at the zero bytes its create event saw.
     #[test]
     fn windows_shaped_modify_any_is_treated_as_a_content_change() {
-        let tmp  = TempDir::new();
-        let file = tmp.0.join("a.txt");
+        let tmp  = temp_dir();
+        let file = tmp.path().join("a.txt");
         std::fs::write(&file, b"x").unwrap();
 
         let event = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(file.clone());
@@ -313,8 +301,8 @@ mod tests {
     /// fast path is what keeps it from costing a hash.
     #[test]
     fn modify_any_for_a_path_that_is_not_a_file_is_dropped() {
-        let tmp = TempDir::new();
-        let dir = tmp.0.join("sub");
+        let tmp = temp_dir();
+        let dir = tmp.path().join("sub");
         std::fs::create_dir_all(&dir).unwrap();
 
         let event = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(dir);
@@ -328,8 +316,8 @@ mod tests {
     /// and the new one was invisible until the next full walk.
     #[test]
     fn rename_to_event_for_a_directory_becomes_dir_created() {
-        let tmp = TempDir::new();
-        let dir = tmp.0.join("renamed-sub");
+        let tmp = temp_dir();
+        let dir = tmp.path().join("renamed-sub");
         std::fs::create_dir_all(&dir).unwrap();
 
         let event = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To))).add_path(dir.clone());
@@ -339,8 +327,8 @@ mod tests {
 
     #[test]
     fn rename_to_event_for_a_file_stays_modified() {
-        let tmp = TempDir::new();
-        let file = tmp.0.join("renamed.txt");
+        let tmp = temp_dir();
+        let file = tmp.path().join("renamed.txt");
         std::fs::write(&file, b"x").unwrap();
 
         let event = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To))).add_path(file.clone());
@@ -359,10 +347,10 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     #[tokio::test]
     async fn a_real_file_rename_on_this_host_arrives_as_two_unpaired_events() {
-        let tmp  = TempDir::new();
-        let from = tmp.0.join("a.txt");
+        let tmp  = temp_dir();
+        let from = tmp.path().join("a.txt");
 
-        let mut rx = start_watcher(vec![tmp.0.clone()]).expect("watcher must start");
+        let mut rx = start_watcher(vec![tmp.path().to_path_buf()]).expect("watcher must start");
         let timeout = std::time::Duration::from_secs(10);
 
         // The write happens after the watcher is attached, so it raises its
@@ -372,7 +360,7 @@ mod tests {
         let setup_seen = recv_until(&mut rx, timeout, |ev| matches!(ev, FileEvent::Modified(p) if p == &from)).await;
         assert!(setup_seen.is_some(), "sanity check: the watcher must see the setup write at all");
 
-        let to = tmp.0.join("b.txt");
+        let to = tmp.path().join("b.txt");
         std::fs::rename(&from, &to).unwrap();
 
         // On inotify (Linux) this host would instead report one paired
@@ -394,17 +382,17 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     #[tokio::test]
     async fn a_real_directory_rename_on_this_host_arrives_as_two_unpaired_events() {
-        let tmp  = TempDir::new();
-        let from = tmp.0.join("old-sub");
+        let tmp  = temp_dir();
+        let from = tmp.path().join("old-sub");
 
-        let mut rx = start_watcher(vec![tmp.0.clone()]).expect("watcher must start");
+        let mut rx = start_watcher(vec![tmp.path().to_path_buf()]).expect("watcher must start");
         let timeout = std::time::Duration::from_secs(10);
 
         std::fs::create_dir_all(&from).unwrap();
         let setup_seen = recv_until(&mut rx, timeout, |ev| matches!(ev, FileEvent::DirCreated(p) if p == &from)).await;
         assert!(setup_seen.is_some(), "sanity check: the watcher must see the setup mkdir at all");
 
-        let to = tmp.0.join("new-sub");
+        let to = tmp.path().join("new-sub");
         std::fs::rename(&from, &to).unwrap();
 
         let deleted  = recv_until(&mut rx, timeout, |ev| matches!(ev, FileEvent::Deleted(p) if p == &from)).await;

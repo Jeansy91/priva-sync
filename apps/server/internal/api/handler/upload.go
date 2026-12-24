@@ -92,15 +92,11 @@ func NewUploadHandler(
 //	"mtime": "RFC3339", "if_match": 7 }
 func (h *UploadHandler) InitUpload(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
-	rootID, err := uuid.Parse(chi.URLParam(r, "rootID"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrInvalidRootID, "invalid root id")
+	root, ok := requireSyncRoot(w, r, h.syncRoots)
+	if !ok {
 		return
 	}
-	if _, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID); err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
-		return
-	}
+	rootID := root.ID
 
 	var req struct {
 		Path        string `json:"path"`
@@ -494,16 +490,12 @@ func (h *UploadHandler) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 // ifMatchOverride parses the If-Match header, if any. It reports false once it
 // has answered the request itself.
 func ifMatchOverride(w http.ResponseWriter, r *http.Request) (*int64, bool) {
-	hdr := r.Header.Get("If-Match")
-	if hdr == "" || hdr == "*" {
-		return nil, true
-	}
-	v, err := strconv.ParseInt(hdr, 10, 64)
+	v, err := ifMatchVersion(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, ErrUploadFields, "invalid If-Match header")
 		return nil, false
 	}
-	return &v, true
+	return v, true
 }
 
 // writeSessionState answers a complete from the session row: 202 while the

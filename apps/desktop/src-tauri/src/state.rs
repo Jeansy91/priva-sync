@@ -30,7 +30,7 @@ pub async fn get_sync_status(
     api: tauri::State<'_, Arc<RwLock<ApiClient>>>,
 ) -> Result<SyncStatus, String> {
     let all       = db.list_pending_all().map_err(|e| e.to_string())?;
-    let conflicts = all.iter().filter(|f| f.sync_status == "conflict").count();
+    let conflicts = all.iter().filter(|f| f.sync_status == crate::db::SyncStatus::Conflict).count();
 
     // Frontend boots before the sync engine has emitted the first
     // sync_status_changed event, so make sure the initial poll already
@@ -57,7 +57,7 @@ pub async fn get_conflicts(
     db: tauri::State<'_, Arc<LocalDb>>,
 ) -> Result<Vec<crate::db::LocalFile>, String> {
     let all = db.list_pending_all().map_err(|e| e.to_string())?;
-    Ok(all.into_iter().filter(|f| f.sync_status == "conflict").collect())
+    Ok(all.into_iter().filter(|f| f.sync_status == crate::db::SyncStatus::Conflict).collect())
 }
 
 #[derive(Serialize)]
@@ -712,7 +712,7 @@ fn republish_tray_status(app: &AppHandle, db: &LocalDb) {
     let last_status = db.config_get("tray_last_status")
         .ok().flatten().unwrap_or_else(|| "idle".to_string());
     let all = db.list_pending_all().unwrap_or_default();
-    let conflict_count = all.iter().filter(|f| f.sync_status == "conflict").count();
+    let conflict_count = all.iter().filter(|f| f.sync_status == crate::db::SyncStatus::Conflict).count();
     let pending_count  = all.len();
     let _ = app.emit("sync_status_changed", serde_json::json!({
         "pending_count":  pending_count,

@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import type { SharedMount } from '@privasync/api-client'
 import { nextMountSelection, mountFileRowPath, buildMountSelection } from './filesPagePrefs'
-import type { DetailSelection } from './FileDetailPanel'
+import type { DetailSelection } from './types'
 
 function mount(over: Partial<SharedMount> = {}): SharedMount {
   return {

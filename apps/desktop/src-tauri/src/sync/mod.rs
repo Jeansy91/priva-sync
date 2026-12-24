@@ -1,3 +1,4 @@
+use crate::db::SyncStatus;
 use anyhow::Result;
 use std::path::Path;
 use std::sync::Arc;
@@ -377,8 +378,8 @@ impl SyncEngine {
                     LocalChange::Modified
                 })
             }
-            None => Ok(match f.sync_status.as_str() {
-                "pending_delete" => LocalChange::Deleted,
+            None => Ok(match f.sync_status {
+                SyncStatus::PendingDelete => LocalChange::Deleted,
                 _ => LocalChange::None,
             }),
         }
@@ -401,7 +402,7 @@ pub(crate) fn apply_server_dir_entry(
 
     std::fs::create_dir_all(&local_path)?;
 
-    db.upsert_dir(&root.id, &entry.path, "synced")?;
+    db.upsert_dir(&root.id, &entry.path, SyncStatus::Synced)?;
     Ok(())
 }
 
@@ -449,7 +450,7 @@ pub(crate) fn adopt_server_files(
         // every byte to re-derive it — the whole root, on every restart.
         let known = db.get_file(&root.id, &entry.path)?;
         if known.is_some_and(|f| {
-            f.sync_status == "synced" && Some(f.server_version) == entry.server_version
+            f.sync_status == SyncStatus::Synced && Some(f.server_version) == entry.server_version
         }) {
             continue;
         }
@@ -522,42 +523,12 @@ pub fn hash_file(path: &Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{LocalDb, SyncRootEntry};
+    use crate::db::LocalDb;
     // This module's own tests are about adopt_server_files, but one checks
     // its interaction with the walk (an adopted file must not get re-staged
     // as pending) -- reconcile_local_inner now lives in walk.rs.
     use super::walk::reconcile_local_inner;
-    use std::path::PathBuf;
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new() -> Self {
-            let p = std::env::temp_dir().join(format!("priva-sync-test-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn test_root(id: &str, local_path: &Path) -> SyncRootEntry {
-        SyncRootEntry {
-            id: id.to_string(),
-            name: "test".to_string(),
-            local_path: local_path.to_string_lossy().to_string(),
-            server_root_id: "srv-1".to_string(),
-            download_mode: "on_demand".to_string(),
-            read_only: false,
-            paused: false,
-            kind: crate::db::ROOT_KIND_OWNED.to_string(),
-        }
-    }
+    use crate::test_support::{sync_root, temp_dir};
 
     /// A blocked_remote_quota row (ADR-0011) must be picked up by
     /// list_pending_batch once its fixed retry-window has passed, exactly
@@ -565,10 +536,10 @@ mod tests {
     /// upload.
     #[test]
     fn blocked_remote_quota_row_is_retried_when_due() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
 
-        db.upsert_file("m1", "/a.txt", 5, 0, &[1, 2, 3], "pending", None)
+        db.upsert_file("m1", "/a.txt", 5, 0, &[1, 2, 3], SyncStatus::Pending, None)
             .unwrap();
         let past = chrono::Utc::now().timestamp() - 10;
         db.set_blocked_remote_quota("m1", "/a.txt", past).unwrap();
@@ -580,7 +551,7 @@ mod tests {
         );
 
         // A not-yet-due block must stay out of the pending set.
-        db.upsert_file("m1", "/b.txt", 5, 0, &[4, 5, 6], "pending", None)
+        db.upsert_file("m1", "/b.txt", 5, 0, &[4, 5, 6], SyncStatus::Pending, None)
             .unwrap();
         let future = chrono::Utc::now().timestamp() + 3600;
         db.set_blocked_remote_quota("m1", "/b.txt", future).unwrap();
@@ -597,7 +568,7 @@ mod tests {
     /// migration-11 column + from_row mapping.
     #[test]
     fn mount_kind_round_trips_through_db() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db_path = tmp.path().join("db.sqlite");
         let db = LocalDb::open(&db_path).unwrap();
 
@@ -645,7 +616,7 @@ mod tests {
         use super::predicates::mount_read_only_changes;
         use std::collections::HashMap;
 
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
 
         // A writable mount and a read-only mount, both activated.
@@ -705,7 +676,7 @@ mod tests {
     /// Verzeichnis fehl und der Fehler wurde stillgeschluckt.
     #[test]
     fn remove_local_entry_removes_directory() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let dir = tmp.path().join("victim");
         std::fs::create_dir_all(&dir).unwrap();
         assert!(dir.is_dir());
@@ -739,13 +710,13 @@ mod tests {
     /// is_dir row.
     #[test]
     fn applying_server_dir_entry_creates_local_directory_and_marks_synced() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db_path = tmp.path().join("db.sqlite");
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(&root_path).unwrap();
 
         let db = LocalDb::open(&db_path).unwrap();
-        let root = test_root("root-2", &root_path);
+        let root = sync_root("root-2", &root_path);
         db.upsert_sync_root(
             &root.id,
             &root.name,
@@ -783,7 +754,7 @@ mod tests {
             .unwrap()
             .expect("DB sollte Eintrag haben");
         assert!(rec.is_dir, "is_dir muss true sein");
-        assert_eq!(rec.sync_status, "synced");
+        assert_eq!(rec.sync_status, SyncStatus::Synced);
     }
 
     /// Re-adding a root over pre-existing local files must NOT blind-upload
@@ -794,14 +765,14 @@ mod tests {
     /// a synced row carrying the server_version, so the upload pass skips it.
     #[test]
     fn adopt_marks_matching_local_file_synced_with_server_version() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db_path = tmp.path().join("db.sqlite");
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(&root_path).unwrap();
         std::fs::write(root_path.join("a.txt"), b"hello").unwrap();
 
         let db = LocalDb::open(&db_path).unwrap();
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
 
         let server_hash = hex::encode(hash_file(&root_path.join("a.txt")).unwrap());
         let entries = vec![crate::api::ServerFileEntry {
@@ -822,7 +793,7 @@ mod tests {
 
         let rec = db.get_file(&root.id, "/a.txt").unwrap().expect("db row");
         assert_eq!(
-            rec.sync_status, "synced",
+            rec.sync_status, SyncStatus::Synced,
             "adopted file must be synced, not pending"
         );
         assert_eq!(
@@ -834,7 +805,7 @@ mod tests {
         reconcile_local_inner(&db, &root).unwrap();
         let rec2 = db.get_file(&root.id, "/a.txt").unwrap().unwrap();
         assert_eq!(
-            rec2.sync_status, "synced",
+            rec2.sync_status, SyncStatus::Synced,
             "reconcile must not re-stage an adopted file as pending"
         );
     }
@@ -845,7 +816,7 @@ mod tests {
     /// server file missing on disk is likewise skipped (it gets downloaded).
     #[test]
     fn adopt_skips_divergent_and_missing_files() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db_path = tmp.path().join("db.sqlite");
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(&root_path).unwrap();
@@ -853,7 +824,7 @@ mod tests {
         // gone.txt exists only on the server — no local file.
 
         let db = LocalDb::open(&db_path).unwrap();
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
 
         let entries = vec![
             crate::api::ServerFileEntry {
@@ -900,13 +871,13 @@ mod tests {
     ///.
     #[test]
     fn adopt_skips_files_an_earlier_run_already_adopted() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(&root_path).unwrap();
         std::fs::write(root_path.join("a.txt"), b"hello").unwrap();
 
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
         let entry = |version: i64| crate::api::ServerFileEntry {
             id: "f-1".to_string(),
             path: "/a.txt".to_string(),
@@ -947,7 +918,7 @@ mod tests {
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(&root_path).unwrap();
         std::fs::write(root_path.join("cafe\u{0301}.txt"), b"x").unwrap();
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
         let entry = |path: &str| crate::api::ServerFileEntry {
             id:             "f1".to_string(),
             path:           path.to_string(),

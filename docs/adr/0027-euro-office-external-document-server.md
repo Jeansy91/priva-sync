@@ -67,7 +67,7 @@ Slice) liefert den ersten, read-only Slice.
    Phase ohnehin nie schreibt.
 
 7. **Web-seitig ein weiterer Fall in der bestehenden Preview-Auswahl**
-   (`previewKindFor`, `apps/web/src/pages/files/previewKind.ts`), kein
+   (`previewKindFor`, `apps/web/src/pages/files/preview/previewKind.ts`), kein
    eigener Dateibrowser-Modus. DOCX/XLSX/PPTX bekommen den neuen
    `PreviewKind = 'office'`; ein neuer `OfficeViewerDialog` lädt die
    signierte Config und instanziiert den Document-Server über dessen

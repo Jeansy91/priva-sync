@@ -464,7 +464,7 @@ func TestRecover_EmptyDirectoryRestored(t *testing.T) {
 //
 // Exercises the path RecoverFiles takes for a file sitting under the root's
 // .trash subtree: hashFile (content hash recomputed from disk), the
-// deleted-at timestamp round-trip through parseTrashTimestamp, and the
+// deleted-at timestamp round-trip through storage.ParseTrashTimestamp, and the
 // recoverTrash insert itself. None of the other recovery tests put a real
 // file on disk, so this is the only coverage for that branch.
 func TestRecover_TrashedFileRestored(t *testing.T) {

@@ -6,9 +6,12 @@ use tracing::info;
 mod config;
 pub use config::DEFAULT_IGNORE_PATTERNS;
 mod chunked_uploads;
+pub(crate) use chunked_uploads::ChunkedSessionMetadata;
 mod failed_changes;
 mod files;
 mod sync_roots;
+mod sync_status;
+pub use sync_status::SyncStatus;
 
 /// Local SQLite database holding the desktop client's sync state.
 pub struct LocalDb {
@@ -345,7 +348,7 @@ pub struct LocalFile {
     pub size: i64,
     pub mtime: i64,
     pub content_hash: Vec<u8>,
-    pub sync_status: String, // synced | pending | pending_delete | pending_incoming_delete | pending_failed | conflict | disappeared | blocked_remote_quota | in_use
+    pub sync_status: SyncStatus,
     pub server_hash: Option<Vec<u8>>,
     /// Last server_version acknowledged after a successful upload.
     /// -1 means we have never successfully uploaded this file.
@@ -400,9 +403,20 @@ fn default_root_kind() -> String {
     ROOT_KIND_OWNED.to_string()
 }
 
+/// The `local_files` columns every reader of a [`LocalFile`] selects.
+/// `from_row` reads them by position, so order matters.
+const LOCAL_FILE_COLUMNS: &str = "sync_root_id, path, size, mtime, content_hash, sync_status, \
+     server_hash, server_version, attempt_count, last_error, next_retry_at, is_dir, \
+     file_identity, disappeared_seen";
+
+/// [`LOCAL_FILE_COLUMNS`] qualified with the `lf` alias, for joins.
+const LOCAL_FILE_COLUMNS_LF: &str = "lf.sync_root_id, lf.path, lf.size, lf.mtime, \
+     lf.content_hash, lf.sync_status, lf.server_hash, lf.server_version, lf.attempt_count, \
+     lf.last_error, lf.next_retry_at, lf.is_dir, lf.file_identity, lf.disappeared_seen";
+
 impl LocalFile {
-    /// Build a `LocalFile` from a row produced by the canonical 12-column SELECT
-    /// used by every `list_*` / `get_*` reader in this module.
+    /// Build a `LocalFile` from a row selected with [`LOCAL_FILE_COLUMNS`] (or
+    /// its `lf.` variant).
     /// Required columns propagate errors via `?`; optional columns (with
     /// historical defaults) fall back gracefully.
     pub(super) fn from_row(row: &Row) -> rusqlite::Result<Self> {
@@ -452,6 +466,13 @@ impl SyncRootEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aliased_column_list_matches_the_plain_one() {
+        let plain: Vec<String> = LOCAL_FILE_COLUMNS.split(',').map(|c| format!("lf.{}", c.trim())).collect();
+        let aliased: Vec<&str> = LOCAL_FILE_COLUMNS_LF.split(',').map(str::trim).collect();
+        assert_eq!(aliased, plain);
+    }
 
     #[test]
     fn open_on_fresh_path_applies_every_migration() {

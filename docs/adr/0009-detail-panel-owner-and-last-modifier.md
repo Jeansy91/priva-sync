@@ -10,7 +10,7 @@ Trigger, auf den diese ADR gewartet hat.)
 ## Kontext
 
 In der Detailansicht des Files-Browsers
-([`FileDetailPanel`](../../apps/web/src/pages/files/FileDetailPanel.tsx))
+([`FileDetailPanel`](../../apps/web/src/pages/files/list/FileDetailPanel.tsx))
 sieht man Name, Größe, Pfad, Mtime, Mime — aber **nicht**, wem die Daten
 gehören oder wer sie zuletzt angefasst hat.
 

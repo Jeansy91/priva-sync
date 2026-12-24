@@ -9,6 +9,7 @@ import { useScrolled } from '../hooks/useScrolled'
 import { TitleWrap } from '../components/TitleWrap'
 import ConflictResolveDialog, { type ConflictResolveTarget } from '../components/ConflictResolveDialog'
 import { PageHeader } from '../components/PageHeader'
+import { localeTag as toLocaleTag } from '../lib/format'
 
 interface ConflictWithRoot extends Conflict {
   rootName: string
@@ -28,7 +29,7 @@ function formatDate(iso: string, locale: string): string {
 
 export default function ConflictsPage() {
   const { t, i18n } = useTranslation()
-  const localeTag = i18n.language === 'de' ? 'de-DE' : 'en-US'
+  const localeTag = toLocaleTag(i18n.language)
   const { scrolled, onScroll } = useScrolled()
   const [syncRoots, setSyncRoots] = useState<SyncRoot[]>([])
   const [conflicts, setConflicts] = useState<ConflictWithRoot[]>([])

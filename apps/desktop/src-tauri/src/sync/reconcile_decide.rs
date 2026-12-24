@@ -17,6 +17,7 @@
 //! unconditionally, including for entries that get skipped before a local
 //! hash is ever attempted in the original code.
 
+use crate::db::SyncStatus;
 use crate::api::ServerFileEntry;
 use super::LocalChange;
 
@@ -116,7 +117,7 @@ pub(crate) fn is_own_echo(
     size: i64,
     mtime: i64,
 ) -> bool {
-    if entry.is_deleted || entry.is_dir || row.is_dir || row.sync_status != "synced" {
+    if entry.is_deleted || entry.is_dir || row.is_dir || row.sync_status != SyncStatus::Synced {
         return false;
     }
     let (Some(entry_version), Some(entry_hash), Some(row_hash)) =
@@ -141,7 +142,7 @@ mod tests {
             size: 3,
             mtime: 10,
             content_hash: vec![1],
-            sync_status: "synced".into(),
+            sync_status: SyncStatus::Synced,
             server_hash: Some(vec![0xab, 0xc0]),
             server_version: 1,
             attempt_count: 0,
@@ -179,7 +180,7 @@ mod tests {
     #[test]
     fn echo_is_never_assumed_for_unsettled_rows_or_tombstones() {
         let mut row = synced_row();
-        row.sync_status = "pending".into();
+        row.sync_status = SyncStatus::Pending;
         assert!(!is_own_echo(&row, &echo_entry(), 3, 10));
         let mut e = echo_entry();
         e.is_deleted = true;

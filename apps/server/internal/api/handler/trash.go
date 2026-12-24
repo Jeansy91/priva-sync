@@ -23,16 +23,11 @@ import (
 
 // GET /api/v1/sync-roots/{rootID}/trash
 func (h *FileHandler) ListTrash(w http.ResponseWriter, r *http.Request) {
-	claims := middleware.ClaimsFromContext(r.Context())
-	rootID, err := uuid.Parse(chi.URLParam(r, "rootID"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrInvalidRootID, "invalid root id")
+	root, ok := requireSyncRoot(w, r, h.syncRoots)
+	if !ok {
 		return
 	}
-	if _, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID); err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
-		return
-	}
+	rootID := root.ID
 
 	files, err := h.trash.ListTrash(r.Context(), rootID)
 	if err != nil {

@@ -13,28 +13,10 @@
 //! upload, which both bounds the plan's memory and avoids a pointless delta.
 //! [`compute_plan`] is the in-memory convenience wrapper over the same core.
 
+use crate::api::delta::{BlockSignature, DeltaOp};
+
 /// Fixed delta block size, mirrors the server (ADR-0002: 1 MiB).
 pub const BLOCK_SIZE: usize = 1 << 20;
-
-/// One block signature of the server's current file, as returned by
-/// `GET …/files/delta`. `strong` holds the 32-byte BLAKE3 digest (the wire form
-/// base64-decodes into these bytes); `weak` is the rsync rolling checksum.
-#[derive(Debug, Clone)]
-pub struct BlockSignature {
-    pub offset: i64,
-    pub size:   i64,
-    pub weak:   u32,
-    pub strong: Vec<u8>,
-}
-
-/// One reconstruction instruction. `Copy` reuses a byte range of the server's
-/// old file; `Data` carries literal bytes the client must transmit. An ordered
-/// slice of these rebuilds the new file (mirrors the server's `delta.Op`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DeltaOp {
-    Copy { offset: i64, length: i64 },
-    Data(Vec<u8>),
-}
 
 /// rsync rolling-checksum modulus (2^16), identical to the server's.
 const WEAK_MODULUS: u32 = 1 << 16;

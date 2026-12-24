@@ -3,7 +3,7 @@ import { renderHook, waitFor } from '@testing-library/react'
 import type { SharedMount, FileEntry } from '@privasync/api-client'
 import { apiClient } from '../../../store/auth'
 import { useMountStats } from './useMountStats'
-import type { DetailSelection } from '../FileDetailPanel'
+import type { DetailSelection } from '../types'
 
 function mount(over: Partial<SharedMount> = {}): SharedMount {
   return {

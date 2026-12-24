@@ -36,7 +36,7 @@ const allowlist: Record<string, string[]> = {
   // QR codes need a white quiet zone to scan reliably in both themes.
   'apps/web/src/pages/settings/TOTPSection.tsx': ['bg-white'],
   // PDF pages are rendered as white paper regardless of theme.
-  'apps/web/src/pages/files/PdfViewer.tsx': ['bg-white'],
+  'apps/web/src/pages/files/preview/PdfViewer.tsx': ['bg-white'],
 }
 
 describe('hardcoded colors', () => {

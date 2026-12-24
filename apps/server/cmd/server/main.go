@@ -45,7 +45,6 @@ const (
 	webdavRateLimitPerSecond = 20
 	webdavRateLimitBurst     = 100
 )
-const trashPurgeInterval = 24 * time.Hour
 
 // Chunked-upload assembly (ADR-0043). Few workers on purpose: the work
 // is bound by the data volume, so more of them only make the same disk slower
@@ -124,69 +123,6 @@ func runAtMidnightEveryNDays(ctx context.Context, reg *jobs.Registry, name, sche
 		case <-timer.C:
 			fire()
 		}
-	}
-}
-
-// runUploadSessionMaintenance sweeps expired upload sessions once at startup
-// and then every trashPurgeInterval (24 h). Trash retention moved to the
-// bus-driven cron.Purger.
-func runUploadSessionMaintenance(ctx context.Context, uploads *repository.UploadRepository, stor *storage.Service) {
-	purgeUploadSessions(ctx, uploads, stor)
-	ticker := time.NewTicker(trashPurgeInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			purgeUploadSessions(ctx, uploads, stor)
-		}
-	}
-}
-
-func purgeUploadSessions(ctx context.Context, uploads *repository.UploadRepository, stor *storage.Service) {
-	sessions, err := uploads.ListExpiredSessions(ctx, time.Now())
-	if err != nil {
-		slog.Error("session purge: listing failed", "error", err)
-		return
-	}
-	purged := 0
-	staging := 0
-	for _, s := range sessions {
-		_ = stor.DeleteChunkDir(s.ID)
-		// The staging copy is written next to the target and renamed onto it,
-		// so a session that never completed leaves a full-size copy behind.
-		if n, err := stor.PurgeStagingFor(s.UserID, s.SyncRootID.String(), s.Path); err != nil {
-			slog.Warn("session purge: staging cleanup failed", "session_id", s.ID, "error", err)
-		} else {
-			staging += n
-		}
-		if err := uploads.DeleteSession(ctx, s.ID); err != nil {
-			slog.Warn("session purge: record delete failed", "session_id", s.ID, "error", err)
-			continue
-		}
-		purged++
-	}
-	if purged > 0 {
-		slog.Info("upload session purge complete", "purged", purged, "staging_files", staging)
-	}
-
-	// Chunk directories can outlive their session — an interrupted purge, a row
-	// removed without its bytes. Nothing else collects them, and each holds a
-	// full copy of an abandoned upload.
-	live, err := uploads.ListSessionIDs(ctx)
-	if err != nil {
-		slog.Error("session purge: listing live sessions failed", "error", err)
-		return
-	}
-	liveIDs := make(map[string]struct{}, len(live))
-	for _, id := range live {
-		liveIDs[id.String()] = struct{}{}
-	}
-	if removed, err := stor.PurgeOrphanChunkDirs(liveIDs); err != nil {
-		slog.Warn("session purge: orphaned chunk cleanup failed", "error", err)
-	} else if removed > 0 {
-		slog.Info("orphaned chunk directories removed", "count", removed)
 	}
 }
 
@@ -347,32 +283,43 @@ func run() error {
 	// through the registry so manual + scheduled runs share the same path.
 	jobRegistry := jobs.NewRegistry(pool)
 	purger := cron.NewPurger(pool, syncRoots, trash, stor, domainBus, trashRetention)
+	// Every background job in one place. A job without a schedule is
+	// manual only: the admin triggers it from the UI.
+	maintenanceJobs := []struct {
+		id       string
+		run      jobs.RunFunc
+		schedule string // description shown in the admin UI
+		stepDays int
+	}{
+		{"trash_purge", func(ctx context.Context) (int, error) {
+			return purger.PurgeOnce(ctx)
+		}, "daily_midnight_utc", 1},
+		{"sidecar_prune", func(ctx context.Context) (int, error) {
+			return jobs.PruneSidecars(ctx, pool, cfg.Storage.DataPath)
+		}, "weekly_midnight_utc", 7},
+		{"thumb_prune", func(ctx context.Context) (int, error) {
+			return jobs.PruneThumbs(ctx, pool, cfg.Storage.DataPath)
+		}, "weekly_midnight_utc", 7},
+		{"directory_repair", func(ctx context.Context) (int, error) {
+			return jobs.RepairDirectories(ctx, files)
+		}, "weekly_midnight_utc", 7},
+		{"login_attempts_purge", func(ctx context.Context) (int, error) {
+			return jobs.PurgeLoginAttempts(ctx, users, cfg.Auth.LoginLockoutWindow, cfg.Auth.TwoFALockoutWindow)
+		}, "daily_midnight_utc", 1},
+		{"quota_recount", func(ctx context.Context) (int, error) {
+			return jobs.RecountQuotas(ctx, users, quotaSvcMain)
+		}, "weekly_midnight_utc", 7},
+		// Destructive cleanup of /data/{user_id}/ dirs whose user is gone from
+		// BOTH the DB and the users-sidecar floor, hence manual only.
+		{"orphan_user_dirs_prune", func(ctx context.Context) (int, error) {
+			return jobs.PruneOrphanUserDirs(ctx, pool, cfg.Storage.DataPath)
+		}, "", 0},
+	}
 	// Labels intentionally left blank: the web UI translates by job ID
 	// (admin.jobs.labels.<id>) so every visible string is i18n-clean.
-	jobRegistry.Register("trash_purge", "", func(ctx context.Context) (int, error) {
-		return purger.PurgeOnce(ctx)
-	})
-	jobRegistry.Register("sidecar_prune", "", func(ctx context.Context) (int, error) {
-		return jobs.PruneSidecars(ctx, pool, cfg.Storage.DataPath)
-	})
-	jobRegistry.Register("thumb_prune", "", func(ctx context.Context) (int, error) {
-		return jobs.PruneThumbs(ctx, pool, cfg.Storage.DataPath)
-	})
-	jobRegistry.Register("directory_repair", "", func(ctx context.Context) (int, error) {
-		return jobs.RepairDirectories(ctx, files)
-	})
-	jobRegistry.Register("login_attempts_purge", "", func(ctx context.Context) (int, error) {
-		return jobs.PurgeLoginAttempts(ctx, users, cfg.Auth.LoginLockoutWindow, cfg.Auth.TwoFALockoutWindow)
-	})
-	jobRegistry.Register("quota_recount", "", func(ctx context.Context) (int, error) {
-		return jobs.RecountQuotas(ctx, users, quotaSvcMain)
-	})
-	// Manual-only: destructive cleanup of /data/{user_id}/ dirs whose user is
-	// gone from BOTH the DB and the users-sidecar floor. No SetSchedule call —
-	// admin triggers explicitly from the UI.
-	jobRegistry.Register("orphan_user_dirs_prune", "", func(ctx context.Context) (int, error) {
-		return jobs.PruneOrphanUserDirs(ctx, pool, cfg.Storage.DataPath)
-	})
+	for _, j := range maintenanceJobs {
+		jobRegistry.Register(j.id, "", j.run)
+	}
 
 	// Chunked-upload assembly. Reading every chunk of a multi-gigabyte upload,
 	// hashing it and committing it takes minutes — longer than any request may
@@ -393,7 +340,26 @@ func run() error {
 	requeueStrandedAssemblies(ctx, uploads, assemblyQueue)
 
 	// HTTP Router (API + Web-Frontend)
-	apiRouter := api.NewRouter(cfg, pool, users, files, syncRoots, conflicts, trash, uploads, shares, audits, stor, sseHub, setupState, mailer, coord, quotaSvcMain, jobRegistry, assemblyQueue)
+	apiRouter := api.NewRouter(api.Deps{
+		Config:        cfg,
+		Pool:          pool,
+		Users:         users,
+		Files:         files,
+		SyncRoots:     syncRoots,
+		Conflicts:     conflicts,
+		Trash:         trash,
+		Uploads:       uploads,
+		Shares:        shares,
+		Audits:        audits,
+		Storage:       stor,
+		Hub:           sseHub,
+		Setup:         setupState,
+		Mailer:        mailer,
+		Coordinator:   coord,
+		Quota:         quotaSvcMain,
+		Jobs:          jobRegistry,
+		AssemblyQueue: assemblyQueue,
+	})
 
 	// WebDAV-Server. Rate-limited like the login route: Basic Auth on this
 	// port has no second factor and no interactive client to slow an attacker
@@ -432,13 +398,12 @@ func run() error {
 	// Upload session cleanup stays out of the registry (no admin trigger).
 	maintenanceCtx, maintenanceCancel := context.WithCancel(context.Background())
 	defer maintenanceCancel()
-	go runAtMidnightEveryNDays(maintenanceCtx, jobRegistry, "trash_purge", "daily_midnight_utc", 1)
-	go runAtMidnightEveryNDays(maintenanceCtx, jobRegistry, "sidecar_prune", "weekly_midnight_utc", 7)
-	go runAtMidnightEveryNDays(maintenanceCtx, jobRegistry, "thumb_prune", "weekly_midnight_utc", 7)
-	go runAtMidnightEveryNDays(maintenanceCtx, jobRegistry, "directory_repair", "weekly_midnight_utc", 7)
-	go runAtMidnightEveryNDays(maintenanceCtx, jobRegistry, "quota_recount", "weekly_midnight_utc", 7)
-	go runAtMidnightEveryNDays(maintenanceCtx, jobRegistry, "login_attempts_purge", "daily_midnight_utc", 1)
-	go runUploadSessionMaintenance(maintenanceCtx, uploads, stor)
+	for _, j := range maintenanceJobs {
+		if j.schedule != "" {
+			go runAtMidnightEveryNDays(maintenanceCtx, jobRegistry, j.id, j.schedule, j.stepDays)
+		}
+	}
+	go jobs.RunUploadSessionMaintenance(maintenanceCtx, uploads, stor)
 
 	// Graceful Shutdown
 	shutdown := make(chan os.Signal, 1)

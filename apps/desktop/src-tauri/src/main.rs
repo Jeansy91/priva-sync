@@ -18,6 +18,8 @@ mod secret_store;
 mod sse;
 mod state;
 mod sync;
+#[cfg(test)]
+mod test_support;
 mod tray;
 mod tray_menu;
 mod updater;
@@ -72,10 +74,7 @@ fn main() {
             if deeplink::has_reveal_url(&argv) {
                 return;
             }
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.set_focus();
-            }
+            tray::show_main_window(app, false);
         }))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_notification::init())
@@ -264,10 +263,7 @@ fn main() {
             // exists to hand over a reveal URL (see single-instance handler
             // above — that case must stay silent).
             if !is_logged_in && !cold_start_is_reveal {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
+                tray::show_main_window(app.handle(), false);
             }
 
             // --- Explorer context-menu pipe server (ADR-0021) -----------------
@@ -293,86 +289,8 @@ fn main() {
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .tooltip("PrivaSync")
-                .on_menu_event(|app, event| {
-                    let id = event.id.as_ref();
-                    match id {
-                        "quit" => app.exit(0),
-                        "show" => {
-                            if let Some(win) = app.get_webview_window("main") {
-                                let _ = win.show();
-                                let _ = win.set_focus();
-                                let _ = win.unminimize();
-                            }
-                        }
-                        "sync_now" => {
-                            if let Some(force_walk) = app.try_state::<Arc<std::sync::atomic::AtomicBool>>() {
-                                force_walk.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            if let Some(notify) = app.try_state::<Arc<tokio::sync::Notify>>() {
-                                notify.notify_one();
-                            }
-                        }
-                        "conflicts" => {
-                            if let Some(win) = app.get_webview_window("main") {
-                                let _ = win.show();
-                                let _ = win.set_focus();
-                                let _ = win.unminimize();
-                            }
-                            let _ = app.emit("tray_navigate", "conflicts");
-                        }
-                        "settings" => {
-                            if let Some(win) = app.get_webview_window("main") {
-                                let _ = win.show();
-                                let _ = win.set_focus();
-                                let _ = win.unminimize();
-                            }
-                            let _ = app.emit("tray_navigate", "settings");
-                        }
-                        "update_available" => {
-                            if let Some(win) = app.get_webview_window("main") {
-                                let _ = win.show();
-                                let _ = win.set_focus();
-                                let _ = win.unminimize();
-                            }
-                            // Re-emit so the banner reappears even if it was
-                            // dismissed earlier — the tracker outlives that.
-                            if let Some(tracker) = app.try_state::<Arc<updater::UpdateTracker>>() {
-                                if let Some(info) = tracker.info.lock().unwrap().clone() {
-                                    let _ = app.emit("update_available", info);
-                                }
-                            }
-                        }
-                        _ if id.starts_with("open_root_") => {
-                            let root_id = &id["open_root_".len()..];
-                            if let Some(db) = app.try_state::<Arc<LocalDb>>() {
-                                if let Ok(Some(root)) = db.get_sync_root(root_id) {
-                                    let (program, args) = deeplink::explorer_invocation(&root.local_path);
-                                    if let Err(e) = std::process::Command::new(program)
-                                        .args(&args)
-                                        .spawn()
-                                    {
-                                        tracing::warn!("tray open_root spawn failed: {e}");
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let tauri::tray::TrayIconEvent::Click {
-                        button: tauri::tray::MouseButton::Left,
-                        button_state: tauri::tray::MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        let app = tray.app_handle();
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        }
-                    }
-                });
+                .on_menu_event(tray::on_menu_event)
+                .on_tray_icon_event(tray::on_icon_event);
 
             // Use tray icons if available — start with the neutral logo until
             // the sync engine emits a real status (no roots / not logged in

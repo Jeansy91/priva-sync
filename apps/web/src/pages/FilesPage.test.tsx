@@ -462,7 +462,7 @@ describe('FilesPage — Upload Split-Button', () => {
     expect(uploadedPath).toBe('/docs/sub/foo.txt')
   })
 
-  // Rekursiver D&D-Walk wird als Unit in pages/files/uploadDrop.test.ts geprüft —
+  // Rekursiver D&D-Walk wird als Unit in pages/files/upload/uploadDrop.test.ts geprüft —
   // der React-onDrop-Pfad selbst lässt sich mit jsdom-Synthetic-Events nicht
   // zuverlässig befüllen (dataTransfer.items wird nicht durchgereicht).
 })
@@ -835,6 +835,8 @@ describe('FilesPage — Suche', () => {
 
     const { findByLabelText, findByText } = renderFilesPage({ lang: 'de', route: '/files/Photos' })
     const input = await findByLabelText('Suchen…')
+    // Opening the root resets the query in an effect; let it run before typing.
+    await act(async () => {})
 
     fireEvent.change(input, { target: { value: 'report' } })
     await act(async () => {

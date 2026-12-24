@@ -145,6 +145,7 @@ impl LocalDb {
 
 #[cfg(test)]
 mod tests {
+    use crate::db::SyncStatus;
     use super::*;
 
     fn test_db() -> LocalDb {
@@ -226,9 +227,9 @@ mod tests {
         let db = test_db();
         db.record_failed_server_change("r1", "/parked.txt", "e", i64::MAX).unwrap();
         db.record_failed_server_change("r1", "/backoff.txt", "e", 500).unwrap();
-        db.upsert_file("r1", "/up-parked.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/up-parked.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_failed("r1", "/up-parked.txt", "boom", i64::MAX).unwrap();
-        db.upsert_file("r1", "/up-backoff.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/up-backoff.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_failed("r1", "/up-backoff.txt", "boom", 500).unwrap();
 
         assert_eq!(db.unpark_failures_on_version_change("1.1.0", 100).unwrap(), 2);

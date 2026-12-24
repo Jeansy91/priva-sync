@@ -2,7 +2,7 @@
 // that were enqueued atomically with a domain mutation. A worker drains the
 // table after commit so the side-effect either fires successfully or stays
 // retryable across crashes. Ordering within a group_id is strict: seq=1 must
-// finish before seq=2 runs. See apps/server/CONTEXT.md → "Outbox".
+// finish before seq=2 runs. See docs/glossary.md → "Outbox".
 package outbox
 
 import (

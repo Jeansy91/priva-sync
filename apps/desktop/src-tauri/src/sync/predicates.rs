@@ -4,6 +4,7 @@
 //! no side effects and no async dependencies, which makes them trivially unit-
 //! testable. Race-guard logic against the watcher belongs here.
 
+use crate::db::SyncStatus;
 use crate::api::{PrefixMoveEvent, ServerFileEntry};
 use crate::db::{LocalDb, LocalFile, SyncRootEntry};
 use std::collections::{HashMap, HashSet};
@@ -206,7 +207,7 @@ pub(crate) fn should_attempt_server_move(
 ) -> bool {
     matches!(
         db.get_file(root_id, from_rel).ok().flatten(),
-        Some(f) if f.sync_status == "synced"
+        Some(f) if f.sync_status == SyncStatus::Synced
     )
 }
 
@@ -233,7 +234,7 @@ pub(crate) fn should_persist_upload_result(
 ) -> bool {
     !matches!(
         db.get_file(root_id, path).ok().flatten(),
-        Some(f) if f.sync_status == "pending_delete"
+        Some(f) if f.sync_status == SyncStatus::PendingDelete
     )
 }
 
@@ -249,8 +250,8 @@ pub(crate) fn delete_reached_server(file: &LocalFile) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{sync_root, temp_dir};
     use std::collections::HashMap;
-    use std::path::PathBuf;
 
     fn feed_entry(id: &str, path: &str, is_deleted: bool, is_dir: bool) -> ServerFileEntry {
         ServerFileEntry {
@@ -396,10 +397,10 @@ mod tests {
     /// the new path — the invariant id-based rename detection relies on.
     #[test]
     fn server_file_id_round_trips_and_survives_rename() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
 
-        db.upsert_file("r1", "/old.txt", 3, 0, &[1, 2, 3], "synced", Some(&[1, 2, 3])).unwrap();
+        db.upsert_file("r1", "/old.txt", 3, 0, &[1, 2, 3], SyncStatus::Synced, Some(&[1, 2, 3])).unwrap();
         // No id yet → not listed.
         assert!(db.list_server_file_ids("r1").unwrap().is_empty());
 
@@ -415,14 +416,11 @@ mod tests {
 
     fn mount_root(id: &str, share_id: &str, read_only: bool) -> SyncRootEntry {
         SyncRootEntry {
-            id:             id.to_string(),
             name:           "n".to_string(),
-            local_path:     "/tmp/x".to_string(),
             server_root_id: share_id.to_string(),
-            download_mode:  "on_demand".to_string(),
             read_only,
-            paused:         false,
             kind:           crate::db::ROOT_KIND_MOUNT.to_string(),
+            ..sync_root(id, "/tmp/x")
         }
     }
 
@@ -462,7 +460,7 @@ mod tests {
             size,
             mtime:          0,
             content_hash:   hash.to_vec(),
-            sync_status:    status.to_string(),
+            sync_status:    SyncStatus::from(status),
             server_hash:    None,
             server_version: -1,
             attempt_count:  0,
@@ -527,41 +525,27 @@ mod tests {
             "no identity on either side means nothing to join on -- stays a delete + create");
     }
 
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new() -> Self {
-            let p = std::env::temp_dir()
-                .join(format!("priva-sync-test-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-        fn path(&self) -> &std::path::Path { &self.0 }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
-    }
-
     /// Rename guard: a server-side move is only safe when the source is known
     /// as `synced`. For `pending` sources the upload is still in flight and
     /// `move_file` would 404 → the delete+upload fallback would duplicate the
     /// file (phantom re-appear after copy+rename).
     #[test]
     fn should_attempt_server_move_only_for_synced_source() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
 
         assert!(!should_attempt_server_move(&db, "root-x", "/missing.txt"));
 
-        db.upsert_file("root-x", "/copy.txt", 10, 0, &[1,2,3], "pending", None).unwrap();
+        db.upsert_file("root-x", "/copy.txt", 10, 0, &[1,2,3], SyncStatus::Pending, None).unwrap();
         assert!(!should_attempt_server_move(&db, "root-x", "/copy.txt"));
 
-        db.upsert_file("root-x", "/gone.txt", 0, 0, &[], "pending_delete", None).unwrap();
+        db.upsert_file("root-x", "/gone.txt", 0, 0, &[], SyncStatus::PendingDelete, None).unwrap();
         assert!(!should_attempt_server_move(&db, "root-x", "/gone.txt"));
 
-        db.upsert_file("root-x", "/conf.txt", 10, 0, &[1,2,3], "conflict", None).unwrap();
+        db.upsert_file("root-x", "/conf.txt", 10, 0, &[1,2,3], SyncStatus::Conflict, None).unwrap();
         assert!(!should_attempt_server_move(&db, "root-x", "/conf.txt"));
 
-        db.upsert_file("root-x", "/ok.txt", 10, 0, &[1,2,3], "synced", Some(&[1,2,3])).unwrap();
+        db.upsert_file("root-x", "/ok.txt", 10, 0, &[1,2,3], SyncStatus::Synced, Some(&[1,2,3])).unwrap();
         assert!(should_attempt_server_move(&db, "root-x", "/ok.txt"));
     }
 
@@ -570,29 +554,26 @@ mod tests {
     /// today's `pending_delete`.
     #[test]
     fn should_mark_disappeared_only_when_identity_is_known() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
 
         assert!(!should_mark_disappeared(&db, "root-x", "/missing.txt"));
 
-        db.upsert_file("root-x", "/no-identity.txt", 10, 0, &[1, 2, 3], "synced", None).unwrap();
+        db.upsert_file("root-x", "/no-identity.txt", 10, 0, &[1, 2, 3], SyncStatus::Synced, None).unwrap();
         assert!(!should_mark_disappeared(&db, "root-x", "/no-identity.txt"));
 
-        db.upsert_file("root-x", "/known.txt", 10, 0, &[1, 2, 3], "synced", None).unwrap();
+        db.upsert_file("root-x", "/known.txt", 10, 0, &[1, 2, 3], SyncStatus::Synced, None).unwrap();
         db.set_file_identity("root-x", "/known.txt", b"vol1-id42").unwrap();
         assert!(should_mark_disappeared(&db, "root-x", "/known.txt"));
     }
 
     fn ro_root(read_only: bool) -> SyncRootEntry {
         SyncRootEntry {
-            id:             "r".to_string(),
             name:           "n".to_string(),
-            local_path:     "/tmp/x".to_string(),
             server_root_id: "s".to_string(),
-            download_mode:  "on_demand".to_string(),
             read_only,
-            paused:         false,
             kind:           crate::db::ROOT_KIND_MOUNT.to_string(),
+            ..sync_root("r", "/tmp/x")
         }
     }
 
@@ -634,18 +615,18 @@ mod tests {
     /// the phantom re-appear path triggers.
     #[test]
     fn should_persist_upload_result_skips_pending_delete() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
 
         assert!(should_persist_upload_result(&db, "root-x", "/new.txt"));
 
-        db.upsert_file("root-x", "/pend.txt", 10, 0, &[1,2,3], "pending", None).unwrap();
+        db.upsert_file("root-x", "/pend.txt", 10, 0, &[1,2,3], SyncStatus::Pending, None).unwrap();
         assert!(should_persist_upload_result(&db, "root-x", "/pend.txt"));
 
-        db.upsert_file("root-x", "/dead.txt", 0, 0, &[], "pending_delete", None).unwrap();
+        db.upsert_file("root-x", "/dead.txt", 0, 0, &[], SyncStatus::PendingDelete, None).unwrap();
         assert!(!should_persist_upload_result(&db, "root-x", "/dead.txt"));
 
-        db.upsert_file("root-x", "/ok.txt", 10, 0, &[1,2,3], "synced", Some(&[1,2,3])).unwrap();
+        db.upsert_file("root-x", "/ok.txt", 10, 0, &[1,2,3], SyncStatus::Synced, Some(&[1,2,3])).unwrap();
         assert!(should_persist_upload_result(&db, "root-x", "/ok.txt"));
     }
 
@@ -655,15 +636,15 @@ mod tests {
     /// land under the old name with no record left to clean it up.
     #[test]
     fn should_persist_upload_result_skips_a_retired_rename_source() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
-        db.upsert_file("root-x", "/copy.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("root-x", "/copy.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
 
         db.mark_pending_delete("root-x", "/copy.txt").unwrap();
 
         let rec = db.get_file("root-x", "/copy.txt").unwrap()
             .expect("row must not be dropped while an upload may be in flight");
-        assert_eq!(rec.sync_status, "pending_delete");
+        assert_eq!(rec.sync_status, SyncStatus::PendingDelete);
         assert!(!should_persist_upload_result(&db, "root-x", "/copy.txt"));
     }
 
@@ -671,19 +652,19 @@ mod tests {
     /// server must not toast as a deletion; anything the server ever held must.
     #[test]
     fn delete_reached_server_only_for_rows_the_server_held() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
         let get = |p: &str| db.get_file("root-x", p).unwrap().unwrap();
 
-        db.upsert_file("root-x", "/never.txt", 1, 0, &[1], "pending_delete", None).unwrap();
+        db.upsert_file("root-x", "/never.txt", 1, 0, &[1], SyncStatus::PendingDelete, None).unwrap();
         assert!(!delete_reached_server(&get("/never.txt")), "never uploaded");
 
-        db.upsert_file("root-x", "/pulled.txt", 1, 0, &[1], "pending_delete", Some(&[1])).unwrap();
+        db.upsert_file("root-x", "/pulled.txt", 1, 0, &[1], SyncStatus::PendingDelete, Some(&[1])).unwrap();
         assert!(delete_reached_server(&get("/pulled.txt")), "server_hash set, version still -1");
 
-        db.upsert_file("root-x", "/edited.txt", 1, 0, &[1], "pending", None).unwrap();
+        db.upsert_file("root-x", "/edited.txt", 1, 0, &[1], SyncStatus::Pending, None).unwrap();
         db.set_synced_with_version("root-x", "/edited.txt", &[1], 4).unwrap();
-        db.upsert_file("root-x", "/edited.txt", 1, 0, &[2], "pending_delete", None).unwrap();
+        db.upsert_file("root-x", "/edited.txt", 1, 0, &[2], SyncStatus::PendingDelete, None).unwrap();
         assert!(delete_reached_server(&get("/edited.txt")), "version survives a re-stage");
     }
 }

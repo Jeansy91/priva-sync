@@ -196,3 +196,41 @@ func TestMountArchive_RejectsNonZip(t *testing.T) {
 		t.Fatalf("status %d, want 415; body=%s", w.Code, w.Body.String())
 	}
 }
+
+// Both archive listings reject the same inputs with the same response.
+func TestArchiveListing_Failures(t *testing.T) {
+	env := newTestEnv(t)
+	alice := makeUser(t, env, "alice_archfail")
+	bob := makeUser(t, env, "bob_archfail")
+	root := createTestSyncRoot(t, env, alice.UserID, "root_archfail")
+	uploadHelper(t, env, alice.Claims, root, "/dir/broken.zip", "not a zip", nil)
+	shareID := createUserShare(t, env, alice, bob, root.ID, "/dir", false)
+
+	cases := []struct {
+		path   string
+		status int
+		code   string
+		msg    string
+	}{
+		{"/readme.txt", http.StatusUnsupportedMediaType, "UNSUPPORTED_ARCHIVE_FORMAT", "only .zip supported"},
+		{"/missing.zip", http.StatusNotFound, "FILE_NOT_FOUND", "file not found"},
+		{"/broken.zip", http.StatusBadRequest, "INVALID_ARCHIVE", "could not read archive"},
+	}
+	for _, c := range cases {
+		own := withURLParams(reqWithClaims(http.MethodGet, "/x?path=/dir"+c.path, nil, alice.Claims),
+			"rootID", root.ID.String())
+		mount := withURLParams(reqWithClaims(http.MethodGet, "/x?path="+c.path, nil, bob.Claims),
+			"shareID", shareID.String())
+		for name, call := range map[string]func(w http.ResponseWriter){
+			"ListArchive":  func(w http.ResponseWriter) { env.handler.ListArchive(w, own) },
+			"MountArchive": func(w http.ResponseWriter) { env.handler.MountArchive(w, mount) },
+		} {
+			w := httptest.NewRecorder()
+			call(w)
+			body := w.Body.String()
+			if w.Code != c.status || !strings.Contains(body, `"`+c.code+`"`) || !strings.Contains(body, `"`+c.msg+`"`) {
+				t.Errorf("%s %s: got %d %s, want %d %s", name, c.path, w.Code, body, c.status, c.code)
+			}
+		}
+	}
+}

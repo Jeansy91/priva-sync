@@ -160,9 +160,26 @@ func newTestRouter(t *testing.T) http.Handler {
 		},
 	}
 
-	rt := api.NewRouter(cfg, pool, users, files, syncRoots, conflicts, trash, uploads, shares,
-		audits, stor, hub, setupState, mailer, coord, q, jobReg,
-		assembler.New(assembler.Config{Run: func(assembler.Job) bool { return false }}))
+	rt := api.NewRouter(api.Deps{
+		Config:        cfg,
+		Pool:          pool,
+		Users:         users,
+		Files:         files,
+		SyncRoots:     syncRoots,
+		Conflicts:     conflicts,
+		Trash:         trash,
+		Uploads:       uploads,
+		Shares:        shares,
+		Audits:        audits,
+		Storage:       stor,
+		Hub:           hub,
+		Setup:         setupState,
+		Mailer:        mailer,
+		Coordinator:   coord,
+		Quota:         q,
+		Jobs:          jobReg,
+		AssemblyQueue: assembler.New(assembler.Config{Run: func(assembler.Job) bool { return false }}),
+	})
 	return rt.Handler()
 }
 

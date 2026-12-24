@@ -5,15 +5,17 @@
 //! [`crate::tray_menu`] so they stay testable without a running app; this
 //! module owns everything that needs a Tauri handle.
 
+use crate::db::SyncStatus;
 use std::sync::{Arc, Mutex};
 use tauri::{
     image::Image,
-    menu::{IconMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
-    AppHandle, Manager, Wry,
+    menu::{IconMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
+    tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconEvent},
+    AppHandle, Emitter, Manager, Wry,
 };
 
 use crate::db::{LocalDb, SyncRootEntry};
-use crate::{tray_menu, updater};
+use crate::{deeplink, tray_menu, updater};
 
 /// Reads the UI language from LocalDb. `language` is the explicit user choice
 /// from the settings picker; `language_effective` is what the webview actually
@@ -93,7 +95,7 @@ fn signature(lang: &str, roots: &[SyncRootEntry], update_version: Option<&str>) 
 /// Returns `(status_label, conflicts_label, conflict_count)`.
 fn labels(db: &LocalDb, lang: &str) -> (String, String, usize) {
     let pending = db.list_pending_all().unwrap_or_default();
-    let conflict_count = pending.iter().filter(|f| f.sync_status == "conflict").count();
+    let conflict_count = pending.iter().filter(|f| f.sync_status == SyncStatus::Conflict).count();
     let pending_count  = pending.len() - conflict_count;
 
     let status_label = if conflict_count > 0 {
@@ -248,22 +250,113 @@ pub(crate) fn rebuild_menu(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Shows and focuses the main window. `unminimize` additionally restores a
+/// minimized window; only the tray menu entries ask for that.
+pub(crate) fn show_main_window(app: &AppHandle, unminimize: bool) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.set_focus();
+        if unminimize {
+            let _ = win.unminimize();
+        }
+    }
+}
+
+/// Runs the action behind a tray menu entry.
+pub(crate) fn on_menu_event(app: &AppHandle, event: MenuEvent) {
+    let id = event.id.as_ref();
+    match id {
+        "quit" => app.exit(0),
+        "show" => show_main_window(app, true),
+        "sync_now" => {
+            if let Some(force_walk) = app.try_state::<Arc<std::sync::atomic::AtomicBool>>() {
+                force_walk.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(notify) = app.try_state::<Arc<tokio::sync::Notify>>() {
+                notify.notify_one();
+            }
+        }
+        "conflicts" => {
+            show_main_window(app, true);
+            let _ = app.emit("tray_navigate", "conflicts");
+        }
+        "settings" => {
+            show_main_window(app, true);
+            let _ = app.emit("tray_navigate", "settings");
+        }
+        "update_available" => {
+            show_main_window(app, true);
+            // Re-emit so the banner reappears even if it was
+            // dismissed earlier — the tracker outlives that.
+            if let Some(tracker) = app.try_state::<Arc<updater::UpdateTracker>>() {
+                if let Some(info) = tracker.info.lock().unwrap().clone() {
+                    let _ = app.emit("update_available", info);
+                }
+            }
+        }
+        _ if id.starts_with("open_root_") => {
+            let root_id = &id["open_root_".len()..];
+            if let Some(db) = app.try_state::<Arc<LocalDb>>() {
+                if let Ok(Some(root)) = db.get_sync_root(root_id) {
+                    let (program, args) = deeplink::explorer_invocation(&root.local_path);
+                    if let Err(e) = std::process::Command::new(program)
+                        .args(&args)
+                        .spawn()
+                    {
+                        tracing::warn!("tray open_root spawn failed: {e}");
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A left click on the tray icon opens the main window.
+pub(crate) fn on_icon_event(tray: &TrayIcon, event: TrayIconEvent) {
+    if let TrayIconEvent::Click {
+        button: MouseButton::Left,
+        button_state: MouseButtonState::Up,
+        ..
+    } = event
+    {
+        show_main_window(tray.app_handle(), false);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::LocalDb;
+    use crate::test_support::sync_root;
     use crate::db::{SyncRootEntry, ROOT_KIND_MOUNT, ROOT_KIND_OWNED};
 
     fn root(id: &str, name: &str, kind: &str) -> SyncRootEntry {
         SyncRootEntry {
-            id:             id.to_string(),
             name:           name.to_string(),
-            local_path:     format!("C:/sync/{id}"),
             server_root_id: id.to_string(),
-            download_mode:  "on_demand".to_string(),
-            read_only:      false,
-            paused:         false,
             kind:           kind.to_string(),
+            ..sync_root(id, format!("C:/sync/{id}"))
         }
+    }
+
+    #[test]
+    fn labels_count_conflicts_apart_from_the_other_pending_rows() {
+        let db = LocalDb::open(":memory:").unwrap();
+        db.upsert_sync_root("r1", "R", "/r", "srv", "eager", false, ROOT_KIND_OWNED).unwrap();
+        for (path, status) in [("/a", "pending"), ("/b", "pending_delete"), ("/c", "synced"), ("/d", "pending_failed")] {
+            db.upsert_file("r1", path, 1, 1, b"h", crate::db::SyncStatus::from(status), None).unwrap();
+        }
+        let (status, conflicts, count) = labels(&db, "en");
+        assert_eq!(status, rust_i18n::t!("tray.status.syncing", locale = "en", count = 2));
+        assert_eq!(conflicts, rust_i18n::t!("tray.conflicts.none", locale = "en"));
+        assert_eq!(count, 0);
+
+        db.upsert_file("r1", "/e", 1, 1, b"h", SyncStatus::Conflict, None).unwrap();
+        let (status, conflicts, count) = labels(&db, "en");
+        assert_eq!(status, rust_i18n::t!("tray.status.conflicts", locale = "en", count = 1));
+        assert_eq!(conflicts, rust_i18n::t!("tray.conflicts.show", locale = "en", count = 1));
+        assert_eq!(count, 1);
     }
 
     #[test]

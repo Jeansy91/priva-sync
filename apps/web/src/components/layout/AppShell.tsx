@@ -6,7 +6,8 @@ import { useTranslation } from '@privasync/i18n'
 import { apiClient, useAuthStore } from '../../store/auth'
 import { useSSE } from '../../hooks/useSSE'
 import { typed, type Me } from '@privasync/api-client'
-import { AudioPlayer } from '../../pages/files/AudioPlayer'
+import { AudioPlayer } from '../audio/AudioPlayer'
+import { formatBytes } from '../../lib/format'
 
 interface NavItem {
   href: string
@@ -94,14 +95,6 @@ export function UserAvatar({ user, size }: UserAvatarProps) {
       {initials}
     </div>
   )
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B'
-  const k = 1024
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`
 }
 
 function NavLink({ item, pathname, onCloseMobile, label }: {

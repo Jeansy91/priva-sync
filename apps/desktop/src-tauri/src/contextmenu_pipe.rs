@@ -464,6 +464,7 @@ fn browser_url(url: &str) -> Result<&str, String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::db::SyncStatus;
     use super::*;
 
     #[test]
@@ -512,7 +513,7 @@ mod tests {
         let rel = |db: &LocalDb| locate_row(db, &roots, &file).unwrap().relative_path;
 
         assert_eq!(rel(&db), "/caf\u{00E9}.txt");
-        db.upsert_file("r1", "/cafe\u{0301}.txt", 1, 1, b"h", "synced", None).unwrap();
+        db.upsert_file("r1", "/cafe\u{0301}.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
         assert_eq!(rel(&db), "/cafe\u{0301}.txt", "a server path in NFD keeps its row");
     }
 }

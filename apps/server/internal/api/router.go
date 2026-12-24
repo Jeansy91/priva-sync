@@ -32,26 +32,35 @@ type Router struct {
 	mux *chi.Mux
 }
 
-func NewRouter(
-	cfg *config.Config,
-	pool *pgxpool.Pool,
-	users *repository.UserRepository,
-	files *repository.FileRepository,
-	syncRoots *repository.SyncRootRepository,
-	conflicts *repository.ConflictRepository,
-	trash *repository.TrashRepository,
-	uploads *repository.UploadRepository,
-	shares *repository.ShareRepository,
-	audits *audit.Repository,
-	stor *storage.Service,
-	hub *sse.Hub,
-	setup *bootstrap.State,
-	mailer *mail.Mailer,
-	coord syncpkg.Coordinator,
-	quotaSvc *quota.Service,
-	jobReg *jobs.Registry,
-	assemblyQueue *assembler.Pool,
-) *Router {
+// Deps are the collaborators NewRouter wires into the handlers.
+type Deps struct {
+	Config        *config.Config
+	Pool          *pgxpool.Pool
+	Users         *repository.UserRepository
+	Files         *repository.FileRepository
+	SyncRoots     *repository.SyncRootRepository
+	Conflicts     *repository.ConflictRepository
+	Trash         *repository.TrashRepository
+	Uploads       *repository.UploadRepository
+	Shares        *repository.ShareRepository
+	Audits        *audit.Repository
+	Storage       *storage.Service
+	Hub           *sse.Hub
+	Setup         *bootstrap.State
+	Mailer        *mail.Mailer
+	Coordinator   syncpkg.Coordinator
+	Quota         *quota.Service
+	Jobs          *jobs.Registry
+	AssemblyQueue *assembler.Pool
+}
+
+func NewRouter(d Deps) *Router {
+	cfg, pool := d.Config, d.Pool
+	users, files, syncRoots, conflicts := d.Users, d.Files, d.SyncRoots, d.Conflicts
+	trash, uploads, shares, audits := d.Trash, d.Uploads, d.Shares, d.Audits
+	stor, hub, setup, mailer := d.Storage, d.Hub, d.Setup, d.Mailer
+	coord, quotaSvc, jobReg, assemblyQueue := d.Coordinator, d.Quota, d.Jobs, d.AssemblyQueue
+
 	r := chi.NewRouter()
 
 	// ─── Globale Middleware ──────────────────────────────────────────────────
@@ -112,7 +121,7 @@ func NewRouter(
 	deltaH := handler.NewDeltaHandler(files, syncRoots, stor, coord, cfg.Storage.MaxUploadSizeMB, quotaSvc)
 	shareH := handler.NewShareHandler(shares, files, syncRoots, users, conflicts, audits, stor, mailer, hub, quotaSvc, coord, cfg.Server.BaseURL, cfg.Storage.MaxUploadSizeMB, officeCfg, []byte(cfg.Auth.JWTSecret))
 	adminH := handler.NewAdminHandler(users, audits, mailer, quotaSvc, cfg.Auth, cfg.Server.BaseURL)
-	statsH := handler.NewAdminStatsHandler(users, pool, cfg.Storage.DataPath, cfg.Auth)
+	statsH := handler.NewAdminStatsHandler(users, repository.NewStatsRepository(pool), cfg.Storage.DataPath, cfg.Auth)
 	statsH.DiskUsage = handler.RealDiskUsage
 	jobsH := handler.NewAdminJobsHandler(jobReg)
 	clientsH := handler.NewAdminClientsHandler(clientsRepo)

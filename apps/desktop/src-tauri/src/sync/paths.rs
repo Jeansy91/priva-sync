@@ -558,17 +558,14 @@ pub(super) fn make_conflict_path(original: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::SyncStatus;
+    use crate::test_support::sync_root;
 
     fn root(id: &str, local_path: &str) -> SyncRootEntry {
         SyncRootEntry {
-            id:             id.to_string(),
             name:           "n".to_string(),
-            local_path:     local_path.to_string(),
             server_root_id: "srv".to_string(),
-            download_mode:  "on_demand".to_string(),
-            read_only:      false,
-            paused:         false,
-            kind:           crate::db::ROOT_KIND_OWNED.to_string(),
+            ..sync_root(id, local_path)
         }
     }
 
@@ -820,7 +817,7 @@ mod tests {
         let rel = "/\u{00E4}-\u{00F6}.txt";
 
         assert_eq!(resolve_row_path(&db, "r", &base, rel).unwrap(), base.join(&rel[1..]));
-        db.upsert_file("r", rel, 1, 1, b"h", "synced", None).unwrap();
+        db.upsert_file("r", rel, 1, 1, b"h", SyncStatus::Synced, None).unwrap();
         assert_eq!(resolve_row_path(&db, "r", &base, rel).unwrap(), file);
     }
 
@@ -898,7 +895,7 @@ mod tests {
         assert_eq!(row_key(&db, "r", &base, &file).unwrap(), nfc);
         assert_eq!(resolve_row_path(&db, "r", &base, &nfc).unwrap(), file);
 
-        db.upsert_file("r", &nfd, 1, 1, b"h", "synced", None).unwrap();
+        db.upsert_file("r", &nfd, 1, 1, b"h", SyncStatus::Synced, None).unwrap();
         assert_eq!(row_key(&db, "r", &base, &file).unwrap(), nfd);
         assert_eq!(resolve_row_path(&db, "r", &base, &nfc).unwrap(), base.join(&nfc[1..]));
         assert_eq!(resolve_row_path(&db, "r", &base, &nfd).unwrap(), file);
@@ -913,7 +910,7 @@ mod tests {
         let (nfc, nfd) = (format!("/{NFC}.txt"), format!("/{NFD}.txt"));
 
         assert!(!takes_over_nfc_file(&db, "r", &base, &nfd).unwrap(), "no NFC row yet");
-        db.upsert_file("r", &nfc, 1, 1, b"h", "synced", None).unwrap();
+        db.upsert_file("r", &nfc, 1, 1, b"h", SyncStatus::Synced, None).unwrap();
         assert!(takes_over_nfc_file(&db, "r", &base, &nfd).unwrap());
         assert!(!takes_over_nfc_file(&db, "r", &base, &nfc).unwrap());
         put(&base, &format!("{NFC}.txt"));

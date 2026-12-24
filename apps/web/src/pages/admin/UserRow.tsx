@@ -9,7 +9,7 @@ import {
 import type { AdminUser } from '@privasync/api-client'
 import { UserAvatar } from '../../components/layout/AppShell'
 import { TitleWrap } from '../../components/TitleWrap'
-import { formatBytes } from './formatBytes'
+import { formatBytes } from '../../lib/format'
 
 interface UserRowProps {
   user:           AdminUser

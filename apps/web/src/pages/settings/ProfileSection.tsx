@@ -6,14 +6,7 @@ import { ApiRequestError } from '@privasync/api-client'
 import { EditableField } from './EditableField'
 import { Alert, SectionCard } from './SettingsPrimitives'
 import { usePasswordPrompt } from './PasswordPrompt'
-
-function formatBytes(b: number): string {
-  if (b === 0) return '0 B'
-  const k = 1024
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB']
-  const i = Math.floor(Math.log(b) / Math.log(k))
-  return `${parseFloat((b / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`
-}
+import { formatBytes } from '../../lib/format'
 
 /**
  * Account-identity section: username + email (both EditableField), role

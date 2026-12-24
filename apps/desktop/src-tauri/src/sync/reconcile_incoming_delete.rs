@@ -146,22 +146,10 @@ fn rescue_unsynced_descendants(
 
 #[cfg(test)]
 mod tests {
+    use crate::db::SyncStatus;
     use super::*;
+    use crate::test_support::temp_dir;
     use crate::sync::is_server_initiated_remove;
-
-    struct TempDir(std::path::PathBuf);
-    impl TempDir {
-        fn new() -> Self {
-            let p = std::env::temp_dir()
-                .join(format!("priva-sync-test-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-        fn path(&self) -> &Path { &self.0 }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
-    }
 
     #[test]
     fn decide_incoming_bulk_delete_pauses_over_threshold_unconfirmed() {
@@ -195,11 +183,11 @@ mod tests {
     /// waiting on user confirmation; the suppression TTL is only 30s).
     #[test]
     fn flush_incoming_deletes_removes_files_rows_and_suppresses_watcher() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
         let file_abs = tmp.path().join("a.txt");
         std::fs::write(&file_abs, b"bytes").unwrap();
-        db.upsert_file("r1", "/a.txt", 5, 1, b"h", "pending_incoming_delete", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 5, 1, b"h", SyncStatus::PendingIncomingDelete, None).unwrap();
 
         let removes: ServerRemoves = std::sync::Mutex::new(std::collections::HashMap::new());
         assert!(!is_server_initiated_remove(&removes, "r1", "/a.txt"), "nothing suppressed before flush");
@@ -217,13 +205,13 @@ mod tests {
     /// data) must never turn into a removal of the whole sync folder.
     #[test]
     fn flush_incoming_deletes_never_removes_the_sync_root() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
         let root = tmp.path().join("root");
         std::fs::create_dir_all(root.join("docs")).unwrap();
         std::fs::write(root.join("docs/a.txt"), b"a").unwrap();
-        db.upsert_dir("r1", "/", "pending_incoming_delete").unwrap();
-        db.upsert_dir("r1", "//docs/", "pending_incoming_delete").unwrap();
+        db.upsert_dir("r1", "/", SyncStatus::PendingIncomingDelete).unwrap();
+        db.upsert_dir("r1", "//docs/", SyncStatus::PendingIncomingDelete).unwrap();
 
         let removes: ServerRemoves = std::sync::Mutex::new(std::collections::HashMap::new());
         let outcome = flush_incoming_deletes(&db, &removes, "r1", &root).unwrap();
@@ -240,14 +228,14 @@ mod tests {
     /// rest of the removal.
     #[test]
     fn flush_incoming_deletes_rescues_unsynced_descendants_of_a_staged_directory() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
         let dir_abs = tmp.path().join("docs");
         std::fs::create_dir_all(&dir_abs).unwrap();
         std::fs::write(dir_abs.join("never-uploaded.txt"), b"local only").unwrap();
 
-        db.upsert_dir("r1", "/docs", "pending_incoming_delete").unwrap();
-        db.upsert_file("r1", "/docs/never-uploaded.txt", 10, 1, b"h", "pending", None).unwrap();
+        db.upsert_dir("r1", "/docs", SyncStatus::PendingIncomingDelete).unwrap();
+        db.upsert_file("r1", "/docs/never-uploaded.txt", 10, 1, b"h", SyncStatus::Pending, None).unwrap();
 
         let removes: ServerRemoves = std::sync::Mutex::new(std::collections::HashMap::new());
         let outcome = flush_incoming_deletes(&db, &removes, "r1", tmp.path()).unwrap();
@@ -262,13 +250,13 @@ mod tests {
 
     #[test]
     fn flush_incoming_deletes_removes_the_nfd_file_of_an_nfc_row() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
         let dir = tmp.path().join("o\u{0308}");
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("cafe\u{0301}.txt"), b"x").unwrap();
         let rel = "/\u{00F6}/caf\u{00E9}.txt";
-        db.upsert_file("r1", rel, 1, 1, b"h", "pending_incoming_delete", None).unwrap();
+        db.upsert_file("r1", rel, 1, 1, b"h", SyncStatus::PendingIncomingDelete, None).unwrap();
 
         let removes: ServerRemoves = std::sync::Mutex::new(std::collections::HashMap::new());
         flush_incoming_deletes(&db, &removes, "r1", tmp.path()).unwrap();

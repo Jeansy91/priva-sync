@@ -658,6 +658,7 @@ fn watched_roots_changed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::sync_root;
     use std::collections::HashMap;
 
     // Trigger matrix (ADR-0037): exactly the rare/expensive triggers walk;
@@ -698,14 +699,9 @@ mod tests {
 
     fn root(id: &str, local_path: &str) -> SyncRootEntry {
         SyncRootEntry {
-            id:             id.to_string(),
             name:           "n".to_string(),
-            local_path:     local_path.to_string(),
             server_root_id: "srv".to_string(),
-            download_mode:  "on_demand".to_string(),
-            read_only:      false,
-            paused:         false,
-            kind:           crate::db::ROOT_KIND_OWNED.to_string(),
+            ..sync_root(id, local_path)
         }
     }
 

@@ -12,10 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
-	"privasync/server/internal/api/middleware"
 	"privasync/server/internal/audit"
 	"privasync/server/internal/mail"
 	"privasync/server/internal/model"
@@ -148,23 +146,17 @@ const (
 // explicit and implicit directories — paginated by keyset on the
 // segment name. See ADR-0008.
 func (h *FileHandler) ListFiles(w http.ResponseWriter, r *http.Request) {
-	claims := middleware.ClaimsFromContext(r.Context())
-	rootID, err := uuid.Parse(chi.URLParam(r, "rootID"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrInvalidRootID, "invalid root id")
+	root, ok := requireSyncRoot(w, r, h.syncRoots)
+	if !ok {
 		return
 	}
-
-	if _, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID); err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
-		return
-	}
+	rootID := root.ID
 
 	prefix := r.URL.Query().Get("path")
 	if prefix == "" {
 		prefix = "/"
 	}
-	prefix, err = sanitizePath(prefix)
+	prefix, err := sanitizePath(prefix)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, ErrInvalidPath, "invalid path")
 		return
@@ -253,22 +245,17 @@ func (h *FileHandler) ListFiles(w http.ResponseWriter, r *http.Request) {
 // current sync root: direct-child count, all files in the subtree,
 // total bytes, newest file mtime.
 func (h *FileHandler) DirectoryStats(w http.ResponseWriter, r *http.Request) {
-	claims := middleware.ClaimsFromContext(r.Context())
-	rootID, err := uuid.Parse(chi.URLParam(r, "rootID"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrInvalidRootID, "invalid root id")
+	root, ok := requireSyncRoot(w, r, h.syncRoots)
+	if !ok {
 		return
 	}
-	if _, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID); err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
-		return
-	}
+	rootID := root.ID
 
 	dirPath := r.URL.Query().Get("path")
 	if dirPath == "" {
 		dirPath = "/"
 	}
-	dirPath, err = sanitizePath(dirPath)
+	dirPath, err := sanitizePath(dirPath)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, ErrInvalidPath, "invalid path")
 		return
@@ -302,17 +289,11 @@ func (h *FileHandler) DirectoryStats(w http.ResponseWriter, r *http.Request) {
 // merges in move_events, and an older client would otherwise see a
 // directory move as silently missing data.
 func (h *FileHandler) GetChanges(w http.ResponseWriter, r *http.Request) {
-	claims := middleware.ClaimsFromContext(r.Context())
-	rootID, err := uuid.Parse(chi.URLParam(r, "rootID"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrInvalidRootID, "invalid root id")
+	root, ok := requireSyncRoot(w, r, h.syncRoots)
+	if !ok {
 		return
 	}
-
-	if _, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID); err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
-		return
-	}
+	rootID := root.ID
 
 	if !requireFeedVersion(w, r) {
 		return
@@ -320,6 +301,7 @@ func (h *FileHandler) GetChanges(w http.ResponseWriter, r *http.Request) {
 
 	var sinceSeq int64
 	if s := r.URL.Query().Get("since"); s != "" {
+		var err error
 		sinceSeq, err = strconv.ParseInt(s, 10, 64)
 		if err != nil || sinceSeq < 0 {
 			writeError(w, http.StatusBadRequest, ErrInvalidSince, "invalid since parameter (expects a seq cursor)")
@@ -419,16 +401,11 @@ func statEntriesFor(paths []string, found []model.File) []fileStatEntry {
 // split the sibling `/files/delta` (GET, one path) vs `/files/delta/apply`
 // (POST, JSON body) already draws.
 func (h *FileHandler) FilesStat(w http.ResponseWriter, r *http.Request) {
-	claims := middleware.ClaimsFromContext(r.Context())
-	rootID, err := uuid.Parse(chi.URLParam(r, "rootID"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrInvalidRootID, "invalid root id")
+	root, ok := requireSyncRoot(w, r, h.syncRoots)
+	if !ok {
 		return
 	}
-	if _, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID); err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
-		return
-	}
+	rootID := root.ID
 
 	var body struct {
 		Paths []string `json:"paths"`

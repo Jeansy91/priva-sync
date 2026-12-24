@@ -22,7 +22,7 @@ import (
 // the actor who actually performed it, and the target root. Own-root writes
 // set Owner == Actor; shared-mount writes set Owner to the giver and Actor to
 // the recipient (ADR-0013). This is a code struct, not domain vocabulary — it
-// deliberately stays out of CONTEXT.md.
+// deliberately stays out of docs/glossary.md.
 type MutationContext struct {
 	Owner  uuid.UUID
 	Actor  uuid.UUID
@@ -52,6 +52,21 @@ func resolveMutationPath(w http.ResponseWriter, r *http.Request, basePath string
 	return resolveSubPath(w, basePath, sub, ErrInvalidPath)
 }
 
+// ifMatchVersion reads the If-Match header as a server_version (RFC 7232). An
+// absent header or `*` yields nil. It only parses: the error code and any
+// cleanup for a malformed value differ per caller.
+func ifMatchVersion(r *http.Request) (*int64, error) {
+	hdr := r.Header.Get("If-Match")
+	if hdr == "" || hdr == "*" {
+		return nil, nil
+	}
+	v, err := strconv.ParseInt(hdr, 10, 64)
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
 // parseIfMatch reads the If-Match header as an optimistic-concurrency
 // server_version (RFC 7232). An absent header (or `*`) means "no opinion"
 // and yields (nil, true) so a path collision routes through the real-conflict
@@ -59,16 +74,12 @@ func resolveMutationPath(w http.ResponseWriter, r *http.Request, basePath string
 // caller bails. Shared by every mutation that honours If-Match: own-root and
 // mount upload/move.
 func parseIfMatch(w http.ResponseWriter, r *http.Request) (*int64, bool) {
-	hdr := r.Header.Get("If-Match")
-	if hdr == "" || hdr == "*" {
-		return nil, true
-	}
-	v, err := strconv.ParseInt(hdr, 10, 64)
+	v, err := ifMatchVersion(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, ErrInvalidBody, "invalid If-Match header")
 		return nil, false
 	}
-	return &v, true
+	return v, true
 }
 
 // resolveSubPath joins sub under basePath through the escape guard and
