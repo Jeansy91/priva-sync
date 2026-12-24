@@ -70,11 +70,11 @@ func (h *AdminJobsHandler) Trigger(w http.ResponseWriter, r *http.Request) {
 	// running. RunOnce reports both error sentinels but we need them BEFORE
 	// detaching into a goroutine, otherwise the HTTP response is already 202.
 	if !h.reg.Has(id) {
-		writeError(w, http.StatusNotFound, "JOB_NOT_FOUND", "unknown job")
+		writeError(w, http.StatusNotFound, ErrJobNotFound, "unknown job")
 		return
 	}
 	if h.reg.IsRunning(id) {
-		writeError(w, http.StatusConflict, "JOB_RUNNING", "job already running")
+		writeError(w, http.StatusConflict, ErrJobRunning, "job already running")
 		return
 	}
 

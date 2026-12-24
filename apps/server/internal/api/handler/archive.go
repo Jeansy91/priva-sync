@@ -55,7 +55,7 @@ func (h *FileHandler) writeArchiveListing(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if !strings.EqualFold(filepath.Ext(cleanPath), ".zip") {
-		writeError(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_ARCHIVE_FORMAT",
+		writeError(w, http.StatusUnsupportedMediaType, ErrUnsupportedArchiveFormat,
 			"only .zip supported")
 		return
 	}
@@ -81,7 +81,7 @@ func (h *FileHandler) writeArchiveListing(w http.ResponseWriter, r *http.Request
 
 	reader, err := zip.NewReader(f, st.Size())
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "INVALID_ARCHIVE", "could not read archive")
+		writeError(w, http.StatusBadRequest, ErrInvalidArchive, "could not read archive")
 		return
 	}
 

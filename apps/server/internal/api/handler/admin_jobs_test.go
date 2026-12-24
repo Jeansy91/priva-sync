@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,6 +69,9 @@ func TestAdminJobs_TriggerUnknownReturns404(t *testing.T) {
 	if rr.Code != http.StatusNotFound {
 		t.Fatalf("code = %d, want 404", rr.Code)
 	}
+	if !strings.Contains(rr.Body.String(), `"JOB_NOT_FOUND"`) {
+		t.Errorf("body = %s, want JOB_NOT_FOUND", rr.Body.String())
+	}
 }
 
 func TestAdminJobs_TriggerRunsAsynchronously(t *testing.T) {
@@ -120,5 +124,8 @@ func TestAdminJobs_TriggerWhileRunningReturns409(t *testing.T) {
 	h.Trigger(rr2, req2)
 	if rr2.Code != http.StatusConflict {
 		t.Fatalf("second code = %d, want 409", rr2.Code)
+	}
+	if !strings.Contains(rr2.Body.String(), `"JOB_RUNNING"`) {
+		t.Errorf("body = %s, want JOB_RUNNING", rr2.Body.String())
 	}
 }

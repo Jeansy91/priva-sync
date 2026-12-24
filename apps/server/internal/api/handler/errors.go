@@ -166,6 +166,15 @@ const (
 	ErrQuotaExceeded = errcode.QuotaExceeded
 	ErrDiskFull      = "DISK_FULL"
 
+	// Archive preview and thumbnails
+	ErrUnsupportedArchiveFormat = "UNSUPPORTED_ARCHIVE_FORMAT"
+	ErrInvalidArchive           = "INVALID_ARCHIVE"
+	ErrUnsupportedThumbFormat   = "UNSUPPORTED_THUMB_FORMAT"
+
+	// Background jobs (admin)
+	ErrJobNotFound = "JOB_NOT_FOUND"
+	ErrJobRunning  = "JOB_RUNNING"
+
 	// Misc
 	ErrInvalidTarget = "INVALID_TARGET"
 
