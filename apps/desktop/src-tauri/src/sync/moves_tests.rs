@@ -1018,6 +1018,29 @@ async fn a_legacy_online_only_file_renamed_onto_another_unseen_is_not_lost() {
     mv.assert_async().await;
 }
 
+// ── deletions found by the walk, where files can be located ──────────────────
+
+#[tokio::test]
+async fn a_nested_deletion_found_by_the_walk_is_judged_before_it_is_a_delete() {
+    let w = World::new().await;
+    w.folder("/a", true);
+    w.folder("/a/b", true);
+    w.hydrated("/a/b/keep.txt");
+    w.hydrated("/a/b/gone.txt");
+    let status = |rel| w.db.get_file("root-1", rel).unwrap().unwrap().sync_status;
+
+    std::fs::remove_file(w.abs("/a/b/gone.txt")).unwrap();
+    w.walk();
+    assert_eq!(status("/a/b/gone.txt"), SyncStatus::Disappeared);
+
+    // At most the second look (ADR-0063).
+    for _ in 0..2 {
+        moves::resolve_vacated(&w.db, &w.fs, &w.root).unwrap();
+    }
+    assert_eq!(status("/a/b/gone.txt"), SyncStatus::PendingDelete);
+    assert_eq!(status("/a/b/keep.txt"), SyncStatus::Synced);
+}
+
 // ── in-sync state, blocked journal, unknown versions ─────────────────────────
 
 impl World {

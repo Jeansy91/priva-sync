@@ -543,9 +543,12 @@ fn is_locally_gone(db: &LocalDb, root_id: &str, base: &Path, db_path: &str) -> b
 /// carries both the per-entry classification and the per-directory
 /// deletion-detection driving the chunked path too. Test-only: production
 /// always goes through the chunked driver.
+///
+/// Without locating by id, so a missing file is staged as deleted on every
+/// platform; what Windows does instead is covered with `FakeFs`.
 #[cfg(test)]
 pub(crate) fn reconcile_local_inner(db: &LocalDb, root: &SyncRootEntry) -> Result<()> {
-    reconcile_local_with(db, &SystemFs, root)
+    reconcile_local_with(db, &super::local_fs::NoLocate, root)
 }
 
 #[cfg(test)]
@@ -1571,7 +1574,8 @@ mod tests {
         );
 
         let sync_now = tokio::sync::Notify::new();
-        walk_once(&db, &removes, &sync_now, &root).await.unwrap();
+        let fs = Arc::new(crate::sync::local_fs::NoLocate);
+        walk_once_with(&db, fs, &removes, &sync_now, &root).await.unwrap();
 
         assert_ne!(
             db.get_file(&root.id, "/docs/pulled-away.txt").unwrap().unwrap().sync_status,
