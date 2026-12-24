@@ -889,7 +889,9 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let none = server.mock("GET", mockito::Matcher::Any).expect(0).create_async().await;
         let db = Arc::new(crate::db::LocalDb::open(dir.path().join("db.sqlite")).unwrap());
-        let client = ApiClient::new(server.url(), Arc::new(TransferStats::default()));
+        // Without a token the download gives up before sending anything.
+        let mut client = ApiClient::new(server.url(), Arc::new(TransferStats::default()));
+        client.set_token("t");
         let ctx = Arc::new(crate::cloud_files::HydrationCtx {
             api: AuthedApi::new(Arc::new(tokio::sync::RwLock::new(client)), db.clone(), || {}),
             db,
@@ -926,7 +928,15 @@ mod tests {
 
         let read = server.mock("GET", mockito::Matcher::Any).with_status(500)
             .expect_at_least(1).create_async().await;
-        let _ = tokio::task::spawn_blocking(move || std::fs::read(&file)).await.unwrap();
+        // The failure has to reach Windows, or the read hangs for minutes.
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            tokio::task::spawn_blocking(move || std::fs::read(&file)),
+        )
+        .await
+        .expect("a failed download left the read waiting")
+        .unwrap();
+        assert!(outcome.is_err(), "read succeeded against a failing server");
         read.assert_async().await;
     }
 

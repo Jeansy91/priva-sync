@@ -10,7 +10,10 @@ use anyhow::{Context, Result};
 use tracing::{error, info, warn};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::NTSTATUS;
+use windows::Win32::Foundation::{
+    NTSTATUS, STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE, STATUS_CLOUD_FILE_NOT_IN_SYNC,
+    STATUS_CLOUD_FILE_UNSUCCESSFUL, STATUS_SUCCESS,
+};
 use windows::Win32::Storage::CloudFilters::{
     CfConnectSyncRoot, CfExecute, CfUpdateSyncProviderStatus,
     CF_CALLBACK_REGISTRATION,
@@ -120,10 +123,9 @@ unsafe extern "system" fn fetch_data_callback(
     );
     let Some((server_path, placeholder_version)) = target else {
         warn!("hydration of '{blob}' at '{on_disk}' refused: no unambiguous server path");
-        // STATUS_CLOUD_FILE_NOT_IN_SYNC, as below; a later read succeeds.
-        do_transfer(connection_key, transfer_key, request_key,
-                    required_offset, &[],
-                    NTSTATUS(0xC000_0392_u32 as i32));
+        // A later read succeeds.
+        fail_transfer(connection_key, transfer_key, request_key,
+                      required_offset, required_length, STATUS_CLOUD_FILE_NOT_IN_SYNC);
         return;
     };
 
@@ -159,20 +161,27 @@ unsafe extern "system" fn fetch_data_callback(
                 warn!(
                     "hydration of '{server_path}' aborted: placeholder is version {placeholder_version:?}, server answered {server_version:?}"
                 );
-                // STATUS_CLOUD_FILE_NOT_IN_SYNC = 0xC000_0392. Windows fails
-                // the read; the next reconcile cycle refreshes the placeholder
-                // and a retry then hydrates from one consistent version.
-                do_transfer(connection_key, transfer_key, request_key,
-                            required_offset, &[],
-                            NTSTATUS(0xC000_0392_u32 as i32));
+                // Windows fails the read; the next reconcile cycle refreshes
+                // the placeholder and a retry then hydrates from one
+                // consistent version.
+                fail_transfer(connection_key, transfer_key, request_key,
+                              required_offset, required_length, STATUS_CLOUD_FILE_NOT_IN_SYNC);
                 return;
             }
 
             let window = cloud_files::hydration_window(
                 &data, is_partial, required_offset, required_length,
             );
+            // Nothing to hand over is a failure too: Windows rejects an empty
+            // success and keeps the read waiting.
+            if window.is_empty() && required_length > 0 {
+                warn!("hydration of '{server_path}' got no data for offset {required_offset}");
+                fail_transfer(connection_key, transfer_key, request_key,
+                              required_offset, required_length, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+                return;
+            }
             do_transfer(connection_key, transfer_key, request_key,
-                        required_offset, window, NTSTATUS(0));
+                        required_offset, window, STATUS_SUCCESS);
 
             // Deliberately no DB write here. The placeholder's row already
             // carries the server's hash and version from the moment it was
@@ -183,10 +192,8 @@ unsafe extern "system" fn fetch_data_callback(
         }
         Err(e) => {
             error!("hydration failed for '{server_path}': {e}");
-            // STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE = 0xC000_00B5
-            do_transfer(connection_key, transfer_key, request_key,
-                        required_offset, &[],
-                        NTSTATUS(0xC000_00B5_u32 as i32));
+            fail_transfer(connection_key, transfer_key, request_key,
+                          required_offset, required_length, STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE);
         }
     }
 }
@@ -204,6 +211,33 @@ fn do_transfer(
     request_key:    i64,
     offset:         i64,
     data:           &[u8],
+    status:         NTSTATUS,
+) {
+    execute_transfer(connection_key, transfer_key, request_key,
+                     data.as_ptr() as *const c_void, offset, data.len() as i64, status);
+}
+
+/// Fail the requested range. `offset` and `length` have to name it: a length of
+/// 0 is rejected (0x8007017C), and Windows then waits out its own timeout.
+fn fail_transfer(
+    connection_key: CF_CONNECTION_KEY,
+    transfer_key:   i64,
+    request_key:    i64,
+    offset:         i64,
+    length:         i64,
+    status:         NTSTATUS,
+) {
+    execute_transfer(connection_key, transfer_key, request_key,
+                     std::ptr::null(), offset, length, status);
+}
+
+fn execute_transfer(
+    connection_key: CF_CONNECTION_KEY,
+    transfer_key:   i64,
+    request_key:    i64,
+    buffer:         *const c_void,
+    offset:         i64,
+    length:         i64,
     status:         NTSTATUS,
 ) {
     let op_info = CF_OPERATION_INFO {
@@ -225,8 +259,8 @@ fn do_transfer(
         td.Flags            = CF_OPERATION_TRANSFER_DATA_FLAG_NONE;
         td.CompletionStatus = status;
         td.Offset           = offset;
-        td.Buffer           = data.as_ptr() as *const c_void;
-        td.Length           = data.len() as i64;
+        td.Buffer           = buffer;
+        td.Length           = length;
     }
 
     unsafe {
