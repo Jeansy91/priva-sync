@@ -28,11 +28,16 @@ import (
 //   - shared_mounts_meta.go       — stats, download-token, single-file download
 //   - shared_mounts_lifecycle.go  — recipient "leave mount"
 
-// resolveMount loads the share by id and validates that the caller is its
+// mountFinder is the one lookup requireMount needs (ADR-0029).
+type mountFinder interface {
+	FindMountByGrant(ctx context.Context, grantID, targetUserID uuid.UUID) (*model.Share, error)
+}
+
+// requireMount loads the share by id and validates that the caller is its
 // target. Returns nil + writes the appropriate response (400/404/410) on
 // failure. Every mount-scoped handler goes through this so the permission
 // boundary lives in one place.
-func (h *ShareHandler) resolveMount(w http.ResponseWriter, r *http.Request) *model.Share {
+func requireMount(w http.ResponseWriter, r *http.Request, shares mountFinder) *model.Share {
 	claims := middleware.ClaimsFromContext(r.Context())
 	// The mount id in the URL is the recipient's grant id (ADR-0015). The repo
 	// resolves the aggregate scoped to the caller as recipient and overlays the
@@ -43,7 +48,7 @@ func (h *ShareHandler) resolveMount(w http.ResponseWriter, r *http.Request) *mod
 		writeError(w, http.StatusBadRequest, ErrInvalidShareID, "invalid share id")
 		return nil
 	}
-	share, err := h.shares.FindMountByGrant(r.Context(), grantID, claims.UserID)
+	share, err := shares.FindMountByGrant(r.Context(), grantID, claims.UserID)
 	if errors.Is(err, repository.ErrNotFound) {
 		writeError(w, http.StatusNotFound, ErrShareNotFound, "share not found")
 		return nil
@@ -57,6 +62,11 @@ func (h *ShareHandler) resolveMount(w http.ResponseWriter, r *http.Request) *mod
 		return nil
 	}
 	return share
+}
+
+// resolveMount is requireMount against the ShareHandler's share store.
+func (h *ShareHandler) resolveMount(w http.ResponseWriter, r *http.Request) *model.Share {
+	return requireMount(w, r, h.shares)
 }
 
 // mutationDeps bundles the collaborators the shared mutation bodies need.

@@ -70,7 +70,7 @@ func (h *FileHandler) ListArchive(w http.ResponseWriter, r *http.Request) {
 // inside a Shared Mount without direct access to the giver's root. For a
 // file-mount `path` is "/". See ADR-0012.
 func (h *FileHandler) MountArchive(w http.ResponseWriter, r *http.Request) {
-	share := h.resolveMountForThumb(w, r)
+	share := requireMount(w, r, h.shares)
 	if share == nil {
 		return
 	}

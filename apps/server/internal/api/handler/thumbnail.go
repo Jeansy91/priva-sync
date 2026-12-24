@@ -18,15 +18,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/tiff"
 	_ "golang.org/x/image/webp"
 
 	"privasync/server/internal/api/middleware"
-	"privasync/server/internal/model"
-	"privasync/server/internal/repository"
 )
 
 const (
@@ -206,7 +203,7 @@ func (h *FileHandler) Thumbnail(w http.ResponseWriter, r *http.Request) {
 // the caller is the target, then renders the thumb using the giver's
 // storage scope so the cache is shared across both surfaces.
 func (h *FileHandler) MountThumbnail(w http.ResponseWriter, r *http.Request) {
-	share := h.resolveMountForThumb(w, r)
+	share := requireMount(w, r, h.shares)
 	if share == nil {
 		return
 	}
@@ -215,34 +212,6 @@ func (h *FileHandler) MountThumbnail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.serveThumbnail(w, r, share.UserID, *share.SyncRootID, target)
-}
-
-// resolveMountForThumb mirrors ShareHandler.resolveMount; duplicated so
-// the thumbnail endpoint can live on FileHandler (which already owns
-// the heavy thumb rendering) without dragging in ShareHandler.
-func (h *FileHandler) resolveMountForThumb(w http.ResponseWriter, r *http.Request) *model.Share {
-	claims := middleware.ClaimsFromContext(r.Context())
-	// Mount id is the recipient's grant id (ADR-0015); resolve scoped to the
-	// caller and overlay the grant's can_write/expires_at.
-	grantID, err := uuid.Parse(chi.URLParam(r, "shareID"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrInvalidShareID, "invalid share id")
-		return nil
-	}
-	share, err := h.shares.FindMountByGrant(r.Context(), grantID, claims.UserID)
-	if errors.Is(err, repository.ErrNotFound) {
-		writeError(w, http.StatusNotFound, ErrShareNotFound, "share not found")
-		return nil
-	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
-		return nil
-	}
-	if share.ExpiresAt != nil && time.Now().After(*share.ExpiresAt) {
-		writeError(w, http.StatusGone, ErrShareExpired, "share expired")
-		return nil
-	}
-	return share
 }
 
 func (h *FileHandler) serveThumbnail(w http.ResponseWriter, r *http.Request, userID uuid.UUID, rootID uuid.UUID, filePath string) {
