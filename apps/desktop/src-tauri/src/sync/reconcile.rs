@@ -16,7 +16,10 @@ use super::{LocalChange, SyncEngine, adopt_server_files, apply_server_dir_entry,
 use super::engine_placeholders::record_dirty_dirs;
 use super::predicates::{detect_renames, merge_prefix_moves, RenamePlan};
 use super::retry::{compute_next_retry, with_retry};
-use super::paths::{canonicalize_server_path, check_server_path, vet_server_path};
+use super::paths::{
+    canonicalize_server_path, check_server_path, resolve_row_path, takes_over_nfc_file,
+    vet_server_path,
+};
 use super::ignore::IgnoreMatcher;
 use super::failure::{record_failure, materialise_conflict};
 use super::download::{stage_download, ExpectedContent};
@@ -338,8 +341,16 @@ impl SyncEngine {
                 continue;
             };
             let (old, new) = (&old, &new);
-            let old_abs = base.join(old.trim_start_matches('/'));
-            let new_abs = base.join(new.trim_start_matches('/'));
+            let (old_abs, new_abs) = match (
+                resolve_row_path(&self.db, &root.id, base, old),
+                resolve_row_path(&self.db, &root.id, base, new),
+            ) {
+                (Ok(old_abs), Ok(new_abs)) => (old_abs, new_abs),
+                (Err(e), _) | (_, Err(e)) => {
+                    warn!("rename '{old}'->'{new}': cannot resolve: {e}");
+                    continue;
+                }
+            };
 
             // Suppress the watcher delete for the path we are vacating.
             self.note_server_initiated_remove(&root.id, old);
@@ -506,7 +517,15 @@ impl SyncEngine {
             }
         }
 
-        let local_path = base.join(entry.path.trim_start_matches('/'));
+        if takes_over_nfc_file(&self.db, &root.id, base, &entry.path)? {
+            warn!(
+                "server path '{}' skipped: it differs only in Unicode normalisation from a \
+                 synced file",
+                entry.path,
+            );
+            return Ok(());
+        }
+        let local_path = resolve_row_path(&self.db, &root.id, base, &entry.path)?;
 
         // An open conflict is the user's to resolve: skip the normal download /
         // "already in sync" handling, which would otherwise re-mark the row
@@ -693,7 +712,7 @@ impl SyncEngine {
                 .unwrap_or(0);
 
             let outcome = cloud_files::ensure_placeholder(
-                Path::new(&root.local_path),
+                local_path,
                 &PlaceholderInfo {
                     relative_path: &entry.path,
                     size:          entry.size,
@@ -1072,5 +1091,24 @@ mod tests {
         let (cursor, should_continue) = next_pagination_step(9, &page);
         assert_eq!(cursor, 9, "an empty page has nothing to advance to");
         assert!(!should_continue, "an empty page must never continue, even if next_cursor were set");
+    }
+
+    // The disk steps of a server update, as `apply_server_change` performs
+    // them: resolve the row's path, stage next to it, publish onto it.
+    #[test]
+    fn a_server_update_replaces_the_nfd_file_instead_of_adding_an_nfc_one() {
+        let (tmp, db, root) = rename_fixture();
+        let dir = tmp.path().join("root");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cafe\u{0301}.txt"), b"old").unwrap();
+        let rel = "/caf\u{00E9}.txt";
+
+        let local = resolve_row_path(&db, &root.id, Path::new(&root.local_path), rel).unwrap();
+        crate::sync::download::StagedDownload::staged_for_test(&local, b"new")
+            .publish(&local)
+            .unwrap();
+
+        assert_eq!(std::fs::read(dir.join("cafe\u{0301}.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
 }

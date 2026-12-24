@@ -1,13 +1,20 @@
 //! Path validation + manipulation helpers shared across the sync engine.
 //!
-//! All functions are pure and self-contained — they receive paths/strings and
-//! return decisions, no I/O against state. This keeps them trivially testable
-//! and independent of `SyncEngine`.
+//! All functions are self-contained and independent of `SyncEngine`, which
+//! keeps them trivially testable. Most are pure; the ones that turn a DB or
+//! server path into a local path (ADR-0099) read the filesystem and, where one
+//! row has to be told apart from another, the DB.
 
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use anyhow::Result;
+use tracing::warn;
+use unicode_normalization::UnicodeNormalization as _;
 
-use crate::db::SyncRootEntry;
+use crate::db::{LocalDb, SyncRootEntry};
 
 pub(super) fn find_root<'a>(roots: &'a [SyncRootEntry], path: &Path) -> Option<&'a SyncRootEntry> {
     roots.iter().find(|r| path.starts_with(&r.local_path))
@@ -81,13 +88,22 @@ pub(super) fn has_windows_invalid_chars(server_path: &str) -> bool {
 /// existing entry in `parent_dir` but differs in exact spelling.
 fn case_collision(parent_dir: &Path, component: &str) -> bool {
     let Ok(entries) = std::fs::read_dir(parent_dir) else { return false };
+    // Compared in NFC: the on-disk name may be spelled NFD (ADR-0099), which
+    // must neither hide a difference in case nor count as one.
+    let component = composed(component.into());
     let lower = component.to_lowercase();
     entries
         .filter_map(|e| e.ok())
         .any(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
+            let name = e.file_name();
+            let name = composed(name.to_string_lossy());
             name.to_lowercase() == lower && name != component
         })
+}
+
+/// `name` in NFC; an ASCII name already is, and is passed through untouched.
+fn composed(name: Cow<'_, str>) -> Cow<'_, str> {
+    if name.is_ascii() { name } else { Cow::Owned(name.nfc().collect()) }
 }
 
 /// A platform problem with a server-side path, discovered before we touch the
@@ -165,11 +181,14 @@ pub(super) fn check_server_path_on(
 
     // Case-sensitivity collision (case-insensitive FS). Blocking.
     let mut dir = base.to_path_buf();
-    for component in server_path.split('/').filter(|s| !s.is_empty()) {
+    let mut components = server_path.split('/').filter(|s| !s.is_empty()).peekable();
+    while let Some(component) = components.next() {
         if case_collision(&dir, component) {
             return Some(PathIssue::CaseCollision);
         }
-        dir.push(component);
+        if components.peek().is_some() {
+            dir = resolve(&dir, component, false).unwrap_or_else(|_| dir.join(component));
+        }
     }
 
     // Path length — MAX_PATH is a Windows concern. Non-blocking.
@@ -202,16 +221,290 @@ pub(super) fn vet_server_path_on(base: &Path, raw: &str, long_paths: bool, windo
 /// Normalises Unicode to NFC so paths from different platforms (macOS NFD,
 /// Windows NFC/UTF-16) compare correctly.
 pub(super) fn relative_path(base: &Path, path: &Path) -> Result<String> {
-    use unicode_normalization::UnicodeNormalization as _;
+    // NFC-normalise so macOS NFD filenames stored in the DB match NFC paths
+    // received from other clients or the server.
+    Ok(raw_relative_path(base, path)?.nfc().collect())
+}
+
+/// [`relative_path`] with the names spelled exactly as they are on disk.
+pub(super) fn raw_relative_path(base: &Path, path: &Path) -> Result<String> {
     let rel = path.strip_prefix(base)
         .map_err(|_| anyhow::anyhow!("path not under base"))?
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("non-UTF8 path"))?
         .replace('\\', "/");
-    // NFC-normalise so macOS NFD filenames stored in the DB match NFC paths
-    // received from other clients or the server.
+    Ok(format!("/{rel}"))
+}
+
+fn plain_join(base: &Path, rel: &str) -> PathBuf {
+    rel.split('/').filter(|s| !s.is_empty())
+        .fold(base.to_path_buf(), |dir, part| dir.join(part))
+}
+
+fn is_not_there(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+}
+
+/// Whether an entry (of any kind, links not followed) exists at `path`. Only
+/// "nothing there" is `false`; every other failure is an error, so that it can
+/// never be mistaken for a deletion.
+fn entry_exists(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if is_not_there(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Turn a DB/server path into the local path of the entry it names (ADR-0099).
+///
+/// Rows and server paths are NFC, but the name on disk may be NFD, which
+/// Windows and Linux treat as a different name. The exact spelling always
+/// wins. Otherwise an NFC component also matches any name whose NFC form
+/// equals it: the NFD spelling first, then the rest in name order. A component
+/// that is not NFC itself only matches exactly.
+///
+/// Where nothing exists, the result is the path to create: below the deepest
+/// existing directory in its on-disk spelling, the remainder as given. An
+/// error means the filesystem did not answer, never that the file is gone.
+pub(crate) fn resolve_local_path(base: &Path, rel: &str) -> io::Result<PathBuf> {
+    resolve(base, rel, true)
+}
+
+/// The non-ASCII names of the directories listed during one resolution, so
+/// that none is listed twice.
+type Listings = HashMap<PathBuf, Vec<String>>;
+
+/// [`resolve_local_path`]; without `search` only the exact and the NFD spelling
+/// are tried, which costs a stat each and never lists a directory.
+fn resolve(base: &Path, rel: &str, search: bool) -> io::Result<PathBuf> {
+    let plain = plain_join(base, rel);
+    if rel.is_ascii() || entry_exists(&plain)? {
+        return Ok(plain);
+    }
+    let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    let mut listings = search.then(Listings::new);
+    if let Some(found) = find_existing(base, base, &parts, &mut listings)? {
+        return Ok(found);
+    }
+
+    let mut dir = base.to_path_buf();
+    let mut rest = parts.as_slice();
+    while let Some((part, tail)) = rest.split_first() {
+        let mut spellings = quick_spellings(base, &dir, part)?;
+        if spellings.is_empty() {
+            spellings = scanned_spellings(base, &dir, part, &mut listings)?;
+        }
+        let Some(found) = spellings.into_iter().next() else { break };
+        dir = found;
+        rest = tail;
+    }
+    Ok(rest.iter().fold(dir, |dir, part| dir.join(part)))
+}
+
+/// The existing entry `parts` names below `dir`. Backtracks, because two
+/// directories can differ in normalisation only and each hold different files.
+/// A directory is only listed when the exact and the NFD spelling led nowhere.
+fn find_existing(
+    root: &Path, dir: &Path, parts: &[&str], listings: &mut Option<Listings>,
+) -> io::Result<Option<PathBuf>> {
+    let Some((part, rest)) = parts.split_first() else {
+        return Ok(Some(dir.to_path_buf()));
+    };
+    for candidate in quick_spellings(root, dir, part)? {
+        if let Some(found) = find_existing(root, &candidate, rest, listings)? {
+            return Ok(Some(found));
+        }
+    }
+    for candidate in scanned_spellings(root, dir, part, listings)? {
+        if let Some(found) = find_existing(root, &candidate, rest, listings)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether other spellings may stand in for this component.
+fn has_other_spellings(part: &str) -> bool {
+    !part.is_ascii() && part.nfc().eq(part.chars())
+}
+
+/// The exact and the NFD spelling, as far as they exist: one stat each.
+fn quick_spellings(root: &Path, dir: &Path, part: &str) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    let exact = dir.join(part);
+    if entry_exists(&exact)? {
+        found.push(exact);
+    }
+    let decomposed: String = part.nfd().collect();
+    if has_other_spellings(part) && decomposed != part {
+        let candidate = dir.join(&decomposed);
+        if entry_exists(&candidate)? {
+            ensure_stays_inside(root, &candidate)?;
+            found.push(candidate);
+        }
+    }
+    Ok(found)
+}
+
+/// Every further spelling of `part` in `dir`, found by listing it. Nothing
+/// without `listings`.
+fn scanned_spellings(
+    root: &Path, dir: &Path, part: &str, listings: &mut Option<Listings>,
+) -> io::Result<Vec<PathBuf>> {
+    let Some(listings) = listings.as_mut().filter(|_| has_other_spellings(part)) else {
+        return Ok(Vec::new());
+    };
+    if !listings.contains_key(dir) {
+        listings.insert(dir.to_path_buf(), non_ascii_names(dir)?);
+    }
+    let decomposed: String = part.nfd().collect();
+    let mut names: Vec<&String> = listings[dir].iter()
+        .filter(|name| *name != part && **name != decomposed && name.nfc().eq(part.chars()))
+        .collect();
+    names.sort();
+    names.into_iter()
+        .map(|name| {
+            let candidate = dir.join(name);
+            ensure_stays_inside(root, &candidate)?;
+            Ok(candidate)
+        })
+        .collect()
+}
+
+/// The names in `dir` that can be another spelling of something: an ASCII name
+/// never is.
+fn non_ascii_names(dir: &Path) -> io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if is_not_there(&e) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let Ok(name) = entry?.file_name().into_string() else { continue };
+        if !name.is_ascii() {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+/// A link reached through another spelling must not lead out of the sync root:
+/// a plain join would never have followed it.
+fn ensure_stays_inside(root: &Path, candidate: &Path) -> io::Result<()> {
+    if !std::fs::symlink_metadata(candidate)?.file_type().is_symlink() {
+        return Ok(());
+    }
+    let inside = std::fs::canonicalize(candidate)
+        .and_then(|target| Ok(target.starts_with(std::fs::canonicalize(root)?)))
+        .unwrap_or(false);
+    if inside {
+        return Ok(());
+    }
+    Err(io::Error::other(format!("link leads outside the sync root: {}", candidate.display())))
+}
+
+/// [`resolve_local_path`] for the row `rel`: a file that has a row under its
+/// exact on-disk spelling is not handed to a second row (ADR-0099). Such a pair
+/// needs a server path in NFD, which is kept as sent.
+///
+/// Directories are only listed for a path that has a row. Without one (every
+/// first download) nothing can be taken for deleted, and listing the parent
+/// each time would grow quadratically.
+pub(crate) fn resolve_row_path(
+    db: &LocalDb, root_id: &str, base: &Path, rel: &str,
+) -> io::Result<PathBuf> {
+    let tracked = !rel.is_ascii()
+        && db.get_file(root_id, rel).map_err(io::Error::other)?.is_some();
+    let path = resolve(base, rel, tracked)?;
+    if !rel.is_ascii() {
+        let raw = raw_relative_path(base, &path).map_err(io::Error::other)?;
+        if raw.trim_start_matches('/') != rel.trim_start_matches('/')
+            && db.get_file(root_id, &raw).map_err(io::Error::other)?.is_some()
+        {
+            return Ok(plain_join(base, rel));
+        }
+    }
+    Ok(path)
+}
+
+/// The DB key of an on-disk path: the NFC form, unless a row already carries
+/// the exact spelling (a path the server holds in NFD).
+pub(super) fn row_key(db: &LocalDb, root_id: &str, base: &Path, path: &Path) -> Result<String> {
+    let raw = raw_relative_path(base, path)?;
+    let normalised: String = raw.nfc().collect();
+    if raw != normalised && db.get_file(root_id, &raw)?.is_some() {
+        return Ok(raw);
+    }
+    Ok(normalised)
+}
+
+/// Whether the entry at `path` is the one the row `key` stands for. Of two
+/// names that differ in normalisation only, one is; staging the other as well
+/// would let hash and size of the row flip back and forth.
+pub(super) fn is_row_file(base: &Path, path: &Path, key: &str) -> bool {
+    if raw_relative_path(base, path).is_ok_and(|raw| raw == key) {
+        return true;
+    }
+    let target = match resolve_local_path(base, key) {
+        Ok(target) => target,
+        Err(e) => {
+            warn!("cannot resolve '{key}': {e}");
+            return false;
+        }
+    };
+    // By identity too: on macOS both spellings open the same file.
+    if target == path
+        || matches!(
+            (crate::identity::read(&target), crate::identity::read(path)),
+            (Ok(a), Ok(b)) if a == b
+        )
+    {
+        return true;
+    }
+    static REPORTED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+    if target.exists()
+        && REPORTED.lock().is_ok_and(|mut seen| {
+            seen.get_or_insert_default().insert(path.to_path_buf())
+        })
+    {
+        warn!(
+            "not synced: '{}' differs from '{}' only in Unicode normalisation",
+            path.display(), target.display(),
+        );
+    }
+    false
+}
+
+/// Whether applying the server path `rel`, spelled other than NFC, would write
+/// onto the file the NFC row has under exactly this spelling. It has no row of
+/// its own yet, so the file is the NFC row's and must be left to it.
+pub(super) fn takes_over_nfc_file(
+    db: &LocalDb, root_id: &str, base: &Path, rel: &str,
+) -> Result<bool> {
     let normalised: String = rel.nfc().collect();
-    Ok(format!("/{normalised}"))
+    if normalised == rel
+        || db.get_file(root_id, rel)?.is_some()
+        || db.get_file(root_id, &normalised)?.is_none()
+    {
+        return Ok(false);
+    }
+    let own = plain_join(base, rel);
+    Ok(resolve_local_path(base, &normalised)? == own && entry_exists(&own)?)
+}
+
+/// The row's file when it is still on disk under a spelling other than the one
+/// a watcher event reported as removed: a rename that only changed the
+/// normalisation, or the removal of a second spelling.
+pub(super) fn surviving_spelling(
+    db: &LocalDb, root_id: &str, base: &Path, rel: &str, removed: &Path,
+) -> io::Result<Option<PathBuf>> {
+    if rel.is_ascii() {
+        return Ok(None);
+    }
+    let target = resolve_row_path(db, root_id, base, rel)?;
+    Ok((target != removed && entry_exists(&target)?).then_some(target))
 }
 
 /// Remove a local path — file or directory. Returns `true` if anything was
@@ -468,6 +761,192 @@ mod tests {
         let issue = check_server_path(base, &long_illegal, false).expect("illegal path must warn");
         assert_eq!(issue.code(), "invalid_chars");
         assert!(issue.blocking());
+    }
+
+    const NFC: &str = "caf\u{00E9}";
+    const NFD: &str = "cafe\u{0301}";
+
+    fn put(base: &Path, rel: &str) -> PathBuf {
+        let path = base.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, rel.as_bytes()).unwrap();
+        path
+    }
+
+    fn resolve(base: &Path, rel: &str) -> PathBuf {
+        resolve_local_path(base, rel).unwrap()
+    }
+
+    #[test]
+    fn resolves_ascii_and_exact_paths_as_a_plain_join() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        assert_eq!(resolve(base, "/a/b.txt"), base.join("a/b.txt"));
+        put(base, &format!("{NFC}.txt"));
+        put(base, &format!("{NFD}.txt"));
+        assert_eq!(resolve(base, &format!("/{NFC}.txt")), base.join(format!("{NFC}.txt")),
+            "the exact spelling wins over its twin");
+        assert_eq!(resolve(base, &format!("/{NFD}.txt")), base.join(format!("{NFD}.txt")));
+    }
+
+    #[test]
+    fn resolves_an_nfd_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = put(tmp.path(), &format!("{NFD}.txt"));
+        assert_eq!(resolve(tmp.path(), &format!("/{NFC}.txt")), file);
+    }
+
+    #[test]
+    fn resolves_an_ascii_file_below_an_nfd_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = put(tmp.path(), &format!("{NFD}/sub/a.txt"));
+        assert_eq!(resolve(tmp.path(), &format!("/{NFC}/sub/a.txt")), file);
+    }
+
+    #[test]
+    fn resolves_a_mixed_spelling() {
+        let tmp = tempfile::tempdir().unwrap();
+        // First letter composed, second decomposed: neither NFC nor NFD.
+        let file = put(tmp.path(), "\u{00E4}-o\u{0308}.txt");
+        assert_eq!(resolve(tmp.path(), "/\u{00E4}-\u{00F6}.txt"), file);
+    }
+
+    #[test]
+    fn a_mixed_spelling_is_only_searched_for_a_path_with_a_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("root");
+        let file = put(&base, "\u{00E4}-o\u{0308}.txt");
+        let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let rel = "/\u{00E4}-\u{00F6}.txt";
+
+        assert_eq!(resolve_row_path(&db, "r", &base, rel).unwrap(), base.join(&rel[1..]));
+        db.upsert_file("r", rel, 1, 1, b"h", "synced", None).unwrap();
+        assert_eq!(resolve_row_path(&db, "r", &base, rel).unwrap(), file);
+    }
+
+    #[test]
+    fn a_missing_path_is_the_plain_join() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rel = format!("/{NFC}/{NFC}.txt");
+        assert_eq!(resolve(tmp.path(), &rel), tmp.path().join(&rel[1..]));
+    }
+
+    #[test]
+    fn a_new_file_goes_into_the_existing_nfd_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(NFD)).unwrap();
+        assert_eq!(
+            resolve(tmp.path(), &format!("/{NFC}/new/{NFC}.txt")),
+            tmp.path().join(NFD).join("new").join(format!("{NFC}.txt")),
+        );
+    }
+
+    #[test]
+    fn twin_directories_each_keep_their_own_files_reachable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let only_nfd = put(tmp.path(), &format!("{NFD}/old.txt"));
+        let in_both = put(tmp.path(), &format!("{NFC}/both.txt"));
+        put(tmp.path(), &format!("{NFD}/both.txt"));
+        assert_eq!(resolve(tmp.path(), &format!("/{NFC}/old.txt")), only_nfd);
+        assert_eq!(resolve(tmp.path(), &format!("/{NFC}/both.txt")), in_both);
+        let key = format!("/{NFC}/both.txt");
+        assert!(!is_row_file(tmp.path(), &tmp.path().join(NFD).join("both.txt"), &key));
+        assert!(is_row_file(tmp.path(), &only_nfd, &format!("/{NFC}/old.txt")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_parent_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let locked = tmp.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root ignores permission bits; nothing to observe then.
+        if std::fs::read_dir(&locked).is_err() {
+            assert!(resolve_local_path(tmp.path(), &format!("/locked/{NFC}.txt")).is_err());
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // Works as root too: the OS rejects a NUL byte with a non-NotFound error.
+    #[test]
+    fn a_failing_stat_is_an_error_not_a_missing_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(resolve_local_path(tmp.path(), &format!("/{NFC}\0")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_spelling_is_not_followed_out_of_the_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, outside) = (tmp.path().join("root"), tmp.path().join("outside"));
+        std::fs::create_dir_all(&root).unwrap();
+        put(&outside, "a.txt");
+        std::os::unix::fs::symlink(&outside, root.join(NFD)).unwrap();
+        assert!(resolve_local_path(&root, &format!("/{NFC}/a.txt")).is_err());
+    }
+
+    #[test]
+    fn a_file_with_its_own_row_is_not_given_to_the_nfc_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("root");
+        let file = put(&base, &format!("{NFD}.txt"));
+        let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let (nfc, nfd) = (format!("/{NFC}.txt"), format!("/{NFD}.txt"));
+
+        assert_eq!(row_key(&db, "r", &base, &file).unwrap(), nfc);
+        assert_eq!(resolve_row_path(&db, "r", &base, &nfc).unwrap(), file);
+
+        db.upsert_file("r", &nfd, 1, 1, b"h", "synced", None).unwrap();
+        assert_eq!(row_key(&db, "r", &base, &file).unwrap(), nfd);
+        assert_eq!(resolve_row_path(&db, "r", &base, &nfc).unwrap(), base.join(&nfc[1..]));
+        assert_eq!(resolve_row_path(&db, "r", &base, &nfd).unwrap(), file);
+    }
+
+    #[test]
+    fn an_nfd_server_path_must_not_take_over_the_nfc_rows_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("root");
+        put(&base, &format!("{NFD}.txt"));
+        let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let (nfc, nfd) = (format!("/{NFC}.txt"), format!("/{NFD}.txt"));
+
+        assert!(!takes_over_nfc_file(&db, "r", &base, &nfd).unwrap(), "no NFC row yet");
+        db.upsert_file("r", &nfc, 1, 1, b"h", "synced", None).unwrap();
+        assert!(takes_over_nfc_file(&db, "r", &base, &nfd).unwrap());
+        assert!(!takes_over_nfc_file(&db, "r", &base, &nfc).unwrap());
+        put(&base, &format!("{NFC}.txt"));
+        assert!(!takes_over_nfc_file(&db, "r", &base, &nfd).unwrap(), "each has its own file");
+    }
+
+    #[test]
+    fn a_normalisation_rename_leaves_a_surviving_spelling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("root");
+        let old = put(&base, &format!("{NFD}.txt"));
+        let new = base.join(format!("{NFC}.txt"));
+        std::fs::rename(&old, &new).unwrap();
+        let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let rel = format!("/{NFC}.txt");
+
+        assert_eq!(surviving_spelling(&db, "r", &base, &rel, &old).unwrap(), Some(new.clone()));
+        std::fs::rename(&new, &old).unwrap();
+        assert_eq!(surviving_spelling(&db, "r", &base, &rel, &new).unwrap(), Some(old.clone()));
+        std::fs::remove_file(&old).unwrap();
+        assert_eq!(surviving_spelling(&db, "r", &base, &rel, &old).unwrap(), None);
+    }
+
+    #[test]
+    fn case_collision_sees_through_an_nfd_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), &format!("{NFD}/{NFD}.txt"));
+        let upper = format!("/{NFC}/CAF\u{00C9}.txt");
+        assert_eq!(
+            check_server_path_on(tmp.path(), &upper, true, true),
+            Some(PathIssue::CaseCollision),
+        );
+        assert_eq!(check_server_path_on(tmp.path(), &format!("/{NFC}/{NFC}.txt"), true, true), None);
     }
 
     #[test]

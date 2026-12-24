@@ -94,7 +94,8 @@ export function TrashListTable(props: TrashListTableProps) {
                     shiftDownRef.current = false
                     const anchorId = anchorIdRef.current
                     if (shift && anchorId) {
-                      const ids = entries.map((x) => x.id)
+                      // In the order shown, which is what the user drags the range over.
+                      const ids = sortedEntries.map((x) => x.id)
                       const a = ids.indexOf(anchorId)
                       const b = ids.indexOf(entry.id)
                       if (a >= 0 && b >= 0) {

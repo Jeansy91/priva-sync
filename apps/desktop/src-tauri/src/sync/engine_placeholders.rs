@@ -5,7 +5,7 @@ use tracing::{info, warn};
 use crate::cloud_files::{self, ConvertOutcome};
 use crate::db::SyncRootEntry;
 
-use super::SyncEngine;
+use super::{resolve_local_path, resolve_row_path, SyncEngine};
 
 /// Collector behind [`SyncEngine::dirty_dirs`]: sync-root id → the relative
 /// directory paths whose Explorer status that root's current cycle invalidated.
@@ -94,7 +94,7 @@ impl SyncEngine {
 
         let base = Path::new(&root.local_path);
         for rel in &dirs {
-            let abs = base.join(rel.trim_start_matches('/').replace('/', "\\"));
+            let Ok(abs) = resolve_local_path(base, rel) else { continue };
             // The directory may have been removed again in the same cycle.
             if !abs.is_dir() {
                 continue;
@@ -163,7 +163,9 @@ impl SyncEngine {
         while let Some((page, next)) = self.next_dehydrated_page(root, &base, &cursor).await? {
             cursor = next;
             for rel in page {
-                let path = base.join(rel.trim_start_matches('/'));
+                let Ok(path) = resolve_row_path(&self.db, &root.id, &base, &rel) else {
+                    continue;
+                };
                 done += 1;
                 // The count came from a sweep that ran before this one; a file
                 // dehydrated in between would push `done` past it.
@@ -233,7 +235,8 @@ impl SyncEngine {
                 let Some(last) = paths.last().cloned() else { return Ok(None) };
                 let dehydrated: Vec<String> = paths.into_iter()
                     .filter(|rel| {
-                        cloud_files::is_dehydrated(&base.join(rel.trim_start_matches('/')))
+                        resolve_row_path(&db, &root_id, &base, rel)
+                            .is_ok_and(|path| cloud_files::is_dehydrated(&path))
                     })
                     .collect();
                 cursor = last;

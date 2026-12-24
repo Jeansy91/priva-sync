@@ -31,7 +31,7 @@ use crate::db::{LocalDb, SyncRootEntry};
 use super::SyncEngine;
 use super::engine_loop::root_is_skipped;
 use super::ignore;
-use super::paths::relative_path;
+use super::paths::{is_row_file, relative_path, resolve_row_path, row_key};
 use super::{is_server_initiated_remove, ServerRemoves};
 use super::hash_file;
 
@@ -450,8 +450,7 @@ async fn walk_once(
         if top_level_seen.contains(&db_path) {
             continue;
         }
-        let local_child = base.join(db_path.trim_start_matches('/'));
-        if !local_child.exists() {
+        if is_locally_gone(db, &root.id, &base, &db_path) {
             // Absent because *we* removed it a moment ago, on the server's
             // orders — the pull writes that note before it deletes. Staging a
             // delete for it would send the removal back to the server as if
@@ -468,6 +467,25 @@ async fn walk_once(
     // Clear the checkpoint — a fully completed walk starts fresh next time.
     checkpoint.clear();
     Ok(resumed)
+}
+
+/// Whether the file or directory of the row `db_path` is definitely gone. Only
+/// "nothing there" counts: a path the filesystem refuses to answer for must
+/// never be staged as deleted.
+fn is_locally_gone(db: &LocalDb, root_id: &str, base: &Path, db_path: &str) -> bool {
+    let probed = resolve_row_path(db, root_id, base, db_path)
+        .and_then(|path| match std::fs::metadata(path) {
+            Ok(_) => Ok(false),
+            Err(e) if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory,
+            ) => Ok(true),
+            Err(e) => Err(e),
+        });
+    probed.unwrap_or_else(|e| {
+        warn!("reconcile: cannot check '{db_path}': {e}");
+        false
+    })
 }
 
 /// Run the whole walk to completion in one call, in-process — the
@@ -606,8 +624,7 @@ fn reconcile_directory(
         if seen_names.contains(&db_path) {
             continue;
         }
-        let local_child = base.join(db_path.trim_start_matches('/'));
-        if !local_child.exists() {
+        if is_locally_gone(db, &root.id, base, &db_path) {
             // See the identical check in `walk_once`: a path the pull just
             // removed on the server's orders is not a local deletion, and
             // since the walk runs alongside the pull (ADR-0056) it can now
@@ -629,8 +646,12 @@ fn reconcile_directory(
     if matcher.is_ignored_db_path(dir_path, true) {
         return Ok(false);
     }
+    let key = row_key(db, &root.id, base, dir)?;
+    if !is_row_file(base, dir, &key) {
+        return Ok(false);
+    }
 
-    if let Ok(Some(known)) = db.get_file(&root.id, dir_path) {
+    if let Ok(Some(known)) = db.get_file(&root.id, &key) {
         if known.is_dir && known.sync_status == "synced" {
             return Ok(true);
         }
@@ -639,8 +660,8 @@ fn reconcile_directory(
             return Ok(true);
         }
     }
-    info!("reconcile: staging empty dir for upload: {}", dir_path);
-    db.upsert_dir(&root.id, dir_path, "pending")?;
+    info!("reconcile: staging empty dir for upload: {}", key);
+    db.upsert_dir(&root.id, &key, "pending")?;
     Ok(true)
 }
 
@@ -666,7 +687,7 @@ fn reconcile_one_file_entry(
         return Ok(false);
     }
 
-    let rel = match relative_path(base, local_path) {
+    let rel = match row_key(db, &root.id, base, local_path) {
         Ok(r) => r,
         Err(_) => return Ok(false),
     };
@@ -677,6 +698,11 @@ fn reconcile_one_file_entry(
         if let Err(e) = cloud_files::mark_excluded(local_path, &rel) {
             warn!("mark_excluded failed for {}: {e:#}", local_path.display());
         }
+        return Ok(false);
+    }
+
+    // A second spelling of another file's name: that one stands for the row.
+    if !is_row_file(base, local_path, &rel) {
         return Ok(false);
     }
 
@@ -1500,5 +1526,74 @@ mod tests {
             "the part before it is skipped, not re-staged — that is what makes \
              a resume cheap; the full pass that follows covers it",
         );
+    }
+
+    #[test]
+    fn a_tracked_nfd_file_is_deleted_only_once_it_is_really_gone() {
+        let tmp = TempDir::new();
+        let root_path = tmp.path().join("root");
+        let dir = root_path.join("o\u{0308}");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cafe\u{0301}.txt"), b"x").unwrap();
+        std::fs::write(root_path.join("cafe\u{0301}.txt"), b"x").unwrap();
+        let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = test_root("root-1", &root_path);
+        let rows = ["/caf\u{00E9}.txt", "/\u{00F6}/caf\u{00E9}.txt"];
+
+        reconcile_local_inner(&db, &root).unwrap();
+        for rel in rows {
+            db.set_synced(&root.id, rel, b"h").unwrap();
+        }
+        // The deletion scan re-stats every row the listing did not mark seen.
+        for rel in rows {
+            assert!(!is_locally_gone(&db, &root.id, &root_path, rel), "{rel}");
+        }
+
+        std::fs::remove_file(root_path.join("cafe\u{0301}.txt")).unwrap();
+        reconcile_local_inner(&db, &root).unwrap();
+        let status = |rel| db.get_file(&root.id, rel).unwrap().unwrap().sync_status;
+        assert_eq!(status(rows[0]), "pending_delete");
+        assert_ne!(status(rows[1]), "pending_delete");
+    }
+
+    #[test]
+    fn a_row_below_an_unanswering_path_is_not_staged_as_deleted() {
+        let tmp = TempDir::new();
+        let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        assert!(!is_locally_gone(&db, "r", tmp.path(), "/caf\u{00E9}\0"));
+    }
+
+    #[test]
+    fn of_two_spellings_only_the_nfc_one_is_staged() {
+        let tmp = TempDir::new();
+        let root_path = tmp.path().join("root");
+        std::fs::create_dir_all(&root_path).unwrap();
+        std::fs::write(root_path.join("cafe\u{0301}.txt"), b"decomposed").unwrap();
+        std::fs::write(root_path.join("caf\u{00E9}.txt"), b"nfc").unwrap();
+        let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = test_root("root-1", &root_path);
+
+        reconcile_local_inner(&db, &root).unwrap();
+
+        let rows = db.list_all_files(&root.id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].size, 3);
+    }
+
+    #[test]
+    fn a_file_with_an_nfd_row_is_not_staged_a_second_time() {
+        let tmp = TempDir::new();
+        let root_path = tmp.path().join("root");
+        std::fs::create_dir_all(&root_path).unwrap();
+        std::fs::write(root_path.join("cafe\u{0301}.txt"), b"x").unwrap();
+        let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = test_root("root-1", &root_path);
+        db.upsert_file(&root.id, "/cafe\u{0301}.txt", 1, 1, b"h", "synced", Some(b"h")).unwrap();
+
+        reconcile_local_inner(&db, &root).unwrap();
+
+        let rows = db.list_all_files(&root.id).unwrap();
+        assert_eq!(rows.len(), 1, "no NFC row next to the server's NFD one");
+        assert_eq!(rows[0].path, "/cafe\u{0301}.txt");
     }
 }
