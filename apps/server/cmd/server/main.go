@@ -347,32 +347,43 @@ func run() error {
 	// through the registry so manual + scheduled runs share the same path.
 	jobRegistry := jobs.NewRegistry(pool)
 	purger := cron.NewPurger(pool, syncRoots, trash, stor, domainBus, trashRetention)
+	// Every background job in one place. A job without a schedule is
+	// manual only: the admin triggers it from the UI.
+	maintenanceJobs := []struct {
+		id       string
+		run      jobs.RunFunc
+		schedule string // description shown in the admin UI
+		stepDays int
+	}{
+		{"trash_purge", func(ctx context.Context) (int, error) {
+			return purger.PurgeOnce(ctx)
+		}, "daily_midnight_utc", 1},
+		{"sidecar_prune", func(ctx context.Context) (int, error) {
+			return jobs.PruneSidecars(ctx, pool, cfg.Storage.DataPath)
+		}, "weekly_midnight_utc", 7},
+		{"thumb_prune", func(ctx context.Context) (int, error) {
+			return jobs.PruneThumbs(ctx, pool, cfg.Storage.DataPath)
+		}, "weekly_midnight_utc", 7},
+		{"directory_repair", func(ctx context.Context) (int, error) {
+			return jobs.RepairDirectories(ctx, files)
+		}, "weekly_midnight_utc", 7},
+		{"login_attempts_purge", func(ctx context.Context) (int, error) {
+			return jobs.PurgeLoginAttempts(ctx, users, cfg.Auth.LoginLockoutWindow, cfg.Auth.TwoFALockoutWindow)
+		}, "daily_midnight_utc", 1},
+		{"quota_recount", func(ctx context.Context) (int, error) {
+			return jobs.RecountQuotas(ctx, users, quotaSvcMain)
+		}, "weekly_midnight_utc", 7},
+		// Destructive cleanup of /data/{user_id}/ dirs whose user is gone from
+		// BOTH the DB and the users-sidecar floor, hence manual only.
+		{"orphan_user_dirs_prune", func(ctx context.Context) (int, error) {
+			return jobs.PruneOrphanUserDirs(ctx, pool, cfg.Storage.DataPath)
+		}, "", 0},
+	}
 	// Labels intentionally left blank: the web UI translates by job ID
 	// (admin.jobs.labels.<id>) so every visible string is i18n-clean.
-	jobRegistry.Register("trash_purge", "", func(ctx context.Context) (int, error) {
-		return purger.PurgeOnce(ctx)
-	})
-	jobRegistry.Register("sidecar_prune", "", func(ctx context.Context) (int, error) {
-		return jobs.PruneSidecars(ctx, pool, cfg.Storage.DataPath)
-	})
-	jobRegistry.Register("thumb_prune", "", func(ctx context.Context) (int, error) {
-		return jobs.PruneThumbs(ctx, pool, cfg.Storage.DataPath)
-	})
-	jobRegistry.Register("directory_repair", "", func(ctx context.Context) (int, error) {
-		return jobs.RepairDirectories(ctx, files)
-	})
-	jobRegistry.Register("login_attempts_purge", "", func(ctx context.Context) (int, error) {
-		return jobs.PurgeLoginAttempts(ctx, users, cfg.Auth.LoginLockoutWindow, cfg.Auth.TwoFALockoutWindow)
-	})
-	jobRegistry.Register("quota_recount", "", func(ctx context.Context) (int, error) {
-		return jobs.RecountQuotas(ctx, users, quotaSvcMain)
-	})
-	// Manual-only: destructive cleanup of /data/{user_id}/ dirs whose user is
-	// gone from BOTH the DB and the users-sidecar floor. No SetSchedule call —
-	// admin triggers explicitly from the UI.
-	jobRegistry.Register("orphan_user_dirs_prune", "", func(ctx context.Context) (int, error) {
-		return jobs.PruneOrphanUserDirs(ctx, pool, cfg.Storage.DataPath)
-	})
+	for _, j := range maintenanceJobs {
+		jobRegistry.Register(j.id, "", j.run)
+	}
 
 	// Chunked-upload assembly. Reading every chunk of a multi-gigabyte upload,
 	// hashing it and committing it takes minutes — longer than any request may
@@ -432,12 +443,11 @@ func run() error {
 	// Upload session cleanup stays out of the registry (no admin trigger).
 	maintenanceCtx, maintenanceCancel := context.WithCancel(context.Background())
 	defer maintenanceCancel()
-	go runAtMidnightEveryNDays(maintenanceCtx, jobRegistry, "trash_purge", "daily_midnight_utc", 1)
-	go runAtMidnightEveryNDays(maintenanceCtx, jobRegistry, "sidecar_prune", "weekly_midnight_utc", 7)
-	go runAtMidnightEveryNDays(maintenanceCtx, jobRegistry, "thumb_prune", "weekly_midnight_utc", 7)
-	go runAtMidnightEveryNDays(maintenanceCtx, jobRegistry, "directory_repair", "weekly_midnight_utc", 7)
-	go runAtMidnightEveryNDays(maintenanceCtx, jobRegistry, "quota_recount", "weekly_midnight_utc", 7)
-	go runAtMidnightEveryNDays(maintenanceCtx, jobRegistry, "login_attempts_purge", "daily_midnight_utc", 1)
+	for _, j := range maintenanceJobs {
+		if j.schedule != "" {
+			go runAtMidnightEveryNDays(maintenanceCtx, jobRegistry, j.id, j.schedule, j.stepDays)
+		}
+	}
 	go runUploadSessionMaintenance(maintenanceCtx, uploads, stor)
 
 	// Graceful Shutdown
