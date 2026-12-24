@@ -251,6 +251,7 @@ pub(crate) fn rebuild_menu(app: &AppHandle) -> tauri::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::LocalDb;
     use crate::test_support::sync_root;
     use crate::db::{SyncRootEntry, ROOT_KIND_MOUNT, ROOT_KIND_OWNED};
 
@@ -261,6 +262,25 @@ mod tests {
             kind:           kind.to_string(),
             ..sync_root(id, format!("C:/sync/{id}"))
         }
+    }
+
+    #[test]
+    fn labels_count_conflicts_apart_from_the_other_pending_rows() {
+        let db = LocalDb::open(":memory:").unwrap();
+        db.upsert_sync_root("r1", "R", "/r", "srv", "eager", false, ROOT_KIND_OWNED).unwrap();
+        for (path, status) in [("/a", "pending"), ("/b", "pending_delete"), ("/c", "synced"), ("/d", "pending_failed")] {
+            db.upsert_file("r1", path, 1, 1, b"h", status, None).unwrap();
+        }
+        let (status, conflicts, count) = labels(&db, "en");
+        assert_eq!(status, rust_i18n::t!("tray.status.syncing", locale = "en", count = 2));
+        assert_eq!(conflicts, rust_i18n::t!("tray.conflicts.none", locale = "en"));
+        assert_eq!(count, 0);
+
+        db.upsert_file("r1", "/e", 1, 1, b"h", "conflict", None).unwrap();
+        let (status, conflicts, count) = labels(&db, "en");
+        assert_eq!(status, rust_i18n::t!("tray.status.conflicts", locale = "en", count = 1));
+        assert_eq!(conflicts, rust_i18n::t!("tray.conflicts.show", locale = "en", count = 1));
+        assert_eq!(count, 1);
     }
 
     #[test]

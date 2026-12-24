@@ -1010,6 +1010,22 @@ mod tests {
     }
 
     #[test]
+    fn a_status_this_build_does_not_know_loads_and_stays_out_of_the_queue() {
+        let db = LocalDb::open(":memory:").unwrap();
+        db.upsert_sync_root("r1", "R", "/r", "srv", "eager", false, crate::db::ROOT_KIND_OWNED).unwrap();
+        db.conn.lock().unwrap().execute(
+            "INSERT INTO local_files (sync_root_id, path, sync_status) VALUES ('r1', '/a', 'from_the_future')",
+            [],
+        ).unwrap();
+
+        let got = db.get_file("r1", "/a").unwrap().unwrap();
+        assert_eq!(serde_json::to_value(&got).unwrap()["sync_status"], "from_the_future");
+        assert_eq!(db.list_all_files("r1").unwrap().len(), 1);
+        assert!(db.list_pending_batch("r1", 10).unwrap().is_empty());
+        assert!(db.list_pending_all().unwrap().is_empty());
+    }
+
+    #[test]
     fn every_reader_fills_the_identity_columns() {
         let db = LocalDb::open(":memory:").unwrap();
         db.upsert_sync_root("r1", "R", "/r", "srv", "eager", false, crate::db::ROOT_KIND_OWNED).unwrap();
