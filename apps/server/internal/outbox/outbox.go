@@ -59,6 +59,23 @@ type Entry struct {
 	LastError     *string
 	DoneAt        *time.Time
 	CreatedAt     time.Time
+
+	// prevPending is the seq of the nearest not-yet-done row before this one
+	// in its group, as of the claim; nil for the head of a group.
+	prevPending *int
+}
+
+// Effect tells the worker how one row may be batched (ADR-0098).
+type Effect struct {
+	// Deferrable marks a row that may wait, done but not yet marked, for the
+	// rest of its batch: running it again after a crash is harmless.
+	Deferrable bool
+	// Paths names what the handler reads or writes on disk. Two rows whose
+	// paths overlap (equal or nested) are never unmarked at the same time.
+	Paths []string
+	// Once collapses rows: of all rows of a batch with the same non-empty
+	// value only the first runs.
+	Once string
 }
 
 // ErrNotFound signals that the requested row is gone (already done, pruned,

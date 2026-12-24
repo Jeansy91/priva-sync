@@ -25,6 +25,10 @@ const keepAliveInterval = 25 * time.Second
 // are a compile-time error.
 type Event = events.Payload
 
+// clientBuffer is how many events one stream may lag behind before Publish
+// drops them. It holds more than one outbox batch (ADR-0098) publishes.
+const clientBuffer = 1024
+
 // MaxConnsPerUser bounds the open SSE streams one user can hold. A new
 // connection beyond the limit evicts the user's oldest one (the browser's
 // EventSource reconnects on its own), so a runaway client or a deliberate
@@ -67,7 +71,7 @@ func (h *Hub) Subscribe(w http.ResponseWriter, r *http.Request, userID uuid.UUID
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no") // nginx passthrough
 
-	c := &client{ch: make(chan Event, 16), userID: userID, evicted: make(chan struct{})}
+	c := &client{ch: make(chan Event, clientBuffer), userID: userID, evicted: make(chan struct{})}
 	h.add(c)
 	defer h.remove(c)
 

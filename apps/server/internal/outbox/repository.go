@@ -3,7 +3,6 @@ package outbox
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -46,42 +45,67 @@ func (r *Repository) InsertAt(ctx context.Context, tx pgx.Tx, groupID uuid.UUID,
 	return err
 }
 
-// ClaimNext returns the next runnable entry: lowest seq per group, only when
-// every prior seq in that group is done. Skips groups whose previous seq is
-// still pending.
+// ClaimBatch returns up to limit due rows in execution order: enqueue time,
+// then seq.
 //
-// The FOR UPDATE SKIP LOCKED does *not* claim the row for the duration of the
-// handler: this runs on the pool, outside an explicit transaction, so the
-// implicit commit releases the lock long before Worker.execute finishes. What
-// keeps an entry from running twice is that exactly one Worker goroutine
-// drains sequentially, in exactly one server process (ADR-0039). Running a
-// second instance would double-execute entries; making that safe means
-// holding a real transaction from here until MarkDone.
-func (r *Repository) ClaimNext(ctx context.Context) (*Entry, error) {
-	row := r.pool.QueryRow(ctx, `
-		SELECT id, group_id, seq, kind, payload, attempts, next_attempt_at, last_error, done_at, created_at
+// A row is left out while the head of its group (the lowest pending seq) has
+// failed before or is scheduled later than the row itself, so a blocked group
+// never fills the batch. Each returned row also names its nearest pending
+// predecessor; the caller must run it only after that one succeeded, which is
+// what keeps the order within a group strict.
+//
+// The read takes no row lock and writes nothing (a lock would cost one commit
+// per claim). What keeps an entry from running twice is that exactly one Worker
+// goroutine drains sequentially, in exactly one server process (ADR-0039).
+func (r *Repository) ClaimBatch(ctx context.Context, limit int) ([]Entry, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT o.id, o.group_id, o.seq, o.kind, o.payload, o.attempts,
+		       o.next_attempt_at, o.last_error, o.done_at, o.created_at, prev.seq
 		FROM outbox o
-		WHERE done_at IS NULL
-		  AND next_attempt_at <= NOW()
-		  AND NOT EXISTS (
-		      SELECT 1 FROM outbox p
-		      WHERE p.group_id = o.group_id
-		        AND p.seq < o.seq
-		        AND p.done_at IS NULL
-		  )
-		ORDER BY next_attempt_at ASC, seq ASC
-		FOR UPDATE SKIP LOCKED
-		LIMIT 1
-	`)
-	var e Entry
-	if err := row.Scan(&e.ID, &e.GroupID, &e.Seq, &e.Kind, &e.Payload,
-		&e.Attempts, &e.NextAttemptAt, &e.LastError, &e.DoneAt, &e.CreatedAt); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrNotFound
-		}
+		LEFT JOIN LATERAL (
+		    SELECT p.attempts, p.next_attempt_at FROM outbox p
+		    WHERE p.group_id = o.group_id AND p.seq < o.seq AND p.done_at IS NULL
+		    ORDER BY p.seq ASC LIMIT 1
+		) head ON TRUE
+		LEFT JOIN LATERAL (
+		    SELECT p.seq FROM outbox p
+		    WHERE p.group_id = o.group_id AND p.seq < o.seq AND p.done_at IS NULL
+		    ORDER BY p.seq DESC LIMIT 1
+		) prev ON TRUE
+		WHERE o.done_at IS NULL
+		  AND o.next_attempt_at <= NOW()
+		  AND (head.attempts IS NULL
+		       OR (head.attempts = 0 AND head.next_attempt_at <= o.next_attempt_at))
+		ORDER BY o.next_attempt_at ASC, o.seq ASC
+		LIMIT $1
+	`, limit)
+	if err != nil {
 		return nil, err
 	}
-	return &e, nil
+	defer rows.Close()
+
+	var out []Entry
+	for rows.Next() {
+		var e Entry
+		if err := rows.Scan(&e.ID, &e.GroupID, &e.Seq, &e.Kind, &e.Payload,
+			&e.Attempts, &e.NextAttemptAt, &e.LastError, &e.DoneAt, &e.CreatedAt, &e.prevPending); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// ClaimNext returns the next runnable entry, or ErrNotFound.
+func (r *Repository) ClaimNext(ctx context.Context) (*Entry, error) {
+	batch, err := r.ClaimBatch(ctx, 1)
+	if err != nil {
+		return nil, err
+	}
+	if len(batch) == 0 {
+		return nil, ErrNotFound
+	}
+	return &batch[0], nil
 }
 
 // ConflictMail is one not-yet-delivered sync_conflict mail row, reduced to the
@@ -121,9 +145,10 @@ func (r *Repository) PendingConflictMails(ctx context.Context, userID uuid.UUID)
 	return out, rows.Err()
 }
 
-// MarkManyDone marks a set of outbox rows done in one statement. Used by the
-// conflict-mail handler to retire the whole folded burst once the single digest
-// mail has been sent.
+// MarkManyDone marks a set of outbox rows done in one statement and thus one
+// commit. Used by the worker for the rows of a batch, and by the conflict-mail
+// handler to retire the whole folded burst once the single digest mail has been
+// sent.
 func (r *Repository) MarkManyDone(ctx context.Context, ids []uuid.UUID) error {
 	if len(ids) == 0 {
 		return nil
