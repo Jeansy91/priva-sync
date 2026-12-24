@@ -9,6 +9,8 @@ mod chunked_uploads;
 pub(crate) use chunked_uploads::ChunkedSessionMetadata;
 mod failed_changes;
 mod files;
+mod moves;
+pub use moves::MoveOp;
 mod sync_roots;
 mod sync_status;
 pub use sync_status::SyncStatus;
@@ -224,6 +226,29 @@ const MIGRATIONS: &[Migration] = &[
             ALTER TABLE chunked_uploads ADD COLUMN mtime_nanos INTEGER NOT NULL DEFAULT 0;
             DELETE FROM chunked_uploads
              WHERE snapshot_id IS NULL OR content_hash IS NULL OR length(content_hash) != 32;
+        ",
+    },
+    Migration {
+        version: 20,
+        description: "journal of server moves still owed, and identity lookup for them (ADR-0100)",
+        sql: "
+            CREATE TABLE IF NOT EXISTS local_moves (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                sync_root_id TEXT    NOT NULL,
+                from_path    TEXT    NOT NULL,
+                to_path      TEXT    NOT NULL,
+                is_delete    INTEGER NOT NULL,
+                is_dir       INTEGER NOT NULL,
+                version      INTEGER NOT NULL DEFAULT -1,
+                remote_done  INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS local_move_echoes (
+                sync_root_id TEXT NOT NULL,
+                from_path    TEXT NOT NULL,
+                to_path      TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_local_files_identity
+                ON local_files(sync_root_id, file_identity) WHERE file_identity IS NOT NULL;
         ",
     },
 ];

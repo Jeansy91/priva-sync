@@ -153,6 +153,10 @@ pub enum DeleteOutcome {
 #[derive(Debug)]
 pub enum MoveOutcome {
     Moved,
+    /// The server has no such source.
+    NotFound,
+    /// The server refuses this move and will keep refusing it.
+    Rejected(u16),
     Conflict {
         server_version: i64,
         current_path:   String,

@@ -16,6 +16,8 @@ use tracing::{debug, info, warn};
 
 use super::engine_placeholders::record_dirty_dirs;
 use super::failure::{leave_pending_on_auth_failure, record_failure};
+use super::local_fs::SystemFs;
+use super::moves;
 use super::retry::with_retry_throttled;
 use super::snapshot;
 use super::transfer_decide::{
@@ -52,7 +54,16 @@ impl SyncEngine {
         // One batch per cycle, not the whole queue (ADR-0056): during a first
         // sync the detached walk keeps staging rows while these upload, and
         // reading the full pending set each cycle would grow with the root.
-        let pending = self.db.list_pending_batch(&root.id, UPLOAD_BATCH_LIMIT)?;
+        let mut pending = self.db.list_pending_batch(&root.id, UPLOAD_BATCH_LIMIT)?;
+        // Nothing under a path whose server move is still outstanding goes out
+        // (ADR-0100): an upload would occupy the destination, a delete could
+        // hit the file under its old name.
+        let held = moves::held_paths(&self.db, &root.id)?;
+        let listed = pending.len();
+        pending.retain(|f| !moves::is_held(&held, &f.path));
+        if pending.is_empty() && listed > 0 {
+            return Ok(());
+        }
         if pending.is_empty() {
             // The queue really is empty — this drain is over. Reset the
             // cross-batch tally and clear the UI's progress row; the "done"
@@ -72,6 +83,7 @@ impl SyncEngine {
         // this batch, so ask for another cycle rather than waiting for the
         // poll tick. A full batch says so by its size; a preempted one by
         // having stopped early.
+        // (Not when rows are held back: they would fill every batch again.)
         let mut more_waiting = pending.len() == UPLOAD_BATCH_LIMIT;
 
         // The lane as it stood when this batch was read (ADR-0059). The batch
@@ -414,6 +426,7 @@ impl SyncEngine {
         let dirty = self.dirty_dirs.clone();
         let snapshot_store = self.snapshot_store.clone();
 
+        let task_root = root.clone();
         // Owned root fields needed inside 'static tasks.
         let root_id = root.id.clone();
         let root_name = root.name.clone();
@@ -440,6 +453,7 @@ impl SyncEngine {
             let root_name = root_name.clone();
             let root_server_id = root_server_id.clone();
             let root_local = root_local.clone();
+            let task_root = task_root.clone();
 
             join_set.spawn(async move {
                 // No task-wide permit here: each network attempt below
@@ -543,6 +557,13 @@ impl SyncEngine {
                     // probed: a deletion caused by removing the root can only
                     // be seen once the root is already paused. The row stays.
                     UploadAction::Delete if root_is_skipped(&db, &root_id) => {}
+                    // The file may have turned up elsewhere since it was
+                    // queued; the move detection takes the row from here.
+                    UploadAction::Delete if !moves::may_delete(&db, &SystemFs, &task_root, &file) => {
+                        if let Err(e) = db.set_status(&root_id, &file.path, SyncStatus::Disappeared) {
+                            warn!("cannot hold back the delete of '{}': {e:#}", file.path);
+                        }
+                    }
                     UploadAction::Delete => {
                         if let Err(error) = snapshot_store.discard_session(
                             &db, &root_server_id, &file.path,

@@ -21,7 +21,9 @@
 //! not a merge of two independently-ordered walks.
 
 use crate::db::SyncStatus;
+use std::cell::RefCell;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 use anyhow::Result;
@@ -34,6 +36,8 @@ use super::engine_loop::root_is_skipped;
 use super::ignore;
 use super::paths::{is_row_file, relative_path, resolve_row_path, row_key};
 use super::{is_server_initiated_remove, ServerRemoves};
+use super::local_fs::{LocalFs, SystemFs};
+use super::moves;
 use super::hash_file;
 
 /// How long a walk waits before a further pass requested while it ran, so
@@ -333,6 +337,16 @@ async fn walk_once(
     sync_now: &tokio::sync::Notify,
     root:     &SyncRootEntry,
 ) -> Result<bool> {
+    walk_once_with(db, Arc::new(SystemFs), removes, sync_now, root).await
+}
+
+async fn walk_once_with(
+    db:       &Arc<LocalDb>,
+    fs:       Arc<dyn LocalFs>,
+    removes:  &Arc<ServerRemoves>,
+    sync_now: &tokio::sync::Notify,
+    root:     &SyncRootEntry,
+) -> Result<bool> {
     let base = Path::new(&root.local_path).to_path_buf();
     let checkpoint_key = format!("reconcile_checkpoint_{}", root.id);
 
@@ -342,6 +356,14 @@ async fn walk_once(
         info!("reconcile: resuming '{}' from a prior checkpoint", root.name);
     }
     let matcher = ignore::IgnoreMatcher::from_patterns(&db.get_ignore_patterns().unwrap_or_default());
+    // A pass from the top sees everything, so what vanished before it started
+    // and does not turn up is gone for good (ADR-0100).
+    let confirms = !resumed && fs.can_locate();
+    if confirms {
+        db.mark_walk_covering(&root.id)?;
+    }
+    let incomplete = Arc::new(AtomicBool::new(false));
+    let seek_sources = fs.can_locate() && db.has_vacated_without_identity(&root.id)?;
 
     // Deterministic top-level order so a checkpoint has a stable meaning
     // across runs. Sorted by the same NFC-normalised `rel` string the
@@ -398,6 +420,8 @@ async fn walk_once(
         let base_blk    = base.clone();
         let rel_blk     = rel.clone();
         let child_blk   = child_path.clone();
+        let fs_blk      = fs.clone();
+        let inc_blk     = incomplete.clone();
 
         // The checkpoint travels into the blocking chunk and back out: it is
         // written from inside the traversal (per directory, throttled), and
@@ -405,19 +429,21 @@ async fn walk_once(
         let (mark_seen, cp_back) = tokio::task::spawn_blocking(
             move || -> (Result<bool>, Checkpoint) {
                 let mut cp = checkpoint;
+                let identities = RefCell::default();
+                let scope = WalkScope {
+                    db: &db_blk, fs: &*fs_blk, root: &root_blk, matcher: &matcher_blk,
+                    removes: &removes_blk, base: &base_blk,
+                    identities: &identities, incomplete: &inc_blk, seek_sources,
+                };
                 let outcome = (|| -> Result<bool> {
                     let meta = child_blk.metadata()?;
                     if meta.is_dir() {
-                        let scope = WalkScope {
-                            db: &db_blk, root: &root_blk, matcher: &matcher_blk,
-                            removes: &removes_blk, base: &base_blk,
-                        };
                         reconcile_directory(&scope, &mut cp, &rel_blk, &child_blk)
                     } else {
-                        reconcile_one_file_entry(&db_blk, &root_blk, &matcher_blk, &base_blk,
-                                                 &child_blk, &meta)
+                        reconcile_one_file_entry(&scope, &child_blk, &meta)
                     }
                 })();
+                scope.flush_identities();
                 (outcome, cp)
             },
         ).await?;
@@ -460,14 +486,34 @@ async fn walk_once(
             if is_server_initiated_remove(removes, &root.id, &db_path) {
                 continue;
             }
-            info!("local deletion detected: {}", db_path);
-            db.upsert_file(&root.id, &db_path, 0, 0, &[], SyncStatus::PendingDelete, None)?;
+            stage_vanished(db, &*fs, &root.id, &db_path)?;
         }
+    }
+
+    if confirms && !incomplete.load(Ordering::Relaxed) {
+        db.confirm_walk(&root.id)?;
     }
 
     // Clear the checkpoint — a fully completed walk starts fresh next time.
     checkpoint.clear();
     Ok(resumed)
+}
+
+/// A row's file is not at its path any more. Where files can be located by id
+/// that is not yet a deletion: the row waits to be judged (ADR-0100).
+fn stage_vanished(db: &LocalDb, fs: &dyn LocalFs, root_id: &str, db_path: &str) -> Result<()> {
+    info!("local deletion detected: {}", db_path);
+    if fs.can_locate() {
+        db.set_status(root_id, db_path, SyncStatus::Disappeared)?;
+        // Without an identity its file may have gone by unnoticed behind a
+        // path with a row; the next walk knows to look (`seek_sources`).
+        if db.get_file(root_id, db_path)?.is_some_and(|r| r.file_identity.is_some()) {
+            db.mark_covered_by_walk(root_id, db_path)?;
+        }
+    } else {
+        db.upsert_file(root_id, db_path, 0, 0, &[], SyncStatus::PendingDelete, None)?;
+    }
+    Ok(())
 }
 
 /// Whether the file or directory of the row `db_path` is definitely gone. Only
@@ -499,6 +545,11 @@ fn is_locally_gone(db: &LocalDb, root_id: &str, base: &Path, db_path: &str) -> b
 /// always goes through the chunked driver.
 #[cfg(test)]
 pub(crate) fn reconcile_local_inner(db: &LocalDb, root: &SyncRootEntry) -> Result<()> {
+    reconcile_local_with(db, &SystemFs, root)
+}
+
+#[cfg(test)]
+pub(crate) fn reconcile_local_with(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry) -> Result<()> {
     if root.read_only {
         return Ok(());
     }
@@ -508,20 +559,92 @@ pub(crate) fn reconcile_local_inner(db: &LocalDb, root: &SyncRootEntry) -> Resul
     }
     let matcher = ignore::IgnoreMatcher::from_patterns(&db.get_ignore_patterns().unwrap_or_default());
     let removes = ServerRemoves::default();
-    let scope = WalkScope { db, root, matcher: &matcher, removes: &removes, base };
+    let identities = RefCell::default();
+    let incomplete = AtomicBool::new(false);
+    let scope = WalkScope {
+        db, fs, root, matcher: &matcher, removes: &removes, base,
+        identities: &identities, incomplete: &incomplete,
+        seek_sources: fs.can_locate() && db.has_vacated_without_identity(&root.id)?,
+    };
+    if fs.can_locate() {
+        db.mark_walk_covering(&root.id)?;
+    }
     reconcile_directory(&scope, &mut Checkpoint::none(), "", base)?;
+    scope.flush_identities();
+    if fs.can_locate() {
+        db.confirm_walk(&root.id)?;
+    }
     Ok(())
 }
 
 /// What one walk of a root reads at every level but never changes — passed
-/// down the recursion as one value instead of five.
+/// down the recursion as one value instead of one argument each.
 #[derive(Clone, Copy)]
 struct WalkScope<'a> {
     db:      &'a LocalDb,
+    fs:      &'a dyn LocalFs,
     root:    &'a SyncRootEntry,
     matcher: &'a ignore::IgnoreMatcher,
     removes: &'a ServerRemoves,
     base:    &'a Path,
+    /// Identities read on the way, written in one transaction per batch.
+    identities: &'a RefCell<Vec<(String, Vec<u8>)>>,
+    /// Set when part of the tree could not be read.
+    incomplete: &'a AtomicBool,
+    /// Rows without identity are missing from their paths: look for them in
+    /// the placeholders, also behind paths that have rows.
+    seek_sources: bool,
+}
+
+/// Part of the tree could not be read, so the walk confirms nothing. Not for
+/// what vanished meanwhile, nor for places the user cannot put files into
+/// either — those would keep every later walk from ever confirming.
+fn note_unread(incomplete: &AtomicBool, e: &std::io::Error) {
+    if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) {
+        incomplete.store(true, Ordering::Relaxed);
+    }
+}
+
+/// How many identities are collected before they are written.
+const IDENTITY_BATCH: usize = 500;
+
+impl WalkScope<'_> {
+    /// Note the identity of the entry behind the row `rel` — unless it is a
+    /// placeholder of some other path, whose identity belongs elsewhere.
+    fn record_identity(&self, rel: &str, path: &Path) {
+        if self.fs.placeholder_path(path).is_some_and(|blob| blob != rel) {
+            return;
+        }
+        if let Ok(identity) = self.fs.identity(path) {
+            self.identities.borrow_mut().push((rel.to_string(), identity));
+            if self.identities.borrow().len() >= IDENTITY_BATCH {
+                self.flush_identities();
+            }
+        }
+    }
+
+    fn flush_identities(&self) {
+        let batch = self.identities.take();
+        if let Err(e) = self.db.set_file_identities(&self.root.id, &batch) {
+            warn!("reconcile: cannot record file identities: {e:#}");
+        }
+    }
+
+    /// Walk contact with a directory: a moved one is recognised before its
+    /// entries are judged, a tracked one gets its identity.
+    fn visit_directory(&self, dir_path: &str, dir: &Path) -> Result<()> {
+        let key = row_key(self.db, &self.root.id, self.base, dir)?;
+        match self.db.get_file(&self.root.id, &key)? {
+            Some(row) if row.is_dir && row.file_identity.is_none() => self.record_identity(&key, dir),
+            Some(_) => {}
+            None => {
+                if !self.matcher.is_ignored_db_path(dir_path, true) {
+                    moves::adopt(self.db, self.fs, self.root, dir, &key)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Recursively reconcile one directory: classify each immediate child (file
@@ -546,13 +669,17 @@ fn reconcile_directory(
     dir_path:   &str,
     dir:        &Path,
 ) -> Result<bool> {
-    let WalkScope { db, root, matcher, removes, base } = *scope;
+    let WalkScope { db, fs, root, matcher, removes, base, incomplete, .. } = *scope;
     let mut seen_names = std::collections::HashSet::new();
+    if !dir_path.is_empty() {
+        scope.visit_directory(dir_path, dir)?;
+    }
 
     let entries = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) => {
             warn!("reconcile: read_dir failed for {}: {e}", dir.display());
+            note_unread(incomplete, &e);
             return Ok(false);
         }
     };
@@ -585,6 +712,7 @@ fn reconcile_directory(
             Ok(m) => m,
             Err(e) => {
                 warn!("reconcile: metadata failed for {}: {e}", child_path.display());
+                note_unread(incomplete, &e);
                 continue;
             }
         };
@@ -607,7 +735,7 @@ fn reconcile_directory(
         let mark_seen = if meta.is_dir() {
             reconcile_directory(scope, checkpoint, &rel, &child_path)?
         } else {
-            reconcile_one_file_entry(db, root, matcher, base, &child_path, &meta)?
+            reconcile_one_file_entry(scope, &child_path, &meta)?
         };
         // Completed — this is the resume point a restart picks up from, at
         // whatever depth it happens to be (throttled, see `record`).
@@ -633,8 +761,7 @@ fn reconcile_directory(
             if is_server_initiated_remove(removes, &root.id, &db_path) {
                 continue;
             }
-            info!("local deletion detected: {}", db_path);
-            db.upsert_file(&root.id, &db_path, 0, 0, &[], SyncStatus::PendingDelete, None)?;
+            stage_vanished(db, fs, &root.id, &db_path)?;
         }
     }
 
@@ -671,22 +798,18 @@ fn reconcile_directory(
 /// dehydrated/ignored file — mirrors the pre-ADR-0037 walk's "only insert
 /// into seen_paths once past every filter" order exactly).
 fn reconcile_one_file_entry(
-    db:         &LocalDb,
-    root:       &SyncRootEntry,
-    matcher:    &ignore::IgnoreMatcher,
-    base:       &Path,
+    scope:      &WalkScope,
     local_path: &Path,
     meta:       &std::fs::Metadata,
 ) -> Result<bool> {
+    let WalkScope { db, fs, root, matcher, base, .. } = *scope;
     if local_path.extension().and_then(|e| e.to_str()) == Some("tmp") {
         return Ok(false);
     }
     if local_path.to_string_lossy().contains(".conflict.") {
         return Ok(false);
     }
-    if cloud_files::is_dehydrated(local_path) {
-        return Ok(false);
-    }
+    let dehydrated = fs.is_dehydrated(local_path);
 
     let rel = match row_key(db, &root.id, base, local_path) {
         Ok(r) => r,
@@ -695,15 +818,37 @@ fn reconcile_one_file_entry(
     if matcher.is_ignored_db_path(&rel, false) {
         // Settle excluded files in Explorer: mark them in-sync + pin
         // so the Status column shows "available" instead of the misleading
-        // "sync pending". Best-effort, Windows-only, idempotent.
-        if let Err(e) = cloud_files::mark_excluded(local_path, &rel) {
-            warn!("mark_excluded failed for {}: {e:#}", local_path.display());
+        // "sync pending". Best-effort, Windows-only, idempotent. Pinning an
+        // online-only file would download it, so those stay as they are.
+        if !dehydrated {
+            if let Err(e) = cloud_files::mark_excluded(local_path, &rel) {
+                warn!("mark_excluded failed for {}: {e:#}", local_path.display());
+            }
         }
         return Ok(false);
     }
 
     // A second spelling of another file's name: that one stands for the row.
     if !is_row_file(base, local_path, &rel) {
+        return Ok(false);
+    }
+
+    // No row: the far side of a move, or a new file (ADR-0100).
+    if moves::adopt(db, fs, root, local_path, &rel)? {
+        return Ok(true);
+    }
+    // Nothing to stage for an online-only file; its row only needs the
+    // identity a later rename is recognised by.
+    if dehydrated {
+        if let Some(row) = db.get_file(&root.id, &rel)? {
+            // Opening the placeholder only where something depends on it.
+            if scope.seek_sources || row.file_identity.is_none() {
+                moves::claim(db, fs, root, local_path, &rel)?;
+            }
+            if row.file_identity.is_none() {
+                scope.record_identity(&rel, local_path);
+            }
+        }
         return Ok(false);
     }
 
@@ -729,9 +874,14 @@ fn reconcile_one_file_entry(
             && known.size  == size
             && known.mtime == mtime
         {
+            if known.file_identity.is_none() {
+                scope.record_identity(&rel, local_path);
+            }
             return Ok(true);
         }
     }
+
+    moves::release_displaced(db, fs, root, local_path, &rel)?;
 
     let hash = match hash_file(local_path) {
         Ok(h) => h,
@@ -753,11 +903,13 @@ fn reconcile_one_file_entry(
                 &root.id, &rel, size, mtime, &hash, SyncStatus::Synced,
                 known.server_hash.as_deref(),
             );
+            scope.record_identity(&rel, local_path);
             return Ok(true);
         }
     }
 
     db.upsert_file(&root.id, &rel, size, mtime, &hash, SyncStatus::Pending, None)?;
+    scope.record_identity(&rel, local_path);
     Ok(true)
 }
 
@@ -865,7 +1017,13 @@ mod tests {
         // Phase 1 -- mirrors the "process now" branch while the file still
         // exists. An ignored file must not be marked seen.
         let meta = file_path.metadata().unwrap();
-        let mark_seen = reconcile_one_file_entry(&db, &root, &matcher, &root_path, &file_path, &meta).unwrap();
+        let (identities, incomplete) = (RefCell::default(), AtomicBool::new(false));
+        let removes = ServerRemoves::default();
+        let scope = WalkScope {
+            db: &db, fs: &SystemFs, root: &root, matcher: &matcher, removes: &removes, base: &root_path,
+            identities: &identities, incomplete: &incomplete, seek_sources: false,
+        };
+        let mark_seen = reconcile_one_file_entry(&scope, &file_path, &meta).unwrap();
         assert!(!mark_seen, "an ignored file must not be marked seen");
         let mut top_level_seen = std::collections::HashSet::new();
         if mark_seen {
@@ -1070,14 +1228,16 @@ mod tests {
                 skip_until = None;
             }
             let meta = path.metadata().unwrap();
+            let removes = ServerRemoves::default();
+            let (identities, incomplete) = (RefCell::default(), AtomicBool::new(false));
+            let scope = WalkScope {
+                db: &db, fs: &SystemFs, root: &root, matcher: &matcher, removes: &removes,
+                base: &root_path, identities: &identities, incomplete: &incomplete, seek_sources: false,
+            };
             if meta.is_dir() {
-                let removes = ServerRemoves::default();
-                let scope = WalkScope {
-                    db: &db, root: &root, matcher: &matcher, removes: &removes, base: &root_path,
-                };
                 reconcile_directory(&scope, &mut Checkpoint::none(), &rel, &path).unwrap();
             } else {
-                reconcile_one_file_entry(&db, &root, &matcher, &root_path, &path, &meta).unwrap();
+                reconcile_one_file_entry(&scope, &path, &meta).unwrap();
             }
         }
 

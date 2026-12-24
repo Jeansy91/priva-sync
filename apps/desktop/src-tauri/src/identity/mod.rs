@@ -33,6 +33,37 @@ pub fn read(path: &Path) -> io::Result<Vec<u8>> {
     }
 }
 
+/// Where the entry with `identity` is now, asked through `near`, any directory
+/// of the same volume: `Ok(None)` when it no longer exists. A path inside
+/// `near` is returned as a child of `near` as spelled by the caller.
+#[cfg(windows)]
+pub fn locate(near: &Path, identity: &[u8]) -> io::Result<Option<std::path::PathBuf>> {
+    windows::locate(near, identity)
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    #[test]
+    fn an_entry_is_located_by_identity_after_a_rename_and_gone_after_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let old = dir.path().join("a.txt");
+        std::fs::write(&old, b"x").unwrap();
+        let id = super::read(&old).unwrap();
+
+        let new = dir.path().join("sub").join("B.txt");
+        std::fs::rename(&old, &new).unwrap();
+        assert_eq!(super::locate(dir.path(), &id).unwrap(), Some(new.clone()));
+        assert_eq!(
+            super::locate(&dir.path().join("sub"), &id).unwrap(),
+            Some(new.clone()),
+        );
+
+        std::fs::remove_file(&new).unwrap();
+        assert_eq!(super::locate(dir.path(), &id).unwrap(), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

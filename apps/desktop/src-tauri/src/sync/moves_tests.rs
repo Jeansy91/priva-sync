@@ -1,0 +1,1237 @@
+//! Renames and deletions end to end (ADR-0100): the watcher staging, the walk,
+//! the resolve step and the journal against a mocked server, with [`FakeFs`]
+//! standing in for what only Windows has.
+
+use std::path::{Path, PathBuf};
+
+use mockito::{Matcher, Mock, ServerGuard};
+
+use super::events::{stage_delete, stage_dir_created_with, stage_upload_with};
+use super::local_fs::{FakeFs, LocalFs as _};
+use super::moves;
+use super::resolve_disappeared::resolve_disappeared_for_root;
+use super::walk::reconcile_local_with;
+use super::ServerRemoves;
+use crate::api::AuthedApi;
+use crate::db::{LocalDb, SyncRootEntry, SyncStatus};
+use crate::test_support::{sync_root, temp_dir};
+
+const FILES: &str = "/api/v1/sync-roots/srv-1/files";
+
+struct World {
+    tmp:     tempfile::TempDir,
+    db:      LocalDb,
+    fs:      FakeFs,
+    root:    SyncRootEntry,
+    api:     AuthedApi,
+    server:  ServerGuard,
+    removes: ServerRemoves,
+    _api_db: tempfile::TempDir,
+}
+
+impl World {
+    async fn new() -> Self {
+        let tmp = temp_dir();
+        std::fs::create_dir(tmp.path().join("root")).unwrap();
+        // Outside `area` for the fake: the database must not be searched.
+        let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = sync_root("root-1", tmp.path().join("root"));
+        db.upsert_sync_root("root-1", "R", &root.local_path, "srv-1", "on_demand", false, "owned").unwrap();
+        let server = mockito::Server::new_async().await;
+        let (api, _api_db) = crate::api::authed_for(server.url(), "token");
+        let fs = FakeFs::new(tmp.path());
+        Self { tmp, db, fs, root, api, server, removes: ServerRemoves::default(), _api_db }
+    }
+
+    fn abs(&self, rel: &str) -> PathBuf {
+        Path::new(&self.root.local_path).join(rel.trim_start_matches('/'))
+    }
+
+    /// A file both sides have, as a placeholder. Without `identity` the row is
+    /// one an older version wrote.
+    fn file_with(&self, rel: &str, content: &str, dehydrated: bool, identity: bool) {
+        let path = self.abs(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, content).unwrap();
+        let hash = super::hash_file(&path).unwrap();
+        let mtime = path.metadata().unwrap().modified().unwrap()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        self.db.upsert_synced_with_version("root-1", rel, content.len() as i64, mtime, &hash, 3).unwrap();
+        if identity {
+            self.db.set_file_identity("root-1", rel, &self.fs.identity(&path).unwrap()).unwrap();
+        }
+        self.fs.placeholder(&path, rel, dehydrated);
+    }
+
+    fn online(&self, rel: &str) {
+        self.file_with(rel, &format!("content of {rel}"), true, true);
+    }
+
+    fn hydrated(&self, rel: &str) {
+        self.file_with(rel, &format!("content of {rel}"), false, true);
+    }
+
+    fn folder(&self, rel: &str, identity: bool) {
+        let path = self.abs(rel);
+        std::fs::create_dir_all(&path).unwrap();
+        self.db.upsert_dir("root-1", rel, SyncStatus::Synced).unwrap();
+        if identity {
+            self.db.set_file_identity("root-1", rel, &self.fs.identity(&path).unwrap()).unwrap();
+        }
+    }
+
+    fn mv(&self, from: &str, to: &str) {
+        std::fs::create_dir_all(self.abs(to).parent().unwrap()).unwrap();
+        std::fs::rename(self.abs(from), self.abs(to)).unwrap();
+    }
+
+    /// The watcher's `From` / `Remove`.
+    fn gone(&self, rel: &str) {
+        stage_delete(&self.db, &self.fs, &self.removes, &self.root, &self.abs(rel)).unwrap();
+    }
+
+    /// The watcher's `To` / `Create`.
+    fn came(&self, rel: &str) {
+        let path = self.abs(rel);
+        if path.is_dir() {
+            stage_dir_created_with(&self.db, &self.fs, &self.root, &path).unwrap();
+        } else {
+            stage_upload_with(&self.db, &self.fs, &self.root, &path).unwrap();
+        }
+    }
+
+    fn walk(&self) {
+        reconcile_local_with(&self.db, &self.fs, &self.root).unwrap();
+    }
+
+    /// One sync cycle's resolve step and delete pass, as `process_uploads`
+    /// runs them. Returns whether a walk was asked for.
+    async fn cycle(&self) -> bool {
+        let needs_walk = resolve_disappeared_for_root(&self.db, &self.fs, &self.api, &self.root)
+            .await
+            .unwrap();
+        let held = moves::held_paths(&self.db, "root-1").unwrap();
+        for row in self.db.list_pending_batch("root-1", 1000).unwrap() {
+            let vanished = row.sync_status == SyncStatus::PendingDelete || !self.abs(&row.path).exists();
+            if vanished && !moves::is_held(&held, &row.path) && moves::may_delete(&self.db, &self.fs, &self.root, &row) {
+                let p = &row.path;
+                self.api
+                    .call(|snap| async move { snap.delete_file("srv-1", p, row.server_version, false).await })
+                    .await
+                    .unwrap();
+                self.db.delete_file_record("root-1", &row.path).unwrap();
+            }
+        }
+        needs_walk
+    }
+
+    async fn move_mock(&mut self, from: &str, to: &str, status: usize) -> Mock {
+        self.server
+            .mock("PATCH", FILES)
+            .match_body(Matcher::Json(serde_json::json!({"op": "move", "from": from, "to": to})))
+            .with_status(status)
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    async fn no_delete(&mut self) -> Mock {
+        self.server.mock("DELETE", FILES).match_query(Matcher::Any).expect(0).create_async().await
+    }
+
+    async fn delete_mock(&mut self, rel: &str) -> Mock {
+        self.server
+            .mock("DELETE", FILES)
+            .match_query(Matcher::UrlEncoded("path".into(), rel.into()))
+            .with_status(204)
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    async fn stat_mock(&mut self, paths: &[&str], live: &[(&str, &str)]) -> Mock {
+        let results: Vec<_> = paths
+            .iter()
+            .map(|p| match live.iter().find(|(l, _)| l == p) {
+                Some((_, content)) => serde_json::json!({
+                    "path": p, "found": true, "server_version": 9,
+                    "content_hash": hex::encode(blake3::hash(content.as_bytes()).as_bytes()),
+                }),
+                None => serde_json::json!({"path": p, "found": false}),
+            })
+            .collect();
+        self.server
+            .mock("POST", "/api/v1/sync-roots/srv-1/files/stat")
+            .match_body(Matcher::Json(serde_json::json!({ "paths": paths })))
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({ "results": results }).to_string())
+            .create_async()
+            .await
+    }
+
+    /// The row sits at `rel` as synced, and its placeholder names that path.
+    fn assert_moved(&self, from: &str, rel: &str) {
+        assert!(self.db.get_file("root-1", from).unwrap().is_none(), "row left at {from}");
+        let row = self.db.get_file("root-1", rel).unwrap().unwrap_or_else(|| panic!("no row at {rel}"));
+        assert_eq!(row.sync_status, SyncStatus::Synced, "{rel}");
+        assert_eq!(row.server_version, 4, "the server raised the version of {rel}");
+        assert_eq!(self.fs.placeholder_path(&self.abs(rel)).as_deref(), Some(rel));
+        assert!(self.db.list_moves("root-1").unwrap().is_empty());
+    }
+}
+
+// ── 1: renames become server moves ───────────────────────────────────────────
+
+#[tokio::test]
+async fn an_online_only_rename_with_from_and_to_is_a_server_move() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    let mv = w.move_mock("/a.bin", "/b.bin", 200).await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    w.came("/b.bin");
+    w.cycle().await;
+    w.cycle().await;
+
+    mv.assert_async().await;
+    no_delete.assert_async().await;
+    w.assert_moved("/a.bin", "/b.bin");
+}
+
+#[tokio::test]
+async fn a_hydrated_rename_is_a_server_move_too() {
+    let mut w = World::new().await;
+    w.hydrated("/a.bin");
+    let mv = w.move_mock("/a.bin", "/sub/b.bin", 200).await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/a.bin", "/sub/b.bin");
+    w.gone("/a.bin");
+    w.came("/sub/b.bin");
+    w.cycle().await;
+    w.cycle().await;
+
+    mv.assert_async().await;
+    no_delete.assert_async().await;
+    let row = w.db.get_file("root-1", "/sub/b.bin").unwrap().unwrap();
+    assert_eq!((row.sync_status, row.server_version), (SyncStatus::Synced, 4));
+}
+
+#[tokio::test]
+async fn to_before_from_sends_the_same_move() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    let mv = w.move_mock("/a.bin", "/b.bin", 200).await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/a.bin", "/b.bin");
+    w.came("/b.bin");
+    w.gone("/a.bin");
+    w.cycle().await;
+    w.cycle().await;
+
+    mv.assert_async().await;
+    no_delete.assert_async().await;
+    w.assert_moved("/a.bin", "/b.bin");
+}
+
+#[tokio::test]
+async fn a_to_arriving_cycles_later_or_never_changes_nothing() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    let mv = w.move_mock("/a.bin", "/b.bin", 200).await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    for _ in 0..3 {
+        w.cycle().await;
+    }
+    w.came("/b.bin");
+    w.cycle().await;
+
+    mv.assert_async().await;
+    no_delete.assert_async().await;
+    w.assert_moved("/a.bin", "/b.bin");
+}
+
+#[tokio::test]
+async fn a_rename_without_any_event_is_found_by_the_walk() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    let mv = w.move_mock("/a.bin", "/b.bin", 200).await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/a.bin", "/b.bin");
+    w.walk();
+    w.cycle().await;
+    w.cycle().await;
+
+    mv.assert_async().await;
+    no_delete.assert_async().await;
+    w.assert_moved("/a.bin", "/b.bin");
+}
+
+#[tokio::test]
+async fn the_journal_survives_a_restart_and_a_failing_server() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    let failing = w.move_mock("/a.bin", "/b.bin", 503).await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    w.cycle().await;
+    failing.assert_async().await;
+    assert!(moves::has_remote_work(&w.db, "root-1"), "the pull waits");
+    assert_eq!(w.db.get_file("root-1", "/b.bin").unwrap().unwrap().sync_status, SyncStatus::Synced);
+    failing.remove_async().await;
+
+    // Restart: everything comes from the database file.
+    w.db = LocalDb::open(w.tmp.path().join("db.sqlite")).unwrap();
+    let mv = w.move_mock("/a.bin", "/b.bin", 200).await;
+    w.cycle().await;
+    w.cycle().await;
+
+    mv.assert_async().await;
+    no_delete.assert_async().await;
+    w.assert_moved("/a.bin", "/b.bin");
+}
+
+#[tokio::test]
+async fn while_a_move_is_outstanding_nothing_under_either_path_goes_out() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    let failing = w.server.mock("PATCH", FILES).with_status(503).create_async().await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    w.cycle().await;
+    // Deleted for real while the move is still owed.
+    std::fs::remove_file(w.abs("/b.bin")).unwrap();
+    w.gone("/b.bin");
+    w.cycle().await;
+    w.cycle().await;
+
+    no_delete.assert_async().await;
+    failing.remove_async().await;
+    no_delete.remove_async().await;
+    let mv = w.move_mock("/a.bin", "/b.bin", 200).await;
+    let delete = w.delete_mock("/b.bin").await;
+    w.cycle().await;
+    w.cycle().await;
+    mv.assert_async().await;
+    delete.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_chain_of_renames_ends_at_the_last_name() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    let mv = w.move_mock("/a.bin", "/c.bin", 200).await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/a.bin", "/b.bin");
+    w.mv("/b.bin", "/c.bin");
+    for rel in ["/a.bin", "/b.bin"] {
+        w.gone(rel);
+    }
+    w.came("/c.bin");
+    w.cycle().await;
+    w.cycle().await;
+
+    mv.assert_async().await;
+    no_delete.assert_async().await;
+    w.assert_moved("/a.bin", "/c.bin");
+}
+
+#[tokio::test]
+async fn a_chain_staged_step_by_step_replays_both_moves() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    let first = w.move_mock("/a.bin", "/b.bin", 200).await;
+    let second = w.move_mock("/b.bin", "/c.bin", 200).await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/a.bin", "/b.bin");
+    w.came("/b.bin");
+    w.mv("/b.bin", "/c.bin");
+    w.came("/c.bin");
+    w.cycle().await;
+
+    first.assert_async().await;
+    second.assert_async().await;
+    no_delete.assert_async().await;
+    let row = w.db.get_file("root-1", "/c.bin").unwrap().unwrap();
+    assert_eq!(row.server_version, 5);
+    assert_eq!(w.fs.placeholder_path(&w.abs("/c.bin")).as_deref(), Some("/c.bin"));
+}
+
+#[tokio::test]
+async fn swapped_names_keep_both_files() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    w.online("/b.bin");
+    let parked = w.server
+        .mock("PATCH", FILES)
+        .match_body(Matcher::Regex("privasync-swap".into()))
+        .with_status(200)
+        .expect(2)
+        .create_async()
+        .await;
+    let direct = w.server
+        .mock("PATCH", FILES)
+        .match_body(Matcher::Regex(r#""from":"/[ab].bin","op":"move","to":"/[ab].bin""#.into()))
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/a.bin", "/tmp-name");
+    w.mv("/b.bin", "/a.bin");
+    w.mv("/tmp-name", "/b.bin");
+    w.walk();
+    w.gone("/a.bin");
+    w.gone("/b.bin");
+    for _ in 0..3 {
+        w.cycle().await;
+    }
+
+    parked.assert_async().await;
+    direct.assert_async().await;
+    no_delete.assert_async().await;
+    for (rel, was) in [("/a.bin", "/b.bin"), ("/b.bin", "/a.bin")] {
+        let row = w.db.get_file("root-1", rel).unwrap().unwrap();
+        assert_eq!(row.size, format!("content of {was}").len() as i64);
+        assert_eq!(row.content_hash, blake3::hash(format!("content of {was}").as_bytes()).as_bytes());
+        assert_eq!(w.fs.placeholder_path(&w.abs(rel)).as_deref(), Some(rel));
+    }
+    assert!(w.db.list_moves("root-1").unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_nfd_name_is_moved_under_its_nfc_path() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    let mv = w.move_mock("/a.bin", "/caf\u{00E9}.bin", 200).await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/a.bin", "/cafe\u{0301}.bin");
+    w.gone("/a.bin");
+    w.came("/cafe\u{0301}.bin");
+    w.cycle().await;
+    w.cycle().await;
+
+    mv.assert_async().await;
+    no_delete.assert_async().await;
+    assert!(w.db.get_file("root-1", "/caf\u{00E9}.bin").unwrap().is_some());
+
+    // And away from an NFD name again.
+    let back = w.move_mock("/caf\u{00E9}.bin", "/z.bin", 200).await;
+    w.mv("/cafe\u{0301}.bin", "/z.bin");
+    w.gone("/cafe\u{0301}.bin");
+    w.cycle().await;
+    back.assert_async().await;
+    no_delete.assert_async().await;
+}
+
+// ── 1: folders ───────────────────────────────────────────────────────────────
+
+/// `/d` with an online-only file, a hydrated one and an empty subfolder.
+fn mixed_folder(w: &World, identity: bool) {
+    w.folder("/d", identity);
+    w.folder("/d/empty", identity);
+    w.file_with("/d/online.bin", "online", true, identity);
+    w.file_with("/d/s/local.bin", "local", false, identity);
+}
+
+async fn assert_folder_moved(w: &World) {
+    for (from, to) in [("/d/online.bin", "/e/online.bin"), ("/d/s/local.bin", "/e/s/local.bin")] {
+        assert!(w.db.get_file("root-1", from).unwrap().is_none(), "row left at {from}");
+        let row = w.db.get_file("root-1", to).unwrap().unwrap();
+        assert_eq!(row.server_version, 4);
+        assert_eq!(w.fs.placeholder_path(&w.abs(to)).as_deref(), Some(to));
+    }
+    assert!(w.db.get_file("root-1", "/e/empty").unwrap().is_some_and(|r| r.is_dir));
+    assert!(w.db.get_file("root-1", "/d").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_renamed_folder_is_one_server_move() {
+    let mut w = World::new().await;
+    mixed_folder(&w, true);
+    let mv = w.move_mock("/d", "/e", 200).await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/d", "/e");
+    w.gone("/d");
+    w.came("/e");
+    w.cycle().await;
+    w.cycle().await;
+
+    mv.assert_async().await;
+    no_delete.assert_async().await;
+    assert_folder_moved(&w).await;
+    // The feed reports the move back once; it must not be applied again.
+    assert!(w.db.take_move_echo("root-1", "/d", "/e").unwrap());
+    assert!(!w.db.take_move_echo("root-1", "/d", "/e").unwrap());
+}
+
+#[tokio::test]
+async fn a_renamed_folder_without_any_identity_is_found_through_its_files() {
+    let mut w = World::new().await;
+    mixed_folder(&w, false);
+    let mv = w.move_mock("/d", "/e", 200).await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/d", "/e");
+    w.gone("/d");
+    assert!(w.cycle().await, "nothing to locate by: a walk decides");
+    w.cycle().await;
+    no_delete.assert_async().await;
+    w.walk();
+    w.cycle().await;
+    w.cycle().await;
+
+    mv.assert_async().await;
+    no_delete.assert_async().await;
+    assert_folder_moved(&w).await;
+}
+
+#[tokio::test]
+async fn a_folder_without_a_row_of_its_own_is_moved_not_deleted() {
+    let mut w = World::new().await;
+    w.online("/d/x.bin");
+    w.online("/d/y.bin");
+    let mv = w.move_mock("/d", "/e", 200).await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/d", "/e");
+    w.gone("/d");
+    w.came("/e");
+    w.cycle().await;
+    w.cycle().await;
+
+    mv.assert_async().await;
+    no_delete.assert_async().await;
+    assert!(w.db.get_file("root-1", "/e/y.bin").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_file_moved_out_of_a_deleted_folder_is_moved_first() {
+    let mut w = World::new().await;
+    w.folder("/d", true);
+    w.online("/d/keep.bin");
+    w.online("/d/drop.bin");
+    let mv = w.move_mock("/d/keep.bin", "/keep.bin", 200).await;
+    let delete = w.delete_mock("/d").await;
+
+    w.mv("/d/keep.bin", "/keep.bin");
+    std::fs::remove_dir_all(w.abs("/d")).unwrap();
+    w.gone("/d");
+    for _ in 0..3 {
+        w.cycle().await;
+    }
+
+    mv.assert_async().await;
+    delete.assert_async().await;
+    w.assert_moved("/d/keep.bin", "/keep.bin");
+}
+
+// ── 2: evidence from the placeholder ─────────────────────────────────────────
+
+#[tokio::test]
+async fn the_blob_names_the_source_of_a_row_without_identity() {
+    let mut w = World::new().await;
+    w.file_with("/a.bin", "x", true, false);
+    let mv = w.move_mock("/a.bin", "/b.bin", 200).await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    w.came("/b.bin");
+    w.cycle().await;
+    w.cycle().await;
+
+    mv.assert_async().await;
+    no_delete.assert_async().await;
+    w.assert_moved("/a.bin", "/b.bin");
+}
+
+#[tokio::test]
+async fn a_row_without_identity_is_not_deleted_before_a_walk_has_looked() {
+    let mut w = World::new().await;
+    w.file_with("/a.bin", "x", true, false);
+    let mv = w.move_mock("/a.bin", "/b.bin", 200).await;
+    let no_delete = w.no_delete().await;
+
+    // `To` is lost.
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    for _ in 0..4 {
+        assert!(w.cycle().await);
+    }
+    no_delete.assert_async().await;
+    w.walk();
+    w.cycle().await;
+
+    mv.assert_async().await;
+    no_delete.assert_async().await;
+    w.assert_moved("/a.bin", "/b.bin");
+}
+
+#[tokio::test]
+async fn a_really_deleted_row_without_identity_goes_after_the_walk() {
+    let mut w = World::new().await;
+    w.file_with("/a.bin", "x", true, false);
+    let delete = w.delete_mock("/a.bin").await;
+
+    std::fs::remove_file(w.abs("/a.bin")).unwrap();
+    w.gone("/a.bin");
+    assert!(w.cycle().await);
+    w.walk();
+    w.cycle().await;
+
+    delete.assert_async().await;
+}
+
+// ── 3: conflicts keep the data ───────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_occupied_destination_gives_ours_a_free_name() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    let conflict = w.move_mock("/a.bin", "/b.bin", 409).await;
+    let _stat = w.stat_mock(&["/a.bin", "/b.bin"], &[("/a.bin", "content of /a.bin"), ("/b.bin", "theirs")]).await;
+    let _free = w.stat_mock(&["/b (2).bin"], &[]).await;
+    let mv = w.move_mock("/a.bin", "/b (2).bin", 200).await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    w.cycle().await;
+    w.cycle().await;
+
+    conflict.assert_async().await;
+    mv.assert_async().await;
+    no_delete.assert_async().await;
+    assert!(w.abs("/b (2).bin").exists() && !w.abs("/b.bin").exists());
+    w.assert_moved("/a.bin", "/b (2).bin");
+    let retry = w.db.list_due_failed_server_changes(i64::MAX).unwrap();
+    assert_eq!(retry[0].server_path, "/b.bin", "their file is fetched");
+}
+
+#[tokio::test]
+async fn a_source_edited_elsewhere_is_moved_with_its_current_version() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    let stale = w.server.mock("PATCH", FILES).match_header("if-match", "3").with_status(409).expect(1).create_async().await;
+    let _stat = w.stat_mock(&["/a.bin", "/b.bin"], &[("/a.bin", "edited")]).await;
+    let retry = w.server.mock("PATCH", FILES).match_header("if-match", "9").with_status(200).expect(1).create_async().await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    w.cycle().await;
+
+    stale.assert_async().await;
+    retry.assert_async().await;
+    no_delete.assert_async().await;
+    assert!(w.db.list_moves("root-1").unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_move_whose_answer_was_lost_counts_as_done() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    let missing = w.move_mock("/a.bin", "/b.bin", 404).await;
+    let _stat = w.stat_mock(&["/a.bin", "/b.bin"], &[("/b.bin", "content of /a.bin")]).await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    w.cycle().await;
+
+    missing.assert_async().await;
+    no_delete.assert_async().await;
+    w.assert_moved("/a.bin", "/b.bin");
+}
+
+#[tokio::test]
+async fn a_source_gone_on_the_server_keeps_every_local_byte() {
+    let mut w = World::new().await;
+    w.online("/online.bin");
+    w.hydrated("/local.bin");
+    let _gone = w.server.mock("PATCH", FILES).with_status(404).expect(2).create_async().await;
+    let _a = w.stat_mock(&["/online.bin", "/o2.bin"], &[]).await;
+    let _b = w.stat_mock(&["/local.bin", "/l2.bin"], &[]).await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/online.bin", "/o2.bin");
+    w.mv("/local.bin", "/l2.bin");
+    w.gone("/online.bin");
+    w.gone("/local.bin");
+    w.cycle().await;
+    w.cycle().await;
+
+    no_delete.assert_async().await;
+    assert!(w.abs("/o2.bin").exists() && w.abs("/l2.bin").exists());
+    assert!(w.db.list_moves("root-1").unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_online_only_file_renamed_onto_another_replaces_it() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    w.online("/b.bin");
+    let delete = w.delete_mock("/b.bin").await;
+    let mv = w.move_mock("/a.bin", "/b.bin", 200).await;
+
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    w.came("/b.bin");
+    for _ in 0..3 {
+        w.cycle().await;
+    }
+
+    delete.assert_async().await;
+    mv.assert_async().await;
+    let row = w.db.get_file("root-1", "/b.bin").unwrap().unwrap();
+    assert_eq!(row.content_hash, blake3::hash(b"content of /a.bin").as_bytes());
+}
+
+#[tokio::test]
+async fn a_hydrated_file_renamed_onto_another_keeps_the_source_until_it_arrived() {
+    let mut w = World::new().await;
+    w.hydrated("/a.bin");
+    w.hydrated("/b.bin");
+    let no_delete = w.no_delete().await;
+
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    w.came("/b.bin");
+    for _ in 0..3 {
+        w.cycle().await;
+    }
+    no_delete.assert_async().await;
+    assert_eq!(w.db.get_file("root-1", "/b.bin").unwrap().unwrap().sync_status, SyncStatus::Pending);
+    no_delete.remove_async().await;
+
+    // The overwrite has been uploaded: now the old path may go.
+    let delete = w.delete_mock("/a.bin").await;
+    let hash = blake3::hash(b"content of /a.bin");
+    w.db.set_synced_with_version("root-1", "/b.bin", hash.as_bytes(), 4).unwrap();
+    w.cycle().await;
+    w.cycle().await;
+    delete.assert_async().await;
+}
+
+#[tokio::test]
+async fn an_editor_saving_through_a_backup_stays_an_overwrite() {
+    let mut w = World::new().await;
+    w.hydrated("/doc.txt");
+    let moved = w.server.mock("PATCH", FILES).expect(0).create_async().await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/doc.txt", "/doc.txt.bak");
+    std::fs::write(w.abs("/doc.txt"), "new text").unwrap();
+    w.gone("/doc.txt");
+    w.came("/doc.txt.bak");
+    w.came("/doc.txt");
+    w.cycle().await;
+    w.cycle().await;
+
+    moved.assert_async().await;
+    no_delete.assert_async().await;
+    let row = w.db.get_file("root-1", "/doc.txt").unwrap().unwrap();
+    assert_eq!((row.sync_status, row.server_version), (SyncStatus::Pending, 3));
+}
+
+#[tokio::test]
+async fn a_new_file_at_the_old_name_does_not_cost_the_renamed_online_one() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    let mv = w.move_mock("/a.bin", "/b.bin", 200).await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/a.bin", "/b.bin");
+    std::fs::write(w.abs("/a.bin"), "brand new").unwrap();
+    // `To` is lost, the new file's event is not.
+    w.came("/a.bin");
+    w.cycle().await;
+
+    mv.assert_async().await;
+    no_delete.assert_async().await;
+    assert_eq!(w.db.get_file("root-1", "/b.bin").unwrap().unwrap().server_version, 4);
+}
+
+// ── 4: real deletions ────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_deleted_online_only_file_is_deleted_on_the_second_cycle() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    let delete = w.delete_mock("/a.bin").await;
+
+    std::fs::remove_file(w.abs("/a.bin")).unwrap();
+    w.gone("/a.bin");
+    w.cycle().await;
+    assert!(w.db.get_file("root-1", "/a.bin").unwrap().is_some());
+    w.cycle().await;
+
+    delete.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_rename_followed_by_a_delete_moves_then_deletes() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    let delete = w.delete_mock("/b.bin").await;
+    let mv = w.move_mock("/a.bin", "/b.bin", 200).await;
+
+    w.mv("/a.bin", "/b.bin");
+    w.came("/b.bin");
+    std::fs::remove_file(w.abs("/b.bin")).unwrap();
+    w.gone("/b.bin");
+    w.cycle().await;
+    w.cycle().await;
+
+    mv.assert_async().await;
+    delete.assert_async().await;
+}
+
+#[tokio::test]
+async fn moving_out_of_the_folder_or_into_the_recycle_bin_deletes() {
+    let mut w = World::new().await;
+    w.online("/out.bin");
+    w.online("/bin.bin");
+    let out = w.delete_mock("/out.bin").await;
+    let bin = w.delete_mock("/bin.bin").await;
+
+    std::fs::rename(w.abs("/out.bin"), w.tmp.path().join("out.bin")).unwrap();
+    w.mv("/bin.bin", "/$Recycle.Bin/x.bin");
+    w.gone("/out.bin");
+    w.gone("/bin.bin");
+    w.cycle().await;
+    w.cycle().await;
+
+    out.assert_async().await;
+    bin.assert_async().await;
+}
+
+#[tokio::test]
+async fn an_online_only_file_moved_into_another_sync_folder_keeps_its_server_copy() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    let other = w.tmp.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    w.db.upsert_sync_root("root-2", "O", &other.to_string_lossy(), "srv-2", "on_demand", false, "owned").unwrap();
+    let no_delete = w.no_delete().await;
+
+    std::fs::rename(w.abs("/a.bin"), other.join("a.bin")).unwrap();
+    w.gone("/a.bin");
+    for _ in 0..3 {
+        w.cycle().await;
+    }
+    w.walk();
+    w.cycle().await;
+
+    no_delete.assert_async().await;
+}
+
+#[tokio::test]
+async fn renames_do_not_count_toward_the_bulk_delete_guard() {
+    let mut w = World::new().await;
+    for i in 0..20 {
+        w.online(&format!("/f{i}.bin"));
+    }
+    let _moves = w.server.mock("PATCH", FILES).with_status(200).expect(20).create_async().await;
+    let no_delete = w.no_delete().await;
+
+    for i in 0..20 {
+        w.mv(&format!("/f{i}.bin"), &format!("/g{i}.bin"));
+    }
+    w.walk();
+    assert_eq!(w.db.count_pending_deletes("root-1").unwrap(), 0);
+    w.cycle().await;
+    no_delete.assert_async().await;
+
+    for i in 0..20 {
+        std::fs::remove_file(w.abs(&format!("/g{i}.bin"))).unwrap();
+        w.gone(&format!("/g{i}.bin"));
+    }
+    moves::resolve_vacated(&w.db, &w.fs, &w.root).unwrap();
+    moves::resolve_vacated(&w.db, &w.fs, &w.root).unwrap();
+    assert_eq!(w.db.count_pending_deletes("root-1").unwrap(), 20);
+}
+
+#[tokio::test]
+async fn server_removals_and_read_only_roots_stage_nothing() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    let moved = w.server.mock("PATCH", FILES).expect(0).create_async().await;
+    let no_delete = w.no_delete().await;
+
+    super::mark_server_initiated_remove(&w.removes, "root-1", "/a.bin");
+    std::fs::rename(w.abs("/a.bin"), w.tmp.path().join("away")).unwrap();
+    w.gone("/a.bin");
+    assert_eq!(w.db.get_file("root-1", "/a.bin").unwrap().unwrap().sync_status, SyncStatus::Synced);
+
+    std::fs::rename(w.tmp.path().join("away"), w.abs("/b.bin")).unwrap();
+    w.root.read_only = true;
+    w.gone("/a.bin");
+    w.came("/b.bin");
+    w.walk_if_writable();
+    assert!(w.db.get_file("root-1", "/a.bin").unwrap().is_some());
+    assert!(w.db.list_moves("root-1").unwrap().is_empty());
+    moved.assert_async().await;
+    no_delete.assert_async().await;
+}
+
+impl World {
+    fn walk_if_writable(&self) {
+        // `reconcile_local` returns early for read-only roots.
+        if !self.root.read_only {
+            self.walk();
+        }
+    }
+}
+
+// ── 5: identities ────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_walk_fills_missing_identities_of_files_and_folders() {
+    let w = World::new().await;
+    w.folder("/d", false);
+    w.file_with("/d/online.bin", "online", true, false);
+    w.file_with("/d/local.bin", "local", false, false);
+    // Stores another path: its identity belongs elsewhere.
+    w.file_with("/copy.bin", "copy", true, false);
+    w.fs.placeholder(&w.abs("/copy.bin"), "/elsewhere.bin", true);
+
+    w.walk();
+
+    for rel in ["/d", "/d/online.bin", "/d/local.bin"] {
+        let row = w.db.get_file("root-1", rel).unwrap().unwrap();
+        assert_eq!(row.file_identity, Some(w.fs.identity(&w.abs(rel)).unwrap()), "{rel}");
+        assert_eq!(row.sync_status, SyncStatus::Synced);
+    }
+    assert!(w.db.get_file("root-1", "/copy.bin").unwrap().unwrap().file_identity.is_none());
+}
+
+// ── 6: what the old bug left behind ──────────────────────────────────────────
+
+#[tokio::test]
+async fn an_orphaned_placeholder_is_left_alone() {
+    let mut w = World::new().await;
+    std::fs::write(w.abs("/orphan.bin"), "x").unwrap();
+    w.fs.placeholder(&w.abs("/orphan.bin"), "/deleted-long-ago.bin", true);
+    let moved = w.server.mock("PATCH", FILES).expect(0).create_async().await;
+    let no_delete = w.no_delete().await;
+
+    w.walk();
+    w.came("/orphan.bin");
+    w.cycle().await;
+    w.cycle().await;
+
+    moved.assert_async().await;
+    no_delete.assert_async().await;
+    assert!(w.abs("/orphan.bin").exists());
+    assert!(w.db.get_file("root-1", "/orphan.bin").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn replacing_a_legacy_row_with_an_online_only_file_waits_for_a_walk() {
+    let mut w = World::new().await;
+    w.file_with("/a.bin", "aaa", true, false);
+    w.file_with("/b.bin", "bbbbb", true, false);
+    let early = w.no_delete().await;
+
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    w.cycle().await;
+    assert!(w.cycle().await);
+    early.assert_async().await;
+    early.remove_async().await;
+
+    let delete = w.delete_mock("/b.bin").await;
+    let mv = w.move_mock("/a.bin", "/b.bin", 200).await;
+    for _ in 0..3 {
+        w.walk();
+        w.cycle().await;
+    }
+    delete.assert_async().await;
+    mv.assert_async().await;
+}
+
+#[tokio::test]
+async fn an_occupied_folder_destination_is_not_mistaken_for_a_finished_move() {
+    let mut w = World::new().await;
+    w.online("/d/x.bin");
+    w.folder("/d", true);
+    let conflict = w.move_mock("/d", "/e", 409).await;
+    let _stat = w.stat_mock(&["/d", "/e"], &[("/e", "theirs")]).await;
+    let _free = w.stat_mock(&["/e (2)"], &[]).await;
+    let mv = w.move_mock("/d", "/e (2)", 200).await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/d", "/e");
+    w.gone("/d");
+    w.cycle().await;
+
+    conflict.assert_async().await;
+    mv.assert_async().await;
+    no_delete.assert_async().await;
+    assert!(w.db.get_file("root-1", "/e (2)/x.bin").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn new_files_staged_at_the_destination_stay_queued_through_the_move() {
+    let w = World::new().await;
+    w.db.upsert_file("root-1", "/e/new.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
+    w.db.upsert_file("root-1", "/d/x.bin", 1, 1, b"h", SyncStatus::Synced, Some(b"h")).unwrap();
+    w.db.record_move("root-1", "/d", "/e", true, true).unwrap();
+    assert!(w.db.get_file("root-1", "/e/new.txt").unwrap().is_some());
+    assert!(w.db.get_file("root-1", "/e/x.bin").unwrap().is_some());
+}
+
+/// The same with no event at all: the walk that first misses the row must not
+/// be the one that confirms it gone.
+#[tokio::test]
+async fn a_legacy_online_only_file_renamed_onto_another_unseen_is_not_lost() {
+    let mut w = World::new().await;
+    w.file_with("/a.bin", "aaa", true, false);
+    w.online("/b.bin");
+    let delete = w.delete_mock("/b.bin").await;
+    let mv = w.move_mock("/a.bin", "/b.bin", 200).await;
+
+    w.mv("/a.bin", "/b.bin");
+    for _ in 0..4 {
+        w.walk();
+        w.cycle().await;
+    }
+    delete.assert_async().await;
+    mv.assert_async().await;
+}
+
+// ── in-sync state, blocked journal, unknown versions ─────────────────────────
+
+impl World {
+    fn marked(&self, rel: &str) -> Option<bool> {
+        let id = self.fs.identity(&self.abs(rel)).unwrap();
+        self.fs.marked.lock().unwrap().get(&id).copied()
+    }
+}
+
+#[tokio::test]
+async fn an_edited_and_renamed_file_is_not_marked_in_sync() {
+    let mut w = World::new().await;
+    w.hydrated("/edited.bin");
+    w.hydrated("/same.bin");
+    w.online("/online.bin");
+    let _a = w.move_mock("/edited.bin", "/edited2.bin", 200).await;
+    let _b = w.move_mock("/same.bin", "/same2.bin", 200).await;
+    let _c = w.move_mock("/online.bin", "/online2.bin", 200).await;
+
+    std::fs::write(w.abs("/edited.bin"), "a longer edit not uploaded yet").unwrap();
+    for (from, to) in [
+        ("/edited.bin", "/edited2.bin"), ("/same.bin", "/same2.bin"), ("/online.bin", "/online2.bin"),
+    ] {
+        w.mv(from, to);
+        w.gone(from);
+        w.came(to);
+    }
+    w.cycle().await;
+
+    let row = w.db.get_file("root-1", "/edited2.bin").unwrap().unwrap();
+    assert_eq!(row.sync_status, SyncStatus::Pending);
+    assert_eq!(w.marked("/edited2.bin"), Some(false));
+    assert_eq!(w.marked("/same2.bin"), Some(true));
+    assert_eq!(w.marked("/online2.bin"), Some(true));
+}
+
+#[tokio::test]
+async fn a_rename_onwards_from_an_occupied_name_is_folded_into_one_move() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    // Offline for the first rename, so both are journaled when b is found taken.
+    let offline = w.move_mock("/a.bin", "/b.bin", 503).await;
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    w.came("/b.bin");
+    w.cycle().await;
+    offline.assert_async().await;
+    offline.remove_async().await;
+    for (from, to) in [("/b.bin", "/c.bin"), ("/c.bin", "/d.bin")] {
+        w.mv(from, to);
+        w.gone(from);
+        w.came(to);
+    }
+
+    let conflict = w.move_mock("/a.bin", "/b.bin", 409).await;
+    let _stat = w.stat_mock(&["/a.bin", "/b.bin"], &[("/a.bin", "ours"), ("/b.bin", "theirs")]).await;
+    let folded = w.move_mock("/a.bin", "/c.bin", 200).await;
+    let onwards = w.move_mock("/c.bin", "/d.bin", 200).await;
+    let no_delete = w.no_delete().await;
+    w.cycle().await;
+    w.cycle().await;
+
+    conflict.assert_async().await;
+    folded.assert_async().await;
+    onwards.assert_async().await;
+    no_delete.assert_async().await;
+    assert!(!moves::has_remote_work(&w.db, "root-1"), "the pull is free again");
+    assert!(w.db.list_moves("root-1").unwrap().is_empty());
+    assert!(w.abs("/d.bin").exists());
+    assert!(w.db.get_file("root-1", "/d.bin").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn an_occupied_name_in_a_folder_renamed_later_gets_a_free_one() {
+    let mut w = World::new().await;
+    w.folder("/dir", true);
+    w.online("/dir/keep.bin");
+    w.online("/a.bin");
+    let offline = w.move_mock("/a.bin", "/dir/b.bin", 503).await;
+    w.mv("/a.bin", "/dir/b.bin");
+    w.gone("/a.bin");
+    w.came("/dir/b.bin");
+    w.cycle().await;
+    offline.assert_async().await;
+    offline.remove_async().await;
+    w.mv("/dir", "/dir2");
+    w.gone("/dir");
+    w.came("/dir2");
+
+    let conflict = w.move_mock("/a.bin", "/dir/b.bin", 409).await;
+    let _stat = w
+        .stat_mock(&["/a.bin", "/dir/b.bin"], &[("/a.bin", "ours"), ("/dir/b.bin", "theirs")])
+        .await;
+    let _free = w.stat_mock(&["/dir/b (2).bin"], &[]).await;
+    let mv = w.move_mock("/a.bin", "/dir/b (2).bin", 200).await;
+    let folder = w.move_mock("/dir", "/dir2", 200).await;
+    let no_delete = w.no_delete().await;
+    w.cycle().await;
+    w.cycle().await;
+
+    conflict.assert_async().await;
+    mv.assert_async().await;
+    folder.assert_async().await;
+    no_delete.assert_async().await;
+    assert!(!moves::has_remote_work(&w.db, "root-1"), "the pull is free again");
+    assert!(w.abs("/dir2/b (2).bin").exists());
+    assert!(!w.abs("/dir2/b.bin").exists());
+    assert!(w.db.get_file("root-1", "/dir2/b (2).bin").unwrap().is_some());
+    assert_eq!(w.fs.placeholder_path(&w.abs("/dir2/b (2).bin")).as_deref(), Some("/dir2/b (2).bin"));
+}
+
+#[tokio::test]
+async fn renaming_back_from_an_occupied_name_leaves_nothing_to_send() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    let offline = w.move_mock("/a.bin", "/b.bin", 503).await;
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    w.came("/b.bin");
+    w.cycle().await;
+    offline.assert_async().await;
+    offline.remove_async().await;
+    w.mv("/b.bin", "/a.bin");
+    w.gone("/b.bin");
+    w.came("/a.bin");
+
+    let conflict = w.move_mock("/a.bin", "/b.bin", 409).await;
+    let _stat = w.stat_mock(&["/a.bin", "/b.bin"], &[("/a.bin", "ours"), ("/b.bin", "theirs")]).await;
+    let no_delete = w.no_delete().await;
+    w.cycle().await;
+
+    conflict.assert_async().await;
+    no_delete.assert_async().await;
+    assert!(w.db.list_moves("root-1").unwrap().is_empty());
+    assert!(w.db.get_file("root-1", "/a.bin").unwrap().is_some());
+}
+
+/// `c` is only free after the operation in between, so the chain cannot be
+/// folded and goes through a free name.
+#[tokio::test]
+async fn a_chain_that_cannot_be_folded_still_gets_through() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    w.online("/c.bin");
+    let offline = w.move_mock("/a.bin", "/b.bin", 503).await;
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    w.came("/b.bin");
+    w.cycle().await;
+    offline.assert_async().await;
+    offline.remove_async().await;
+    for (from, to) in [("/c.bin", "/d.bin"), ("/b.bin", "/c.bin")] {
+        w.mv(from, to);
+        w.gone(from);
+        w.came(to);
+    }
+
+    let conflict = w.move_mock("/a.bin", "/b.bin", 409).await;
+    let _stat = w.stat_mock(&["/a.bin", "/b.bin"], &[("/a.bin", "ours"), ("/b.bin", "theirs")]).await;
+    let _free = w.stat_mock(&["/b (2).bin"], &[]).await;
+    let first = w.move_mock("/a.bin", "/b (2).bin", 200).await;
+    let second = w.move_mock("/c.bin", "/d.bin", 200).await;
+    let third = w.move_mock("/b (2).bin", "/c.bin", 200).await;
+    let no_delete = w.no_delete().await;
+    w.cycle().await;
+
+    for mock in [conflict, first, second, third, no_delete] {
+        mock.assert_async().await;
+    }
+    assert!(w.db.list_moves("root-1").unwrap().is_empty());
+    assert!(w.abs("/c.bin").exists() && w.abs("/d.bin").exists());
+}
+
+#[tokio::test]
+async fn a_move_of_a_file_without_a_version_asks_for_it_first() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    w.db.set_server_version("root-1", "/a.bin", -1).unwrap();
+    let _stat = w.stat_mock(&["/a.bin"], &[("/a.bin", "ours")]).await;
+    let mv = w
+        .server
+        .mock("PATCH", FILES)
+        .match_header("if-match", Matcher::Regex("^[0-9]+$".into()))
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    w.came("/b.bin");
+    w.cycle().await;
+
+    mv.assert_async().await;
+    assert!(w.db.list_moves("root-1").unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_move_of_a_file_without_a_version_and_without_source_is_not_sent() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    w.db.set_server_version("root-1", "/a.bin", -1).unwrap();
+    let _stat = w.stat_mock(&["/a.bin"], &[]).await;
+    let _both = w.stat_mock(&["/a.bin", "/b.bin"], &[]).await;
+    let patch = w.server.mock("PATCH", FILES).expect(0).create_async().await;
+    let no_delete = w.no_delete().await;
+
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    w.came("/b.bin");
+    w.cycle().await;
+
+    patch.assert_async().await;
+    no_delete.assert_async().await;
+    assert!(w.db.list_moves("root-1").unwrap().is_empty());
+    assert!(w.abs("/b.bin").exists());
+}

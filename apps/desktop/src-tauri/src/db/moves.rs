@@ -1,0 +1,318 @@
+//! The journal of server moves still owed (ADR-0100), and the row queries the
+//! move detection needs.
+//!
+//! A row follows its file the moment a move is known. What the server has not
+//! heard of yet is an entry here, so it survives a restart and is retried in
+//! order until it is through.
+
+use anyhow::Result;
+use rusqlite::{params, OptionalExtension};
+
+use super::files::{escape_like, rename_rows};
+use super::{LocalDb, LocalFile, SyncStatus, LOCAL_FILE_COLUMNS};
+
+/// One operation the server still has to perform, or whose placeholders still
+/// have to be re-pointed (`remote_done`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveOp {
+    pub id:          i64,
+    pub from_path:   String,
+    /// Empty for a delete (the file a move replaced).
+    pub to_path:     String,
+    pub is_delete:   bool,
+    pub is_dir:      bool,
+    /// `If-Match` of a delete; a move reads it from the row at execution time.
+    pub version:     i64,
+    pub remote_done: bool,
+}
+
+impl LocalDb {
+    /// Let the rows at `from` (and below) follow their files to `to`, and, with
+    /// `journal`, owe the server the same move. One transaction, so a crash
+    /// cannot keep one half. Returns `false` when there is no row to move.
+    pub fn record_move(
+        &self,
+        root_id: &str,
+        from: &str,
+        to: &str,
+        is_dir: bool,
+        journal: bool,
+    ) -> Result<bool> {
+        let subtree = format!("{}/%", escape_like(from));
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let found: i64 = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_files
+              WHERE sync_root_id = ?1 AND (path = ?2 OR path LIKE ?3 ESCAPE '\\'))",
+            params![root_id, from, subtree],
+            |r| r.get(0),
+        )?;
+        if found == 0 || from == to {
+            return Ok(false);
+        }
+        if journal {
+            tx.execute(
+                "INSERT INTO local_moves (sync_root_id, from_path, to_path, is_delete, is_dir)
+                 VALUES (?1, ?2, ?3, 0, ?4)",
+                params![root_id, from, to, is_dir],
+            )?;
+        }
+        rename_rows(&tx, root_id, from, to, true)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Owe the server the deletion of the file a move replaced, and drop its row.
+    pub fn record_replaced(&self, root_id: &str, path: &str, version: i64, journal: bool) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if journal {
+            tx.execute(
+                "INSERT INTO local_moves (sync_root_id, from_path, to_path, is_delete, is_dir, version)
+                 VALUES (?1, ?2, '', 1, 0, ?3)",
+                params![root_id, path, version],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM local_files WHERE sync_root_id = ?1 AND path = ?2",
+            params![root_id, path],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The journal of a root, oldest first.
+    pub fn list_moves(&self, root_id: &str) -> Result<Vec<MoveOp>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, from_path, to_path, is_delete, is_dir, version, remote_done
+             FROM local_moves WHERE sync_root_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![root_id], |r| {
+            Ok(MoveOp {
+                id:          r.get(0)?,
+                from_path:   r.get(1)?,
+                to_path:     r.get(2)?,
+                is_delete:   r.get(3)?,
+                is_dir:      r.get(4)?,
+                version:     r.get(5)?,
+                remote_done: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn finish_move(&self, id: i64) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        // The server reports a directory move back through the changes feed.
+        tx.execute(
+            "INSERT INTO local_move_echoes (sync_root_id, from_path, to_path)
+             SELECT sync_root_id, from_path, to_path FROM local_moves
+             WHERE id = ?1 AND is_dir = 1 AND is_delete = 0 AND remote_done = 0",
+            params![id],
+        )?;
+        tx.execute("UPDATE local_moves SET remote_done = 1 WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether a directory move from the changes feed is one this client made
+    /// itself. Each is reported once, so the answer is consumed.
+    pub fn take_move_echo(&self, root_id: &str, from: &str, to: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let taken = conn.execute(
+            "DELETE FROM local_move_echoes WHERE rowid =
+                (SELECT rowid FROM local_move_echoes
+                  WHERE sync_root_id = ?1 AND from_path = ?2 AND to_path = ?3 LIMIT 1)",
+            params![root_id, from, to],
+        )?;
+        Ok(taken > 0)
+    }
+
+    /// Replace journal entries (by id) and, with `rows`, let the rows follow a
+    /// local rename, all in one transaction.
+    pub fn rewrite_moves(
+        &self,
+        root_id: &str,
+        changed: &[MoveOp],
+        removed: &[i64],
+        rows: Option<(&str, &str)>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for op in changed {
+            tx.execute(
+                "UPDATE local_moves SET from_path = ?2, to_path = ?3, is_delete = ?4, version = ?5
+                 WHERE id = ?1",
+                params![op.id, op.from_path, op.to_path, op.is_delete, op.version],
+            )?;
+        }
+        for id in removed {
+            tx.execute("DELETE FROM local_moves WHERE id = ?1", params![id])?;
+        }
+        if let Some((from, to)) = rows {
+            rename_rows(&tx, root_id, from, to, true)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_move(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM local_moves WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Every row strictly below `dir_path`.
+    pub fn list_rows_under(&self, root_id: &str, dir_path: &str) -> Result<Vec<LocalFile>> {
+        let subtree = format!("{}/%", escape_like(dir_path));
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {LOCAL_FILE_COLUMNS} FROM local_files
+             WHERE sync_root_id = ?1 AND path LIKE ?2 ESCAPE '\\' ORDER BY path"
+        ))?;
+        let rows = stmt.query_map(params![root_id, subtree], LocalFile::from_row)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Rows carrying this OS file identity.
+    pub fn list_rows_by_identity(&self, root_id: &str, identity: &[u8]) -> Result<Vec<LocalFile>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {LOCAL_FILE_COLUMNS} FROM local_files
+             WHERE sync_root_id = ?1 AND file_identity = ?2 AND file_identity IS NOT NULL"
+        ))?;
+        let rows = stmt.query_map(params![root_id, identity], LocalFile::from_row)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Rows whose file is missing from its path: moved or deleted.
+    pub fn list_vacated(&self, root_id: &str) -> Result<Vec<LocalFile>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {LOCAL_FILE_COLUMNS} FROM local_files
+             WHERE sync_root_id = ?1 AND sync_status IN ('disappeared', 'pending_delete')"
+        ))?;
+        let rows = stmt.query_map(params![root_id], LocalFile::from_row)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Whether a walk has to look behind placeholders for the source of a
+    /// rename: a row without identity, or a whole folder, is missing.
+    pub fn has_vacated_without_identity(&self, root_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_files
+              WHERE sync_root_id = ?1 AND (file_identity IS NULL OR is_dir = 1)
+                AND sync_status IN ('disappeared', 'pending_delete'))",
+            params![root_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Change only the status of a row.
+    pub fn set_status(&self, root_id: &str, path: &str, status: SyncStatus) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE local_files SET sync_status = ?3 WHERE sync_root_id = ?1 AND path = ?2",
+            params![root_id, path, status],
+        )?;
+        Ok(())
+    }
+
+    /// The server raises `server_version` by one on every row a move rewrites;
+    /// follow it, or hydration and `If-Match` of the moved rows would fail.
+    pub fn bump_versions(&self, root_id: &str, path: &str) -> Result<()> {
+        let subtree = format!("{}/%", escape_like(path));
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE local_files SET server_version = server_version + 1
+             WHERE sync_root_id = ?1 AND server_version >= 0
+               AND (path = ?2 OR path LIKE ?3 ESCAPE '\\')",
+            params![root_id, path, subtree],
+        )?;
+        Ok(())
+    }
+
+    /// Forget what the server knew about a row, so it goes out as a new file.
+    pub fn reset_to_new(&self, root_id: &str, path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE local_files
+             SET sync_status = 'pending', server_hash = NULL, server_version = -1, server_file_id = NULL
+             WHERE sync_root_id = ?1 AND path = ?2",
+            params![root_id, path],
+        )?;
+        Ok(())
+    }
+
+    /// Fill many identities in one transaction (walk contact).
+    pub fn set_file_identities(&self, root_id: &str, identities: &[(String, Vec<u8>)]) -> Result<()> {
+        if identities.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE local_files SET file_identity = ?3 WHERE sync_root_id = ?1 AND path = ?2",
+            )?;
+            for (path, identity) in identities {
+                stmt.execute(params![root_id, path, identity])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ── Walk confirmation ────────────────────────────────────────────────────
+    //
+    // `disappeared_seen`: 0 fresh, 1 missed once, 2 covered by the running full
+    // walk, 3 a full walk that started after the file vanished did not find it.
+
+    /// A full walk starts: it covers everything vacated so far.
+    pub fn mark_walk_covering(&self, root_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE local_files SET disappeared_seen = 2
+             WHERE sync_root_id = ?1 AND disappeared_seen < 2
+               AND sync_status IN ('disappeared', 'pending_delete')",
+            params![root_id],
+        )?;
+        Ok(())
+    }
+
+    /// The walk marked this row itself, so its own completion confirms it.
+    pub fn mark_covered_by_walk(&self, root_id: &str, path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE local_files SET disappeared_seen = 2 WHERE sync_root_id = ?1 AND path = ?2",
+            params![root_id, path],
+        )?;
+        Ok(())
+    }
+
+    pub fn confirm_walk(&self, root_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE local_files SET disappeared_seen = 3
+             WHERE sync_root_id = ?1 AND disappeared_seen = 2
+               AND sync_status IN ('disappeared', 'pending_delete')",
+            params![root_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn walk_confirmed(&self, root_id: &str, path: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let seen: Option<i64> = conn
+            .query_row(
+                "SELECT disappeared_seen FROM local_files WHERE sync_root_id = ?1 AND path = ?2",
+                params![root_id, path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(seen == Some(3))
+    }
+}

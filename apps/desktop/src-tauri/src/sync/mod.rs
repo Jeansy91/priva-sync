@@ -24,6 +24,10 @@ mod events;
 mod failure;
 pub(crate) mod ignore;
 pub mod mount_commands;
+mod local_fs;
+mod moves;
+#[cfg(test)]
+mod moves_tests;
 mod notify;
 mod paths;
 mod placeholder_pass;
@@ -170,6 +174,20 @@ pub(super) fn mark_server_initiated_remove(removes: &ServerRemoves, root_id: &st
     }
 }
 
+/// Liefert true, wenn der Pfad gerade durch einen Server-Delete entfernt
+/// wurde — der Watcher-Delete soll dann ignoriert werden. Konsumiert den
+/// Eintrag, damit ein späterer echter lokaler Delete wieder durchgeht.
+pub(super) fn consume_server_initiated_remove(removes: &ServerRemoves, root_id: &str, rel: &str) -> bool {
+    if let Ok(mut map) = removes.lock() {
+        let now = Instant::now();
+        map.retain(|_, t| now.duration_since(*t) < SERVER_REMOVE_SUPPRESS_TTL);
+        return map
+            .remove(&(root_id.to_string(), rel.to_string()))
+            .is_some();
+    }
+    false
+}
+
 pub struct SyncEngine {
     pub(super) app: AppHandle,
     pub(super) db: Arc<LocalDb>,
@@ -313,20 +331,6 @@ impl SyncEngine {
         mark_server_initiated_remove(&self.server_initiated_removes, root_id, rel);
     }
 
-    /// Liefert true, wenn der Pfad gerade durch einen Server-Delete entfernt
-    /// wurde — der Watcher-Delete soll dann ignoriert werden. Konsumiert den
-    /// Eintrag, damit ein späterer echter lokaler Delete wieder durchgeht.
-    pub(super) fn consume_server_initiated_remove(&self, root_id: &str, rel: &str) -> bool {
-        if let Ok(mut map) = self.server_initiated_removes.lock() {
-            let now = Instant::now();
-            map.retain(|_, t| now.duration_since(*t) < SERVER_REMOVE_SUPPRESS_TTL);
-            return map
-                .remove(&(root_id.to_string(), rel.to_string()))
-                .is_some();
-        }
-        false
-    }
-
     pub(super) fn record_transfer(&self, op: TransferOp, path: &str, root_name: &str) {
         if let Ok(mut v) = self.transfers.lock() {
             v.push(TransferRecord {
@@ -403,6 +407,7 @@ pub(crate) fn apply_server_dir_entry(
     std::fs::create_dir_all(&local_path)?;
 
     db.upsert_dir(&root.id, &entry.path, SyncStatus::Synced)?;
+    refresh_identity(db, &root.id, &entry.path, &local_path);
     Ok(())
 }
 
@@ -498,10 +503,22 @@ pub(crate) fn adopt_server_files(
             &local_hash,
             entry.server_version.unwrap_or(-1),
         )?;
+        refresh_identity(db, &root.id, &entry.path, &local_path);
         adopted += 1;
     }
 
     Ok(adopted)
+}
+
+/// Record the identity of the entry now at `path` on the row `rel` (ADR-0100):
+/// after anything that created or replaced the file. Never hydrates; a
+/// filesystem without identities leaves the row as it is.
+pub(crate) fn refresh_identity(db: &LocalDb, root_id: &str, rel: &str, path: &Path) {
+    if let Ok(identity) = crate::identity::read(path) {
+        if let Err(e) = db.set_file_identity(root_id, rel, &identity) {
+            warn!("cannot record the file identity of '{rel}': {e:#}");
+        }
+    }
 }
 
 /// Compute the BLAKE3 hash of a file by streaming it through a 64 KiB buffer.

@@ -153,7 +153,14 @@ impl ApiSnapshot {
             });
         }
 
-        check_status(res.status(), "move file")?;
+        let status = res.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(MoveOutcome::NotFound);
+        }
+        if matches!(status.as_u16(), 400 | 403 | 422) {
+            return Ok(MoveOutcome::Rejected(status.as_u16()));
+        }
+        check_status(status, "move file")?;
         Ok(MoveOutcome::Moved)
     }
 
@@ -429,7 +436,7 @@ mod tests {
                 assert_eq!(current_path, "/x");
                 assert_eq!(conflict_path, None, "missing field in the JSON body must fall back to None");
             }
-            MoveOutcome::Moved => panic!("409 must be Conflict"),
+            _ => panic!("409 must be Conflict"),
         }
     }
 
@@ -452,7 +459,7 @@ mod tests {
                 assert_eq!(current_path, "/moved-elsewhere");
                 assert_eq!(conflict_path, Some("/c.conflict.1".to_string()));
             }
-            MoveOutcome::Moved => panic!("409 must surface as Conflict, not Moved"),
+            _ => panic!("409 must surface as Conflict, not Moved"),
         }
     }
 

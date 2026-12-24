@@ -26,7 +26,7 @@ use windows::Win32::Storage::CloudFilters::{
     CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
     CF_PLACEHOLDER_CREATE_INFO,
     CF_CONVERT_FLAG_MARK_IN_SYNC, CF_CONVERT_FLAG_NONE,
-    CF_UPDATE_FLAG_DEHYDRATE, CF_UPDATE_FLAG_MARK_IN_SYNC,
+    CF_UPDATE_FLAG_DEHYDRATE, CF_UPDATE_FLAG_MARK_IN_SYNC, CF_UPDATE_FLAG_NONE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetFileAttributesW, SetFileAttributesW,
@@ -454,6 +454,85 @@ fn is_placeholder(handle: HANDLE) -> bool {
     }
 }
 
+/// The server path stored as the identity of the placeholder at `path`, read
+/// through an attributes-only handle so nothing is hydrated. `None` for
+/// anything that is not a placeholder.
+pub fn placeholder_identity(path: &Path) -> Option<String> {
+    let path_w = to_hstring(path).ok()?;
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(path_w.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .ok()?;
+    // u64 for the struct's alignment; an identity is at most 4 KiB.
+    let mut buf = vec![0u64; 1024];
+    let queried = unsafe {
+        CfGetPlaceholderInfo(
+            handle,
+            CF_PLACEHOLDER_INFO_BASIC,
+            buf.as_mut_ptr() as *mut c_void,
+            (buf.len() * 8) as u32,
+            None,
+        )
+    };
+    unsafe { let _ = CloseHandle(handle); }
+    queried.ok()?;
+    let info = buf.as_ptr() as *const CF_PLACEHOLDER_BASIC_INFO;
+    // SAFETY: the call filled the struct, whose identity of the stated length
+    // starts at `FileIdentity` and lies inside `buf`.
+    let identity = unsafe {
+        let start = std::ptr::addr_of!((*info).FileIdentity) as *const u8;
+        let len = (*info).FileIdentityLength as usize;
+        if len == 0 || len > buf.len() * 8 - std::mem::size_of::<CF_PLACEHOLDER_BASIC_INFO>() {
+            return None;
+        }
+        std::slice::from_raw_parts(start, len)
+    };
+    String::from_utf8(identity.to_vec()).ok()
+}
+
+/// Point the identity of the placeholder at `path` to `server_path`, leaving
+/// content, metadata and hydration state alone. No-op for a plain entry.
+///
+/// `mark_in_sync` only for content the server has: Windows may dehydrate an
+/// in-sync file, which would drop an edit still waiting to be uploaded. Without
+/// it the in-sync state stays as it is.
+pub fn set_placeholder_identity(path: &Path, server_path: &str, mark_in_sync: bool) -> Result<()> {
+    let path_w = to_hstring(path)?;
+    if !is_existing_placeholder(&path_w)
+        || placeholder_identity(path).as_deref() == Some(server_path)
+    {
+        return Ok(());
+    }
+    let handle = unsafe {
+        CfOpenFileWithOplock(PCWSTR(path_w.as_ptr()), CF_OPEN_FILE_FLAG_EXCLUSIVE)
+            .context("CfOpenFileWithOplock for identity update")?
+    };
+    let identity = server_path.as_bytes();
+    let result = unsafe {
+        CfUpdatePlaceholder(
+            handle,
+            None,
+            Some(identity.as_ptr() as *const c_void),
+            identity.len() as u32,
+            None,
+            if mark_in_sync { CF_UPDATE_FLAG_MARK_IN_SYNC } else { CF_UPDATE_FLAG_NONE },
+            None,
+            None,
+        )
+        .context("CfUpdatePlaceholder(identity)")
+    };
+    unsafe { CfCloseHandle(handle); }
+    result
+}
+
 /// Settle an excluded file in Explorer: convert it to an *in-sync*
 /// placeholder so the Status column shows "available on this device" (✓)
 /// instead of the misleading "sync pending", and pin it so Windows never
@@ -681,6 +760,44 @@ mod tests {
         std::fs::write(root.join("plain.3mf"), b"hello").unwrap();
         let info = PlaceholderInfo { relative_path: "/plain.3mf", size: 10, mtime: 1_700_000_000 };
         assert_eq!(ensure_placeholder(&root.join("plain.3mf"), &info).unwrap(), PlaceholderOutcome::NeedsFullDownload);
+    }
+
+    /// What move detection needs (ADR-0100): an online-only placeholder keeps
+    /// its stored path across a rename, can be located by identity, and takes
+    /// the new path without being hydrated.
+    #[test]
+    fn a_renamed_online_only_placeholder_is_located_and_repointed() {
+        let dir  = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        register(&root, "privasync-placeholder-test").unwrap();
+        let _guard = Unregister(root.clone());
+
+        let old = root.join("old.3mf");
+        let info = PlaceholderInfo { relative_path: "/old.3mf", size: 10, mtime: 1_700_000_000 };
+        ensure_placeholder(&old, &info).unwrap();
+        let id = crate::identity::read(&old).unwrap();
+        assert!(super::super::status::is_dehydrated(&old));
+        assert_eq!(placeholder_identity(&old).as_deref(), Some("/old.3mf"));
+
+        let new = root.join("sub").join("new.3mf");
+        std::fs::rename(&old, &new).unwrap();
+        assert_eq!(placeholder_identity(&new).as_deref(), Some("/old.3mf"));
+        assert_eq!(crate::identity::locate(&root, &id).unwrap(), Some(new.clone()));
+
+        set_placeholder_identity(&new, "/sub/new.3mf", true).unwrap();
+        assert_eq!(placeholder_identity(&new).as_deref(), Some("/sub/new.3mf"));
+        assert!(super::super::status::is_dehydrated(&new), "must not hydrate");
+        assert_eq!(std::fs::metadata(&new).unwrap().len(), 10);
+
+        // A directory takes a new identity too; a plain file is left alone.
+        let sub = root.join("sub");
+        let _ = convert_to_placeholder(&sub, "/sub", true);
+        set_placeholder_identity(&sub, "/renamed", true).unwrap();
+        assert_eq!(placeholder_identity(&sub).as_deref(), Some("/renamed"));
+        std::fs::write(root.join("plain.txt"), b"x").unwrap();
+        set_placeholder_identity(&root.join("plain.txt"), "/plain.txt", true).unwrap();
+        assert_eq!(placeholder_identity(&root.join("plain.txt")), None);
     }
 
     /// Unregistering a connected root used to fail with 0x8007017C and leave

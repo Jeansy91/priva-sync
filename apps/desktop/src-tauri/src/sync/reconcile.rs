@@ -13,7 +13,8 @@ use tauri::Emitter;
 
 use crate::cloud_files::{self, PlaceholderInfo};
 use crate::db::SyncRootEntry;
-use super::{LocalChange, SyncEngine, adopt_server_files, apply_server_dir_entry, hash_file, TransferOp, CHANGES_PAGE_LIMIT, RETRY_STAT_BATCH_SIZE};
+use super::local_fs::{LocalFs, SystemFs};
+use super::{moves, refresh_identity, LocalChange, SyncEngine, adopt_server_files, apply_server_dir_entry, hash_file, TransferOp, CHANGES_PAGE_LIMIT, RETRY_STAT_BATCH_SIZE};
 use super::engine_placeholders::record_dirty_dirs;
 use super::predicates::{detect_renames, merge_prefix_moves, RenamePlan};
 use super::retry::{compute_next_retry, with_retry};
@@ -104,6 +105,13 @@ impl SyncEngine {
         // Ergebnis ist best-effort — falls das DB-Setup nicht da ist, weiter.
         if let Err(e) = self.retry_failed_server_changes(root).await {
             warn!("failed_server_changes retry sweep error for '{}': {e:#}", root.name);
+        }
+
+        // Rows of a move the server has not heard of already stand at their new
+        // paths; pulling now would recreate the old ones (ADR-0100).
+        if !root.read_only && moves::has_remote_work(&self.db, &root.id) {
+            info!("'{}': server moves outstanding, pull waits", root.name);
+            return Ok(());
         }
 
         self.process_downloads_paged(root).await
@@ -270,7 +278,7 @@ impl SyncEngine {
             }
         };
         let plan = merge_prefix_moves(plan, moves);
-        self.apply_renames(root, &plan);
+        self.apply_renames(root, &plan, moves);
 
         for (i, entry) in changes.iter().enumerate() {
             // Skip the two sides of an already-applied rename: the tombstone at
@@ -281,7 +289,9 @@ impl SyncEngine {
             }
             if !entry.is_deleted && plan.rename_targets.contains(&entry.path) {
                 let _ = self.db.set_server_file_id(&root.id, &entry.path, &entry.id);
-                continue;
+                if settle_rename_target(&self.db, &root.id, entry) {
+                    continue;
+                }
             }
 
             let action = if entry.is_deleted { "delete" } else { "download" };
@@ -332,51 +342,26 @@ impl SyncEngine {
     /// created side is suppressed by the server_hash check in stage_upload,
     /// since the DB row already carries the path + hash). Failures are logged
     /// and left for the normal download+tombstone path on the next cycle.
-    fn apply_renames(&self, root: &SyncRootEntry, plan: &RenamePlan) {
-        let base = Path::new(&root.local_path);
+    fn apply_renames(
+        &self,
+        root:  &SyncRootEntry,
+        plan:  &RenamePlan,
+        moves: &[crate::api::PrefixMoveEvent],
+    ) {
         let matcher = IgnoreMatcher::from_patterns(&self.db.get_ignore_patterns().unwrap_or_default());
         let long_paths = crate::long_paths::enabled();
         for (old, new) in &plan.renames {
-            let Some((old, new)) = vet_rename(&self.db, root, &matcher, old, new, long_paths) else {
-                warn!("rename skipped: untracked, ignored or unsafe path");
-                continue;
-            };
-            let (old, new) = (&old, &new);
-            let (old_abs, new_abs) = match (
-                resolve_row_path(&self.db, &root.id, base, old),
-                resolve_row_path(&self.db, &root.id, base, new),
-            ) {
-                (Ok(old_abs), Ok(new_abs)) => (old_abs, new_abs),
-                (Err(e), _) | (_, Err(e)) => {
-                    warn!("rename '{old}'->'{new}': cannot resolve: {e}");
-                    continue;
-                }
-            };
-
-            // Suppress the watcher delete for the path we are vacating.
-            self.note_server_initiated_remove(&root.id, old);
-
-            if old_abs.exists() && !new_abs.exists() {
-                if let Some(parent) = new_abs.parent() {
-                    if let Err(e) = std::fs::create_dir_all(parent) {
-                        warn!("rename '{old}'->'{new}': mkdir parent failed: {e:#}");
-                        continue;
-                    }
-                }
-                if let Err(e) = std::fs::rename(&old_abs, &new_abs) {
-                    warn!("rename '{old}'->'{new}': fs move failed: {e:#}");
-                    continue;
-                }
-            }
-
-            if let Err(e) = self.db.rename_file(&root.id, old, new) {
-                warn!("rename '{old}'->'{new}': db update failed: {e:#}");
-                continue;
-            }
-            self.record_transfer(TransferOp::Renamed, new, &root.name);
+            let prefix_move = moves.iter().any(|m| m.old_prefix == *old && m.new_prefix == *new);
+            let applied = mirror_server_rename(
+                &self.db, &SystemFs, root, &matcher, (old, new), prefix_move, long_paths,
+                // Suppress the watcher delete for the path we are vacating.
+                |old| self.note_server_initiated_remove(&root.id, old),
+            );
+            let Some((old, new)) = applied else { continue };
+            self.record_transfer(TransferOp::Renamed, &new, &root.name);
             // Both ends of the move lost a child resp. gained one.
-            self.mark_dirs_dirty(&root.id, old, false);
-            self.mark_dirs_dirty(&root.id, new, false);
+            self.mark_dirs_dirty(&root.id, &old, false);
+            self.mark_dirs_dirty(&root.id, &new, false);
             info!("renamed locally (server move): {old} -> {new}");
         }
     }
@@ -753,6 +738,7 @@ impl SyncEngine {
                 entry.size, mtime, &server_hash,
                 entry.server_version.unwrap_or(-1),
             )?;
+            refresh_identity(&self.db, &root.id, &entry.path, local_path);
 
             // Count the placeholder as the delivered download. This is the
             // *only* pull path on Windows, so without it the per-cycle
@@ -837,6 +823,8 @@ impl SyncEngine {
             size, mtime, &hash,
             SyncStatus::Synced, Some(&hash),
         )?;
+        // The download replaced the file, and with it its identity.
+        refresh_identity(&self.db, &root.id, server_path, local_path);
 
         self.record_transfer(TransferOp::Downloaded, server_path, &root.name);
         info!("downloaded: {server_path}");
@@ -869,6 +857,7 @@ impl SyncEngine {
                     size, mtime, hash,
                     SyncStatus::Synced, Some(hash),
                 )?;
+                refresh_identity(&self.db, &root.id, &server_entry.path, local_path);
                 self.record_transfer(TransferOp::Downloaded, &server_entry.path, &root.name);
                 Ok(())
             },
@@ -897,6 +886,108 @@ fn stage_tombstone(db: &crate::db::LocalDb, root_id: &str, path: &str) -> Result
         warn!("failed to stage incoming delete for '{path}': {e:#}");
     }
     Ok(true)
+}
+
+/// Mirror one server-announced rename onto disk and rows. Returns the paths
+/// when it was applied.
+///
+/// `prefix_move`: a directory-move event (ADR-0065). The server raised the
+/// version of every row it rewrote, and none of them shows up in the feed, so
+/// the rows are raised here; hydration pins to that version.
+#[allow(clippy::too_many_arguments)]
+fn mirror_server_rename(
+    db:          &crate::db::LocalDb,
+    fs:          &dyn LocalFs,
+    root:        &SyncRootEntry,
+    matcher:     &IgnoreMatcher,
+    (old, new):  (&str, &str),
+    prefix_move: bool,
+    long_paths:  bool,
+    before:      impl FnOnce(&str),
+) -> Option<(String, String)> {
+    // Our own move coming back: already mirrored and versions raised. A new
+    // folder may carry the old name by now, and applying the move again would
+    // take it along (ADR-0100).
+    if db.take_move_echo(&root.id, old, new).unwrap_or(false) {
+        return None;
+    }
+    let Some((old, new)) = vet_rename(db, root, matcher, old, new, long_paths) else {
+        warn!("rename skipped: untracked, ignored or unsafe path");
+        return None;
+    };
+    let base = Path::new(&root.local_path);
+    let (old_abs, new_abs) = match (
+        resolve_row_path(db, &root.id, base, &old),
+        resolve_row_path(db, &root.id, base, &new),
+    ) {
+        (Ok(old_abs), Ok(new_abs)) => (old_abs, new_abs),
+        (Err(e), _) | (_, Err(e)) => {
+            warn!("rename '{old}'->'{new}': cannot resolve: {e}");
+            return None;
+        }
+    };
+
+    before(&old);
+
+    if old_abs.exists() && !new_abs.exists() {
+        if let Some(parent) = new_abs.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                warn!("rename '{old}'->'{new}': mkdir parent failed: {e:#}");
+                return None;
+            }
+        }
+        if let Err(e) = std::fs::rename(&old_abs, &new_abs) {
+            warn!("rename '{old}'->'{new}': fs move failed: {e:#}");
+            return None;
+        }
+    }
+
+    if let Err(e) = db.rename_file(&root.id, &old, &new) {
+        warn!("rename '{old}'->'{new}': db update failed: {e:#}");
+        return None;
+    }
+    if prefix_move {
+        if let Err(e) = db.bump_versions(&root.id, &new) {
+            warn!("rename '{old}'->'{new}': versions not updated: {e:#}");
+        }
+    }
+    // The placeholders moved along still store their old paths.
+    let mut rows = db.list_rows_under(&root.id, &new).unwrap_or_default();
+    rows.extend(db.get_file(&root.id, &new).ok().flatten());
+    for row in rows {
+        if let Ok(abs) = resolve_row_path(db, &root.id, base, &row.path) {
+            if abs.exists() {
+                let in_sync = moves::may_mark_in_sync(fs, &row, &abs);
+                if let Err(e) = fs.retarget_placeholder(&abs, &row.path, in_sync) {
+                    warn!("cannot update the placeholder identity of '{}': {e:#}", row.path);
+                }
+            }
+        }
+    }
+    Some((old, new))
+}
+
+/// The feed entry at the target of an id-detected rename: take over its version.
+/// `false` when the content changed as well, so the entry needs the normal
+/// download handling.
+fn settle_rename_target(
+    db: &crate::db::LocalDb, root_id: &str, entry: &crate::api::ServerFileEntry,
+) -> bool {
+    let Ok(Some(row)) = db.get_file(root_id, &entry.path) else { return true };
+    let changed = !row.is_dir
+        && matches!(
+            (&row.server_hash, &entry.content_hash),
+            (Some(have), Some(theirs)) if hex::encode(have) != *theirs
+        );
+    if changed {
+        return false;
+    }
+    if let Some(version) = entry.server_version {
+        if let Err(e) = db.set_server_version(root_id, &entry.path, version) {
+            warn!("cannot record the version of '{}': {e:#}", entry.path);
+        }
+    }
+    true
 }
 
 /// Decide whether a server-announced rename/move may touch the local disk.
@@ -988,6 +1079,55 @@ mod tests {
 
     // Audit #19: a server-announced rename is only applied to tracked,
     // synchronised, non-ignored sources, and never from/to the root.
+    #[test]
+    fn a_server_folder_move_raises_the_moved_versions_once() {
+        let (tmp, db, root) = rename_fixture();
+        let fs = crate::sync::local_fs::FakeFs::new(tmp.path());
+        let base = Path::new(&root.local_path);
+        std::fs::create_dir_all(base.join("dir")).unwrap();
+        std::fs::write(base.join("dir/a.bin"), "a").unwrap();
+        db.upsert_dir("r1", "/dir", SyncStatus::Synced).unwrap();
+        db.upsert_synced_with_version("r1", "/dir/a.bin", 1, 0, b"h", 3).unwrap();
+        fs.placeholder(&base.join("dir/a.bin"), "/dir/a.bin", true);
+        let matcher = IgnoreMatcher::from_patterns("");
+        let apply = |old: &str, new: &str| {
+            mirror_server_rename(&db, &fs, &root, &matcher, (old, new), true, false, |_| {})
+        };
+        let version = |path: &str| db.get_file("r1", path).unwrap().unwrap().server_version;
+
+        assert!(apply("/dir", "/new").is_some());
+        assert_eq!(version("/new/a.bin"), 4);
+        assert_eq!(fs.placeholder_path(&base.join("new/a.bin")).as_deref(), Some("/new/a.bin"));
+        // The same page again after a crash.
+        assert!(apply("/dir", "/new").is_none());
+        assert_eq!(version("/new/a.bin"), 4);
+
+        // Our own move coming back through the feed.
+        db.record_move("r1", "/new", "/mine", true, true).unwrap();
+        db.bump_versions("r1", "/mine").unwrap();
+        db.finish_move(db.list_moves("r1").unwrap()[0].id).unwrap();
+        assert!(apply("/new", "/mine").is_none());
+        assert_eq!(version("/mine/a.bin"), 5);
+    }
+
+    #[test]
+    fn an_id_detected_rename_takes_the_version_of_the_feed_entry() {
+        let (_tmp, db, _root) = rename_fixture();
+        db.upsert_synced_with_version("r1", "/new.bin", 1, 0, &[1, 2], 3).unwrap();
+        let entry = |hash: &str| crate::api::ServerFileEntry {
+            id: "f".into(), path: "/new.bin".into(), size: 1, mtime: String::new(),
+            content_hash: Some(hash.into()), is_deleted: false, updated_at: String::new(),
+            server_version: Some(7), is_dir: false, seq: 1,
+        };
+        let version = || db.get_file("r1", "/new.bin").unwrap().unwrap().server_version;
+
+        // Edited as well: left to the download handling.
+        assert!(!settle_rename_target(&db, "r1", &entry("0303")));
+        assert_eq!(version(), 3);
+        assert!(settle_rename_target(&db, "r1", &entry("0102")));
+        assert_eq!(version(), 7);
+    }
+
     #[test]
     fn vet_rename_only_allows_tracked_synced_non_ignored_paths() {
         let (_tmp, db, root) = rename_fixture();

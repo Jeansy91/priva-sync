@@ -187,7 +187,8 @@ mod stub;
 pub use windows::{Connection, connect,
                   convert_to_placeholder, ensure_placeholder, hydrate_file,
                   dehydrate_file, mark_in_sync, mark_syncing, is_dehydrated,
-                  mark_excluded, set_pinned, set_unpinned};
+                  mark_excluded, set_pinned, set_unpinned,
+               placeholder_identity, set_placeholder_identity};
 #[cfg(target_os = "windows")]
 use windows::{register as platform_register, unregister as platform_unregister};
 #[cfg(target_os = "windows")]
@@ -200,7 +201,8 @@ use windows::{
 pub use stub::{Connection, connect,
                convert_to_placeholder, ensure_placeholder, hydrate_file,
                dehydrate_file, mark_in_sync, mark_syncing, is_dehydrated,
-               mark_excluded, set_pinned, set_unpinned};
+               mark_excluded, set_pinned, set_unpinned,
+               placeholder_identity, set_placeholder_identity};
 #[cfg(not(target_os = "windows"))]
 use stub::{register as platform_register, unregister as platform_unregister};
 

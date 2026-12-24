@@ -19,7 +19,7 @@ use super::snapshot::{InUse, SnapshotError};
 use super::snapshot_store::SnapshotStore;
 use super::transfer_decide::{decide_upload_strategy, is_blocked_by_remote_quota};
 use super::{
-    should_persist_upload_result, upload_file_chunked, ChunkedUploadRequest, TransferOp,
+    refresh_identity, should_persist_upload_result, upload_file_chunked, ChunkedUploadRequest, TransferOp,
     TransferRecord, DELTA_MAX_LITERAL_BYTES,
 };
 use crate::api::{is_auth_failure, AuthedApi};
@@ -153,6 +153,7 @@ pub(super) async fn upload_one(
             info!("skip upload (hash match): {}", file.path);
             let _ = db.set_synced(root_id, &file.path, &snapshot.hash);
             let _ = cloud_files::convert_to_placeholder(local_path, &file.path, true);
+            refresh_identity(db, root_id, &file.path, local_path);
         }
         Ok(mut snapshot) => {
             let _ = cloud_files::convert_to_placeholder(local_path, &file.path, false);
@@ -312,6 +313,7 @@ pub(super) async fn upload_one(
                             resp.server_version,
                         );
                         let _ = cloud_files::mark_in_sync(local_path);
+                        refresh_identity(db, root_id, &file.path, local_path);
                         if let Ok(mut v) = transfers.lock() {
                             v.push(TransferRecord {
                                 op: TransferOp::Uploaded,
@@ -378,7 +380,9 @@ pub(super) async fn upload_one(
                                 winner,
                                 server_conflict_path.as_deref(),
                                 |hash, _size| {
-                                    db.set_synced_with_version(root_id, &path, hash, server_version)
+                                    db.set_synced_with_version(root_id, &path, hash, server_version)?;
+                                    refresh_identity(db, root_id, &path, local_path);
+                                    Ok(())
                                 },
                                 |payload| {
                                     app.emit("sync_conflict", payload).ok();

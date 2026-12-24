@@ -51,7 +51,8 @@ fn is_filter_not_ready(code: windows::core::HRESULT) -> bool {
 pub use registration::{register, unregister};
 pub use namespace::{reconcile as reconcile_explorer_namespace, sync as sync_explorer_namespace};
 pub use connect::connect;
-pub use placeholder::{ensure_placeholder, convert_to_placeholder, hydrate_file, dehydrate_file, mark_excluded};
+pub use placeholder::{ensure_placeholder, convert_to_placeholder, hydrate_file, dehydrate_file, mark_excluded,
+                      placeholder_identity, set_placeholder_identity};
 pub use status::{mark_in_sync, mark_syncing, is_dehydrated, set_pinned, set_unpinned};
 
 // ─── Connection handle ────────────────────────────────────────────────────────
