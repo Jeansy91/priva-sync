@@ -1,4 +1,4 @@
-import { apiClient } from '../../store/auth'
+import { apiClient } from '../store/auth'
 
 // FileSource abstracts where a preview/viewer fetches its bytes from: a
 // sync-root the caller owns, or a Shared Mount. Every viewer takes a

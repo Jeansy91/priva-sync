@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { AlertCircle, Loader2 } from 'lucide-react'
 import { Dialog, DialogContent, DialogClose } from '@privasync/ui'
 import { useTranslation } from '@privasync/i18n'
-import { officeConfigFrom, type FileSource } from './fileSource'
+import { officeConfigFrom, type FileSource } from '../../lib/fileSource'
 
 // Minimal shape of the OnlyOffice-API-compatible document server's global,
 // loaded at runtime from the externally configured `document_server_url`

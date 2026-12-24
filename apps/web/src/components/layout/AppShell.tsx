@@ -6,7 +6,7 @@ import { useTranslation } from '@privasync/i18n'
 import { apiClient, useAuthStore } from '../../store/auth'
 import { useSSE } from '../../hooks/useSSE'
 import { typed, type Me } from '@privasync/api-client'
-import { AudioPlayer } from '../../pages/files/AudioPlayer'
+import { AudioPlayer } from '../audio/AudioPlayer'
 import { formatBytes } from '../../lib/format'
 
 interface NavItem {

@@ -1,6 +1,6 @@
 import type { SaveResult } from '@privasync/api-client'
 import { apiClient } from '../../store/auth'
-import { downloadFrom, type FileSource } from './fileSource'
+import { downloadFrom, type FileSource } from '../../lib/fileSource'
 
 // LoadedText is the editor's starting state for a file: its text plus the
 // optimistic-lock baseline (server_version) used as If-Match on save. `version`

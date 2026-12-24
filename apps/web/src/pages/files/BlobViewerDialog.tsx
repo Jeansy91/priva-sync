@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { AlertCircle, Loader2 } from 'lucide-react'
 import { Dialog, DialogContent, DialogClose } from '@privasync/ui'
 import { useTranslation } from '@privasync/i18n'
-import { downloadFrom, type FileSource } from './fileSource'
+import { downloadFrom, type FileSource } from '../../lib/fileSource'
 
 // BlobViewerDialog ist die Fullscreen-Hülle für Viewer, die das gesamte Blob
 // brauchen (EPUB, Comic). Er übernimmt Download + Lifecycle; den Inhalt

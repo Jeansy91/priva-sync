@@ -10,7 +10,7 @@ import { EpubViewer } from './EpubViewer'
 import { ComicViewer } from './ComicViewer'
 import { type FilePreviewState, type FilePreviewActions } from './useFilePreviews'
 import { type ViewerKind } from './previewKind'
-import { type FileSource } from './fileSource'
+import { type FileSource } from '../../lib/fileSource'
 
 // Monaco is a heavy bundle; keep it out of the initial chunk and load it only
 // when a text file is actually opened for editing.

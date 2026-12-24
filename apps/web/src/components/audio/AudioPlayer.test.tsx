@@ -3,7 +3,7 @@ import { renderWithI18n } from '../../test/renderWithI18n'
 import { AudioPlayer } from './AudioPlayer'
 import { apiClient } from '../../store/auth'
 import { useAudioPlayer } from '../../store/audioPlayer'
-import type { FileSource } from './fileSource'
+import type { FileSource } from '../../lib/fileSource'
 
 const rootSrc: FileSource = { kind: 'root', rootID: 'r-1' }
 

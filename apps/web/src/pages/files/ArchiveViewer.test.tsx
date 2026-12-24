@@ -4,7 +4,7 @@ import { renderWithI18n } from '../../test/renderWithI18n'
 import { ArchiveViewer } from './ArchiveViewer'
 import { ArchiveViewerDialog } from './ArchiveViewerDialog'
 import { apiClient } from '../../store/auth'
-import type { FileSource } from './fileSource'
+import type { FileSource } from '../../lib/fileSource'
 
 const rootSrc: FileSource = { kind: 'root', rootID: 'r-1' }
 

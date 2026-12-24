@@ -6,7 +6,7 @@ import { FilePreviewLayer } from './FilePreviewLayer'
 import { useFilePreviews } from './useFilePreviews'
 import { useAudioPlayer } from '../../store/audioPlayer'
 import type { DirEntry } from './helpers'
-import type { FileSource } from './fileSource'
+import type { FileSource } from '../../lib/fileSource'
 
 // The viewers themselves have their own tests; here only the routing from an
 // opened entry to a dialog and its props matters.

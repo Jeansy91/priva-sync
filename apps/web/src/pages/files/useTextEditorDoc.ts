@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { loadText, saveText } from './textFileIO'
 import { editorLanguage } from './editorMode'
-import type { FileSource } from './fileSource'
+import type { FileSource } from '../../lib/fileSource'
 
 export type DocStatus = 'loading' | 'ready' | 'saving' | 'error'
 

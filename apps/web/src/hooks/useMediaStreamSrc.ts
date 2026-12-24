@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { mediaStreamUrlFrom, type FileSource } from './fileSource'
+import { mediaStreamUrlFrom, type FileSource } from '../lib/fileSource'
 
 export type MediaStreamState = { src: string | null; error: boolean }
 

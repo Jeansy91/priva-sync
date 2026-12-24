@@ -5,8 +5,8 @@ import { useTranslation } from '@privasync/i18n'
 import { previewKindFor, mimeForName } from './previewKind'
 import { decodeImageBlob, needsClientDecode } from './decodeImage'
 import { GalleryVideoPlayer } from './GalleryVideoPlayer'
-import { downloadFrom, thumbnailFrom, type FileSource } from './fileSource'
-import { useMediaStreamSrc } from './useMediaStreamSrc'
+import { downloadFrom, thumbnailFrom, type FileSource } from '../../lib/fileSource'
+import { useMediaStreamSrc } from '../../hooks/useMediaStreamSrc'
 
 export type GalleryImage = { path: string; name: string }
 

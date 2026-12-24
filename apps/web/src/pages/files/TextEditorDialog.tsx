@@ -7,7 +7,7 @@ import { setupMonaco } from './monacoSetup'
 import { monacoTheme } from './monacoTheme'
 import { ConflictDiffDialog } from './ConflictDiffDialog'
 import { useTextEditorDoc } from './useTextEditorDoc'
-import type { FileSource } from './fileSource'
+import type { FileSource } from '../../lib/fileSource'
 
 const FONT_KEY = 'privasync.editor.fontSize'
 const FONT_MIN = 10

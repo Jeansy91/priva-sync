@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vite
 import { renderWithI18n } from '../../test/renderWithI18n'
 import { PreviewDialog } from './PreviewDialog'
 import { apiClient } from '../../store/auth'
-import type { FileSource } from './fileSource'
+import type { FileSource } from '../../lib/fileSource'
 
 vi.mock('./PdfViewer', () => ({
   PdfViewer: ({ name }: { name: string }) => <div data-testid="pdf-viewer">{name}</div>,

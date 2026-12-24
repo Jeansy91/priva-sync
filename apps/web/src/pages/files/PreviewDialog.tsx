@@ -3,7 +3,7 @@ import { AlertCircle, Loader2, Music2 } from 'lucide-react'
 import { Dialog, DialogContent, DialogClose, FileIcon } from '@privasync/ui'
 import { useTranslation } from '@privasync/i18n'
 import { previewKindFor, mimeForName, type PreviewKind } from './previewKind'
-import { downloadFrom, type FileSource } from './fileSource'
+import { downloadFrom, type FileSource } from '../../lib/fileSource'
 
 // pdf.js is heavy; only load it where the browser has no built-in PDF viewer
 // (e.g. Android Chromium).

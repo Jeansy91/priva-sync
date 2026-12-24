@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Pause, Play, Volume2, VolumeX } from 'lucide-react'
 import { useTranslation } from '@privasync/i18n'
-import { useResumeAcrossSrcSwap } from './useResumeAcrossSrcSwap'
+import { useResumeAcrossSrcSwap } from '../../hooks/useResumeAcrossSrcSwap'
 import { formatPlaybackTime } from '../../lib/format'
 
 // GalleryVideoPlayer rendert ein Video mit eigenem Steuer-Overlay im Stil

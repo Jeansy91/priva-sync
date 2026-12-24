@@ -3,7 +3,7 @@ import { AlertCircle, Loader2 } from 'lucide-react'
 import { Dialog, DialogContent, DialogClose } from '@privasync/ui'
 import { useTranslation } from '@privasync/i18n'
 import { FontViewer } from './FontViewer'
-import { downloadFrom, type FileSource } from './fileSource'
+import { downloadFrom, type FileSource } from '../../lib/fileSource'
 
 export function FontViewerDialog({
   source, path, name, onClose,

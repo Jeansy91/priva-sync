@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderHook, act, waitFor } from '@testing-library/react'
 import { useTextEditorDoc } from './useTextEditorDoc'
 import { loadText, saveText } from './textFileIO'
-import type { FileSource } from './fileSource'
+import type { FileSource } from '../../lib/fileSource'
 
 vi.mock('./textFileIO', () => ({
   loadText: vi.fn(),

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
-import { apiClient } from '../../store/auth'
+import { apiClient } from '../store/auth'
 import { downloadFrom, thumbnailFrom, archiveListFrom, type FileSource } from './fileSource'
 
 const root: FileSource  = { kind: 'root',  rootID: 'r-1' }

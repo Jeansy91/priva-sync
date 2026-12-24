@@ -5,10 +5,10 @@ import {
 } from 'lucide-react'
 import { useTranslation } from '@privasync/i18n'
 import { useAudioPlayer } from '../../store/audioPlayer'
-import { extractCover } from './id3Cover'
-import { downloadRangeFrom, mediaStreamUrlFrom, type FileSource } from './fileSource'
-import { useMediaStreamSrc } from './useMediaStreamSrc'
-import { useResumeAcrossSrcSwap } from './useResumeAcrossSrcSwap'
+import { extractCover } from '../../lib/id3Cover'
+import { downloadRangeFrom, mediaStreamUrlFrom, type FileSource } from '../../lib/fileSource'
+import { useMediaStreamSrc } from '../../hooks/useMediaStreamSrc'
+import { useResumeAcrossSrcSwap } from '../../hooks/useResumeAcrossSrcSwap'
 import { formatPlaybackTime } from '../../lib/format'
 
 // ID3v2 tags sit at the start of the file — extractCover never reads past

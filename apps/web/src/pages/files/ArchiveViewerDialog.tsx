@@ -1,6 +1,6 @@
 import { Dialog, DialogContent, DialogClose } from '@privasync/ui'
 import { ArchiveViewer } from './ArchiveViewer'
-import { type FileSource } from './fileSource'
+import { type FileSource } from '../../lib/fileSource'
 
 export function ArchiveViewerDialog({
   source, path, name, onClose,

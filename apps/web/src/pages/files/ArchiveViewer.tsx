@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { AlertCircle, FileIcon as FileIconLucide, Folder, Loader2 } from 'lucide-react'
 import { useTranslation } from '@privasync/i18n'
-import { archiveListFrom, type FileSource } from './fileSource'
+import { archiveListFrom, type FileSource } from '../../lib/fileSource'
 
 type Entry = { path: string; size: number; isDir: boolean }
 

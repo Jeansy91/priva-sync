@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderWithI18n } from '../../test/renderWithI18n'
 import { ModelViewerDialog } from './ModelViewerDialog'
 import { apiClient } from '../../store/auth'
-import type { FileSource } from './fileSource'
+import type { FileSource } from '../../lib/fileSource'
 
 const rootSrc: FileSource = { kind: 'root', rootID: 'r-1' }
 

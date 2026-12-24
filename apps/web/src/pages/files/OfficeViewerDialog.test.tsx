@@ -3,7 +3,7 @@ import { renderWithI18n } from '../../test/renderWithI18n'
 import { OfficeViewerDialog } from './OfficeViewerDialog'
 import { apiClient } from '../../store/auth'
 import { ApiRequestError } from '@privasync/api-client'
-import type { FileSource } from './fileSource'
+import type { FileSource } from '../../lib/fileSource'
 
 const rootSrc: FileSource  = { kind: 'root',  rootID: 'r-1' }
 const mountSrc: FileSource = { kind: 'mount', mountID: 'm-1' }

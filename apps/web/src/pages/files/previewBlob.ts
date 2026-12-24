@@ -1,7 +1,7 @@
 import { apiClient } from '../../store/auth'
 import { previewKindFor, type PreviewKind } from './previewKind'
 import { decodeImageBlob, needsClientDecode } from './decodeImage'
-import { extractCover } from './id3Cover'
+import { extractCover } from '../../lib/id3Cover'
 
 const PREVIEW_SIZE = 256
 const PREVIEW_FIT: 'contain' = 'contain'

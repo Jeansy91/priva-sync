@@ -4,7 +4,7 @@ import { isEditableText } from './editorMode'
 import { useAudioPlayer, type AudioTrack } from '../../store/audioPlayer'
 import { type DirEntry } from './helpers'
 import { type GalleryImage } from './ImageGalleryDialog'
-import { type FileSource } from './fileSource'
+import { type FileSource } from '../../lib/fileSource'
 
 type Target = { path: string; name: string }
 

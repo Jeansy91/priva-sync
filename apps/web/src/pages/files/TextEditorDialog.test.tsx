@@ -3,7 +3,7 @@ import { fireEvent, waitFor } from '@testing-library/react'
 import { renderWithI18n } from '../../test/renderWithI18n'
 import { TextEditorDialog } from './TextEditorDialog'
 import { loadText, saveText } from './textFileIO'
-import type { FileSource } from './fileSource'
+import type { FileSource } from '../../lib/fileSource'
 
 // Monaco is untestable in jsdom (canvas + workers); swap it for a plain
 // textarea / div so the dialog's behaviour stays observable.
