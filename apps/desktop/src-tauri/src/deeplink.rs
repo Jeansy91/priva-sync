@@ -97,8 +97,12 @@ pub fn resolve_reveal(
     roots: &[crate::contextmenu::RootRef],
     req:   &RevealRequest,
 ) -> Option<RevealTarget> {
-    let target = resolve_target(roots, req)?;
+    let plain = resolve_target(roots, req)?;
     let root = roots.iter().find(|r| r.server_root_id == req.root_id)?;
+    // The name on disk may be spelled NFD (ADR-0099). The checks below apply
+    // to whatever this finds.
+    let target = crate::sync::resolve_local_path(Path::new(&root.local_path), &req.path)
+        .unwrap_or(plain);
     let root_real = std::fs::canonicalize(&root.local_path).ok()?;
 
     let is_dir = std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_dir());

@@ -58,20 +58,17 @@ use super::{ConvertOutcome, PlaceholderInfo, PlaceholderOutcome, to_hstring, uni
 /// is still attaching to a freshly registered sync root — is retried with
 /// backoff instead of being lost.
 pub fn ensure_placeholder(
-    base_path: &Path,
+    local_path: &Path,
     info: &PlaceholderInfo<'_>,
 ) -> Result<PlaceholderOutcome> {
-    let rel       = info.relative_path.trim_start_matches('/');
-    let (parent_rel, file_name) = rel.rsplit_once('/').unwrap_or(("", rel));
-
-    let parent_path = if parent_rel.is_empty() {
-        base_path.to_path_buf()
-    } else {
-        base_path.join(parent_rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+    // The name on disk may be spelled differently from the server path
+    // (ADR-0099), so it comes from the caller; the identity stays the latter.
+    let (Some(parent_path), Some(file_name)) = (local_path.parent(), local_path.file_name()) else {
+        anyhow::bail!("no parent directory or file name: {}", local_path.display());
     };
-    std::fs::create_dir_all(&parent_path)?;
+    std::fs::create_dir_all(parent_path)?;
 
-    let parent_w  = to_hstring(&parent_path)?;
+    let parent_w  = to_hstring(parent_path)?;
     let name_w    = HSTRING::from(file_name);
     let identity  = info.relative_path.as_bytes();
     let mtime_ft  = unix_to_filetime(info.mtime);
@@ -614,10 +611,10 @@ mod tests {
         let _guard = Unregister(root.clone());
 
         let first = PlaceholderInfo { relative_path: "/fresh.3mf", size: 10, mtime: 1_700_000_000 };
-        assert_eq!(ensure_placeholder(&root, &first).unwrap(), PlaceholderOutcome::Created);
+        assert_eq!(ensure_placeholder(&root.join("fresh.3mf"), &first).unwrap(), PlaceholderOutcome::Created);
 
         let newer = PlaceholderInfo { relative_path: "/fresh.3mf", size: 20, mtime: 1_700_000_100 };
-        assert_eq!(ensure_placeholder(&root, &newer).unwrap(), PlaceholderOutcome::Updated);
+        assert_eq!(ensure_placeholder(&root.join("fresh.3mf"), &newer).unwrap(), PlaceholderOutcome::Updated);
     }
 
     fn kind(o: &ConvertOutcome) -> &'static str {
@@ -652,7 +649,7 @@ mod tests {
         assert_eq!(kind(&convert_to_placeholder(&sub, "/sub", true)), "already");
 
         let info = PlaceholderInfo { relative_path: "/fresh.3mf", size: 10, mtime: 1_700_000_000 };
-        ensure_placeholder(&root, &info).unwrap();
+        ensure_placeholder(&root.join("fresh.3mf"), &info).unwrap();
         assert_eq!(kind(&convert_to_placeholder(&root.join("fresh.3mf"), "/fresh.3mf", true)), "already");
 
         super::super::status::set_pinned(&file).unwrap();
@@ -683,7 +680,7 @@ mod tests {
 
         std::fs::write(root.join("plain.3mf"), b"hello").unwrap();
         let info = PlaceholderInfo { relative_path: "/plain.3mf", size: 10, mtime: 1_700_000_000 };
-        assert_eq!(ensure_placeholder(&root, &info).unwrap(), PlaceholderOutcome::NeedsFullDownload);
+        assert_eq!(ensure_placeholder(&root.join("plain.3mf"), &info).unwrap(), PlaceholderOutcome::NeedsFullDownload);
     }
 
     /// Unregistering a connected root used to fail with 0x8007017C and leave

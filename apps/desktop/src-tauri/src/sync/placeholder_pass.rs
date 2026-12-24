@@ -10,7 +10,7 @@ use crate::cloud_files::{self, ConvertOutcome};
 use crate::db::{LocalDb, SyncRootEntry};
 
 use super::SyncEngine;
-use super::paths::relative_path;
+use super::paths::{is_row_file, relative_path, row_key};
 
 impl SyncEngine {
     /// Starts the once-per-session placeholder pass for `root` as its own
@@ -373,11 +373,16 @@ fn convert_chunk(
                 continue;
             }
 
-            let Ok(rel) = relative_path(base, &path) else { continue };
+            let Ok(rel) = row_key(db, &root.id, base, &path) else { continue };
             // An untracked file (never synced, excluded, a stray temp copy)
             // has no server state to point a placeholder at. Reconcile stages
             // it, and the cycle that uploads it converts it.
             let Some(status) = open.tracked.get(&rel) else { continue };
+            // A second spelling holds bytes the row knows nothing about;
+            // marking it in sync would let them be freed up.
+            if !is_row_file(base, &path, &rel) {
+                continue;
+            }
 
             touched += 1;
             stats.files_processed += 1;
