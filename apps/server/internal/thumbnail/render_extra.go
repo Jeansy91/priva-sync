@@ -1,4 +1,4 @@
-package handler
+package thumbnail
 
 import (
 	"archive/zip"
@@ -15,10 +15,10 @@ import (
 	"github.com/google/uuid"
 )
 
-// decodeHEIC ruft heif-convert (libheif), um aus einer HEIC-Datei ein JPEG
+// DecodeHEIC ruft heif-convert (libheif), um aus einer HEIC-Datei ein JPEG
 // zu erzeugen, das image.Decode anschließend dekodiert. Pattern wie bei
 // pdftoppm/ffmpeg — fehlt das Binary, wird der Aufruf vorher abgefangen.
-func decodeHEIC(s storageReader, userID uuid.UUID, rootID, filePath string) (image.Image, error) {
+func DecodeHEIC(s Source, userID uuid.UUID, rootID, filePath string) (image.Image, error) {
 	bin, err := exec.LookPath("heif-convert")
 	if err != nil {
 		return nil, err
@@ -58,10 +58,10 @@ func decodeHEIC(s storageReader, userID uuid.UUID, rootID, filePath string) (ima
 	return decodeImageLimited(data)
 }
 
-// extractFirstComicImage liefert das erste Bild eines Comic-Archivs
+// ExtractFirstComicImage liefert das erste Bild eines Comic-Archivs
 // (CBZ via stdlib, CBR via externem bsdtar/libarchive). Sortierung "natural" wie im
 // Client (page1 vor page10), damit Cover stabil bleibt.
-func extractFirstComicImage(s storageReader, userID uuid.UUID, rootID, filePath, ext string) (image.Image, error) {
+func ExtractFirstComicImage(s Source, userID uuid.UUID, rootID, filePath, ext string) (image.Image, error) {
 	tmp, err := os.CreateTemp("", "priva-comic-*"+ext)
 	if err != nil {
 		return nil, err

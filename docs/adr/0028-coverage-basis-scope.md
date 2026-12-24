@@ -18,8 +18,8 @@ Bereiche druecken den Schnitt jedoch, ohne echten Testwert zu bieten:
 - **`cmd/*`** (fuenf Entry-Points, 277 Statements, 0 %) — Prozess-Bootstrap
   ohne sinnvolle Unit-Oberflaeche; wird, wenn ueberhaupt, ueber End-to-End
   abgedeckt, nicht ueber `go test`.
-- **`internal/api/handler/thumbnail_3d.go`** (3D-Mesh, STL/OBJ) und
-  **`thumbnail_extra.go`** (HEIC/Comic) — 187 Statements, ~14 %. Reine
+- **`internal/thumbnail/render_3d.go`** (3D-Mesh, STL/OBJ) und
+  **`render_extra.go`** (HEIC/Comic) — 187 Statements, ~14 %. Reine
   Dekodierung von Fremdformaten; ein Test misst hier fast nur fremde
   Decoder-Libs und braucht binaere Fixtures im Repo.
 
@@ -31,16 +31,16 @@ plus Hilfscode (`Thumbnail`/`serveThumbnail`/`encodeThumb`/`squareThumbnail`/
 ## Entscheidung
 
 1. **Die 80-%-Coverage-Basis des Servers ist der testbare Kern.** Aus der
-   Messung ausgenommen sind `cmd/*`, `thumbnail_3d.go` und
-   `thumbnail_extra.go`. Das AC-Ziel (≥ 80 %) gilt unveraendert, aber auf
+   Messung ausgenommen sind `cmd/*`, `render_3d.go` und
+   `render_extra.go`. Das AC-Ziel (≥ 80 %) gilt unveraendert, aber auf
    dieser Basis.
 
 2. **Umsetzung per Profil-Filter, nicht per `-coverpkg`.** Der Ausschluss
    erfolgt in `scripts/check-coverage-go.sh`: das go-cover-Profil wird vor
    der Prozentberechnung um die ausgeschlossenen Bloecke bereinigt
    (`EXCLUDE_RE`). Grund: `-coverpkg` arbeitet nur auf Paket-Granularitaet
-   und koennte einzelne Dateien (`thumbnail_*.go`) innerhalb von
-   `internal/api/handler` nicht ausnehmen. Das volle Profil bleibt fuer
+   und koennte einzelne Dateien (`render_*.go`) innerhalb von
+   `internal/thumbnail` nicht ausnehmen. Das volle Profil bleibt fuer
    `coverage.html` erhalten — gefiltert wird ausschliesslich die Gate-Zahl.
 
 3. **Der Ausschluss ist eng und begruendet, kein Freibrief.** Aufgenommen

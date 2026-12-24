@@ -1,4 +1,4 @@
-package handler
+package thumbnail
 
 import (
 	"image"
@@ -54,30 +54,9 @@ func TestNaturalLess_OrdersNumericGroupsNumerically(t *testing.T) {
 	}
 }
 
-func TestMatchesMagic(t *testing.T) {
-	pngHdr := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
-	jpegHdr := []byte{0xFF, 0xD8, 0xFF, 0xE0}
-
-	if !matchesMagic("image/png", pngHdr) {
-		t.Error("matchesMagic(image/png, valid PNG header) = false, want true")
-	}
-	if matchesMagic("image/png", jpegHdr) {
-		t.Error("matchesMagic(image/png, JPEG header) = true, want false")
-	}
-	if !matchesMagic("image/jpeg", jpegHdr) {
-		t.Error("matchesMagic(image/jpeg, valid JPEG header) = false, want true")
-	}
-	if matchesMagic("image/jpeg", []byte{0x00, 0x01}) {
-		t.Error("matchesMagic(image/jpeg, too-short header) = true, want false")
-	}
-	if matchesMagic("application/pdf", pngHdr) {
-		t.Error("matchesMagic(unknown mime) = true, want false")
-	}
-}
-
 func TestContainThumbnail_PreservesAspectRatio(t *testing.T) {
 	src := image.NewRGBA(image.Rect(0, 0, 200, 100))
-	dst := containThumbnail(src, 50)
+	dst := Contain(src, 50)
 	b := dst.Bounds()
 	if b.Dx() != 50 {
 		t.Errorf("wide image: Dx() = %d, want 50 (long side)", b.Dx())
@@ -87,12 +66,26 @@ func TestContainThumbnail_PreservesAspectRatio(t *testing.T) {
 	}
 
 	src = image.NewRGBA(image.Rect(0, 0, 100, 200))
-	dst = containThumbnail(src, 50)
+	dst = Contain(src, 50)
 	b = dst.Bounds()
 	if b.Dy() != 50 {
 		t.Errorf("tall image: Dy() = %d, want 50 (long side)", b.Dy())
 	}
 	if b.Dx() != 25 {
 		t.Errorf("tall image: Dx() = %d, want 25 (aspect-preserved)", b.Dx())
+	}
+}
+
+// External-tool output is bounded: the writer fails the copy once over limit.
+func TestCapWriter_RejectsOutputOverLimit(t *testing.T) {
+	cw := &capWriter{max: 8}
+	if _, err := cw.Write([]byte("12345678")); err != nil {
+		t.Fatalf("within limit: %v", err)
+	}
+	if _, err := cw.Write([]byte("9")); err == nil {
+		t.Fatal("write over the limit must fail")
+	}
+	if cw.Len() != 8 {
+		t.Fatalf("buffer grew past the limit: %d", cw.Len())
 	}
 }

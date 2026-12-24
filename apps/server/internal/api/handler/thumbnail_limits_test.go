@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"privasync/server/internal/thumbnail"
 )
 
 func smallPNG(t *testing.T) []byte {
@@ -95,7 +97,7 @@ func TestThumbnail_SourceOverSizeCapIsRejected(t *testing.T) {
 	root := createTestSyncRoot(t, env, claims.UserID, "thumbbig")
 	f := seedFile(t, env, claims, root, "/pic.png", string(smallPNG(t)))
 	if _, err := env.pool.Exec(context.Background(),
-		`UPDATE files SET size = $2 WHERE id = $1`, f.ID, int64(thumbMaxImageBytes)+1); err != nil {
+		`UPDATE files SET size = $2 WHERE id = $1`, f.ID, int64(thumbnail.MaxImageBytes)+1); err != nil {
 		t.Fatalf("set size: %v", err)
 	}
 
@@ -116,12 +118,14 @@ func TestThumbnail_ConcurrentJobsAreLimited(t *testing.T) {
 	root := createTestSyncRoot(t, env, claims.UserID, "thumbsem")
 	seedFile(t, env, claims, root, "/pic.png", string(smallPNG(t)))
 
-	for i := 0; i < thumbMaxConcurrent; i++ {
-		thumbSlots <- struct{}{}
+	for i := 0; i < thumbnail.MaxConcurrent; i++ {
+		if !thumbnail.AcquireSlot(context.Background()) {
+			t.Fatal("no free slot")
+		}
 	}
 	defer func() {
-		for i := 0; i < thumbMaxConcurrent; i++ {
-			<-thumbSlots
+		for i := 0; i < thumbnail.MaxConcurrent; i++ {
+			thumbnail.ReleaseSlot()
 		}
 	}()
 
@@ -163,19 +167,5 @@ func TestThumbnail_3MFEmbeddedImageBombIsRejected(t *testing.T) {
 	env.handler.Thumbnail(w, r)
 	if w.Code != http.StatusUnsupportedMediaType {
 		t.Fatalf("status = %d, want 415; body=%s", w.Code, w.Body.String())
-	}
-}
-
-// External-tool output is bounded: the writer fails the copy once over limit.
-func TestCapWriter_RejectsOutputOverLimit(t *testing.T) {
-	cw := &capWriter{max: 8}
-	if _, err := cw.Write([]byte("12345678")); err != nil {
-		t.Fatalf("within limit: %v", err)
-	}
-	if _, err := cw.Write([]byte("9")); err == nil {
-		t.Fatal("write over the limit must fail")
-	}
-	if cw.Len() != 8 {
-		t.Fatalf("buffer grew past the limit: %d", cw.Len())
 	}
 }

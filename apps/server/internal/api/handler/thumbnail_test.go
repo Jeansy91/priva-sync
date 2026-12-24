@@ -460,3 +460,24 @@ func TestThumbnail_RejectsOversizedDeclaredDimensions(t *testing.T) {
 		t.Fatalf("status = %d, want 415; body=%s", w2.Code, w2.Body.String())
 	}
 }
+
+func TestMatchesMagic(t *testing.T) {
+	pngHdr := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
+	jpegHdr := []byte{0xFF, 0xD8, 0xFF, 0xE0}
+
+	if !matchesMagic("image/png", pngHdr) {
+		t.Error("matchesMagic(image/png, valid PNG header) = false, want true")
+	}
+	if matchesMagic("image/png", jpegHdr) {
+		t.Error("matchesMagic(image/png, JPEG header) = true, want false")
+	}
+	if !matchesMagic("image/jpeg", jpegHdr) {
+		t.Error("matchesMagic(image/jpeg, valid JPEG header) = false, want true")
+	}
+	if matchesMagic("image/jpeg", []byte{0x00, 0x01}) {
+		t.Error("matchesMagic(image/jpeg, too-short header) = true, want false")
+	}
+	if matchesMagic("application/pdf", pngHdr) {
+		t.Error("matchesMagic(unknown mime) = true, want false")
+	}
+}

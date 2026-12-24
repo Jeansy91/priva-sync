@@ -67,8 +67,8 @@ Coverage-Gate in CI (`.github/workflows/ci.yml`). Schwellwerte sind gemessene Ba
 (zuletzt 2026-08-05, Runde 6), keine Zielwerte; sie werden nur angehoben, nie
 gesenkt. Die Server-Messung nutzt `-coverpkg=./...`, damit Code zählt, der nur indirekt über
 andere Pakete getestet wird (z. B. Repository/Storage via Handler-Tests). Die Server-Zahl
-misst den **testbaren Kern**: `cmd/*` und die reinen Decoder `thumbnail_3d.go` und
-`thumbnail_extra.go` sind aus der Basis ausgenommen (ADR-0028).
+misst den **testbaren Kern**: `cmd/*` und die reinen Decoder `thumbnail/render_3d.go` und
+`thumbnail/render_extra.go` sind aus der Basis ausgenommen (ADR-0028).
 
 | Komponente | Ist | Ziel | Schwelle in CI |
 |---|---|---|---|

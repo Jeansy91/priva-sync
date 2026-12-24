@@ -1,4 +1,4 @@
-package handler
+package thumbnail
 
 import (
 	"archive/zip"
@@ -14,11 +14,11 @@ import (
 	"github.com/google/uuid"
 )
 
-// extractZipThumb sucht in einem ZIP-Container (z.B. 3MF) nach einem
+// ExtractZipThumb sucht in einem ZIP-Container (z.B. 3MF) nach einem
 // eingebetteten PNG-Thumbnail. Slicer wie PrusaSlicer/Bambu legen das
 // Projektbild typischerweise unter "Metadata/" ab. Liefert nil, wenn keins
 // gefunden — der Caller fällt dann auf den Software-Renderer zurück.
-func extractZipThumb(s storageReader, userID uuid.UUID, rootID, filePath string) (image.Image, error) {
+func ExtractZipThumb(s Source, userID uuid.UUID, rootID, filePath string) (image.Image, error) {
 	tmp, err := os.CreateTemp("", "priva-3mf-*.zip")
 	if err != nil {
 		return nil, err
@@ -75,10 +75,10 @@ func extractZipThumb(s storageReader, userID uuid.UUID, rootID, filePath string)
 	return decodeImageLimited(data)
 }
 
-// renderMesh3D rendert STL/OBJ/PLY via fauxgl (pure-Go Software-Rasterizer)
+// RenderMesh3D rendert STL/OBJ/PLY via fauxgl (pure-Go Software-Rasterizer)
 // zu einer NRGBA-Image. Heuristische Kamera so positioniert, dass das Modell
 // formatfüllend dargestellt wird.
-func renderMesh3D(s storageReader, userID uuid.UUID, rootID, filePath string, size int) (image.Image, error) {
+func RenderMesh3D(s Source, userID uuid.UUID, rootID, filePath string, size int) (image.Image, error) {
 	ext := strings.ToLower(filepath.Ext(filePath))
 	tmp, err := os.CreateTemp("", "priva-3d-*"+ext)
 	if err != nil {

@@ -12,10 +12,10 @@ PROFILE="${1:?Usage: check-coverage-go.sh <coverage.out> <min-percent>}"
 THRESHOLD="${2:?Usage: check-coverage-go.sh <coverage.out> <min-percent>}"
 
 # Excluded from the coverage basis (ADR-0028):
-#   cmd/*               -- process entry points, no meaningful unit surface
-#   thumbnail_3d.go     -- 3D mesh (STL/OBJ) decoding, needs binary fixtures
-#   thumbnail_extra.go  -- HEIC/comic decoding, needs binary fixtures
-EXCLUDE_RE='privasync/server/cmd/|internal/api/handler/thumbnail_3d\.go|internal/api/handler/thumbnail_extra\.go'
+#   cmd/*                      -- process entry points, no meaningful unit surface
+#   thumbnail/render_3d.go     -- 3D mesh (STL/OBJ) decoding, needs binary fixtures
+#   thumbnail/render_extra.go  -- HEIC/comic decoding, needs binary fixtures
+EXCLUDE_RE='privasync/server/cmd/|internal/thumbnail/render_3d\.go|internal/thumbnail/render_extra\.go'
 
 FILTERED=$(mktemp)
 trap 'rm -f "$FILTERED"' EXIT
