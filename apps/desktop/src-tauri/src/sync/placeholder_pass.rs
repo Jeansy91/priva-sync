@@ -476,7 +476,7 @@ mod tests {
     #[test]
     fn a_claimed_pass_runs_until_finished_and_is_not_claimed_twice() {
         let mut passes = PlaceholderPasses::default();
-        let root = test_root("r1", Path::new("/r"));
+        let root = sync_root("r1", Path::new("/r"));
 
         assert!(passes.claim("r1"));
         assert!(passes.running.contains("r1"), "a claimed pass counts as in flight");
@@ -490,7 +490,7 @@ mod tests {
     #[test]
     fn a_pass_that_could_not_run_is_claimable_again() {
         let mut passes = PlaceholderPasses::default();
-        let root = test_root("r1", Path::new("/r"));
+        let root = sync_root("r1", Path::new("/r"));
 
         assert!(passes.claim("r1"));
         passes.finish(&root, PassOutcome::NotRun);
@@ -500,7 +500,7 @@ mod tests {
     #[test]
     fn a_refused_pass_is_retried_a_bounded_number_of_times() {
         let mut passes = PlaceholderPasses::default();
-        let root = test_root("r1", Path::new("/r"));
+        let root = sync_root("r1", Path::new("/r"));
 
         for _ in 0..PLACEHOLDER_MAX_ATTEMPTS {
             assert!(passes.claim("r1"));
@@ -519,35 +519,9 @@ mod tests {
     // its memory and stack budget on the shapes that used to break it.
 
     use super::{convert_chunk, Pending, PlaceholderStats};
+    use crate::test_support::{sync_root, temp_dir};
     use crate::db::{LocalDb, SyncRootEntry};
-    use std::path::{Path, PathBuf};
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new() -> Self {
-            let p = std::env::temp_dir()
-                .join(format!("priva-sync-test-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-        fn path(&self) -> &Path { &self.0 }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
-    }
-
-    fn test_root(id: &str, local_path: &Path) -> SyncRootEntry {
-        SyncRootEntry {
-            id:             id.to_string(),
-            name:           "test".to_string(),
-            local_path:     local_path.to_string_lossy().to_string(),
-            server_root_id: "srv-1".to_string(),
-            download_mode:  "on_demand".to_string(),
-            read_only:      false,
-            paused:         false,
-            kind:           crate::db::ROOT_KIND_OWNED.to_string(),
-        }
-    }
+    use std::path::Path;
 
     /// Run `stack` to completion the way `ensure_placeholders` does, one chunk
     /// at a time, and report how many chunks it took.
@@ -574,7 +548,7 @@ mod tests {
 
     #[test]
     fn convert_chunk_visits_every_directory_and_only_tracked_files() {
-        let tmp  = TempDir::new();
+        let tmp  = temp_dir();
         let base = tmp.path().join("root");
         std::fs::create_dir_all(base.join("docs/deep")).unwrap();
         std::fs::write(base.join("a.txt"), b"a").unwrap();
@@ -584,7 +558,7 @@ mod tests {
         std::fs::write(base.join("docs/untracked.tmp"), b"x").unwrap();
 
         let db   = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
-        let root = test_root("root-1", &base);
+        let root = sync_root("root-1", &base);
         for path in ["/a.txt", "/docs/b.txt", "/docs/deep/c.txt"] {
             db.upsert_file(&root.id, path, 1, 1, b"h", "synced", None).unwrap();
         }
@@ -602,12 +576,12 @@ mod tests {
     /// breathe between chunks.
     #[test]
     fn convert_chunk_stops_at_its_budget_and_resumes_from_the_stack() {
-        let tmp  = TempDir::new();
+        let tmp  = temp_dir();
         let base = tmp.path().join("root");
         std::fs::create_dir_all(&base).unwrap();
 
         let db   = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
-        let root = test_root("root-1", &base);
+        let root = sync_root("root-1", &base);
         let total = super::PLACEHOLDER_CHUNK_ENTRIES + 5;
         for i in 0..total {
             let name = format!("f{i}.bin");
@@ -640,7 +614,7 @@ mod tests {
     /// blow the thread's stack (mirrors the same guarantee for the full walk).
     #[test]
     fn convert_chunk_survives_deep_nesting_without_stack_overflow() {
-        let tmp  = TempDir::new();
+        let tmp  = temp_dir();
         let base = tmp.path().join("root");
         let mut deep = base.clone();
         for _ in 0..500 {
@@ -649,7 +623,7 @@ mod tests {
         std::fs::create_dir_all(&deep).unwrap();
 
         let db   = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
-        let root = test_root("root-1", &base);
+        let root = sync_root("root-1", &base);
 
         let (stats, _) = drain(&db, &root, &base);
         assert_eq!(stats.dirs_processed(), 500);

@@ -265,17 +265,13 @@ pub(super) fn make_conflict_path(original: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::sync_root;
 
     fn root(id: &str, local_path: &str) -> SyncRootEntry {
         SyncRootEntry {
-            id:             id.to_string(),
             name:           "n".to_string(),
-            local_path:     local_path.to_string(),
             server_root_id: "srv".to_string(),
-            download_mode:  "on_demand".to_string(),
-            read_only:      false,
-            paused:         false,
-            kind:           crate::db::ROOT_KIND_OWNED.to_string(),
+            ..sync_root(id, local_path)
         }
     }
 

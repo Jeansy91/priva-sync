@@ -18,6 +18,8 @@ mod secret_store;
 mod sse;
 mod state;
 mod sync;
+#[cfg(test)]
+mod test_support;
 mod tray;
 mod tray_menu;
 mod updater;

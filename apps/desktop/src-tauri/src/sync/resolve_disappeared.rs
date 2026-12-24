@@ -111,6 +111,7 @@ async fn apply_disappeared_move(db: &LocalDb, api: &AuthedApi, root: &SyncRootEn
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::sync_root;
 
     fn test_db() -> LocalDb {
         let tmp = tempfile::tempdir().unwrap();
@@ -123,14 +124,8 @@ mod tests {
 
     fn test_root() -> SyncRootEntry {
         SyncRootEntry {
-            id:             "root-1".to_string(),
-            name:           "test".to_string(),
-            local_path:     "/irrelevant".to_string(),
-            server_root_id: "srv-1".to_string(),
             download_mode:  "eager".to_string(),
-            read_only:      false,
-            paused:         false,
-            kind:           crate::db::ROOT_KIND_OWNED.to_string(),
+            ..sync_root("root-1", "/irrelevant")
         }
     }
 

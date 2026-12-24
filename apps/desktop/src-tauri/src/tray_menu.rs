@@ -58,18 +58,15 @@ pub fn build_open_rows(roots: &[SyncRootEntry]) -> Vec<OpenRow<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::sync_root;
     use crate::db::{ROOT_KIND_MOUNT, ROOT_KIND_OWNED};
 
     fn root(id: &str, name: &str, kind: &str) -> SyncRootEntry {
         SyncRootEntry {
-            id:             id.to_string(),
             name:           name.to_string(),
-            local_path:     format!("C:/sync/{id}"),
             server_root_id: id.to_string(),
-            download_mode:  "on_demand".to_string(),
-            read_only:      false,
-            paused:         false,
             kind:           kind.to_string(),
+            ..sync_root(id, format!("C:/sync/{id}"))
         }
     }
 

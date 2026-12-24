@@ -933,6 +933,7 @@ fn next_pagination_step(cursor: i64, page: &crate::api::ChangesPage) -> (i64, bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::sync_root;
     use crate::api::{ChangesPage, PrefixMoveEvent, ServerFileEntry};
 
     fn move_event(seq: i64) -> PrefixMoveEvent {
@@ -958,14 +959,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
         let root = SyncRootEntry {
-            id:             "r1".to_string(),
             name:           "n".to_string(),
-            local_path:     tmp.path().join("root").to_string_lossy().into_owned(),
             server_root_id: "srv".to_string(),
-            download_mode:  "on_demand".to_string(),
-            read_only:      false,
-            paused:         false,
-            kind:           crate::db::ROOT_KIND_OWNED.to_string(),
+            ..sync_root("r1", tmp.path().join("root"))
         };
         (tmp, db, root)
     }

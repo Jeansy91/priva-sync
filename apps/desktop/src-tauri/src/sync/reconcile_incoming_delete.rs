@@ -137,21 +137,8 @@ fn rescue_unsynced_descendants(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::temp_dir;
     use crate::sync::is_server_initiated_remove;
-
-    struct TempDir(std::path::PathBuf);
-    impl TempDir {
-        fn new() -> Self {
-            let p = std::env::temp_dir()
-                .join(format!("priva-sync-test-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-        fn path(&self) -> &Path { &self.0 }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
-    }
 
     #[test]
     fn decide_incoming_bulk_delete_pauses_over_threshold_unconfirmed() {
@@ -185,7 +172,7 @@ mod tests {
     /// waiting on user confirmation; the suppression TTL is only 30s).
     #[test]
     fn flush_incoming_deletes_removes_files_rows_and_suppresses_watcher() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
         let file_abs = tmp.path().join("a.txt");
         std::fs::write(&file_abs, b"bytes").unwrap();
@@ -207,7 +194,7 @@ mod tests {
     /// data) must never turn into a removal of the whole sync folder.
     #[test]
     fn flush_incoming_deletes_never_removes_the_sync_root() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
         let root = tmp.path().join("root");
         std::fs::create_dir_all(root.join("docs")).unwrap();
@@ -230,7 +217,7 @@ mod tests {
     /// rest of the removal.
     #[test]
     fn flush_incoming_deletes_rescues_unsynced_descendants_of_a_staged_directory() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
         let dir_abs = tmp.path().join("docs");
         std::fs::create_dir_all(&dir_abs).unwrap();

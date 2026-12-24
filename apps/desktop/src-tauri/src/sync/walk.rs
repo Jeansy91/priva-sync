@@ -737,35 +737,8 @@ fn reconcile_one_file_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{LocalDb, SyncRootEntry};
-    use std::path::PathBuf;
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new() -> Self {
-            let p = std::env::temp_dir()
-                .join(format!("priva-sync-test-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-        fn path(&self) -> &Path { &self.0 }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
-    }
-
-    fn test_root(id: &str, local_path: &Path) -> SyncRootEntry {
-        SyncRootEntry {
-            id:             id.to_string(),
-            name:           "test".to_string(),
-            local_path:     local_path.to_string_lossy().to_string(),
-            server_root_id: "srv-1".to_string(),
-            download_mode:  "on_demand".to_string(),
-            read_only:      false,
-            paused:         false,
-            kind:           crate::db::ROOT_KIND_OWNED.to_string(),
-        }
-    }
+    use crate::test_support::{sync_root, temp_dir};
+    use crate::db::LocalDb;
 
     #[test]
     fn a_second_begin_is_refused_and_asks_for_nothing() {
@@ -847,7 +820,7 @@ mod tests {
     /// `SyncEngine` method and untestable without a live engine (ADR-0024).
     #[test]
     fn root_level_ignored_file_deleted_mid_pass_is_still_detected() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(&root_path).unwrap();
         let file_path = root_path.join("scratch.bak");
@@ -855,7 +828,7 @@ mod tests {
 
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
         db.set_ignore_patterns("*.bak").unwrap();
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
         let matcher = ignore::IgnoreMatcher::from_patterns(&db.get_ignore_patterns().unwrap());
 
         // Row predates the ignore pattern, as if synced before the user
@@ -898,14 +871,14 @@ mod tests {
     /// reconcile_local as a pending-upload entry with is_dir=true.
     #[test]
     fn reconcile_local_stages_empty_directory_as_pending_upload() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db_path   = tmp.path().join("db.sqlite");
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(&root_path).unwrap();
         std::fs::create_dir_all(root_path.join("empty-folder")).unwrap();
 
         let db = LocalDb::open(&db_path).unwrap();
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
         db.upsert_sync_root(
             &root.id, &root.name, &root.local_path,
             &root.server_root_id, &root.download_mode, root.read_only, &root.kind,
@@ -925,13 +898,13 @@ mod tests {
     /// diff, without ever loading the whole root's file list.
     #[test]
     fn reconcile_local_detects_a_nested_deletion() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(root_path.join("a/b")).unwrap();
         std::fs::write(root_path.join("a/b/keep.txt"), b"keep").unwrap();
 
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
 
         // First pass adopts the current tree, including the row that will
         // then be deleted from disk.
@@ -955,13 +928,13 @@ mod tests {
     /// check and its deletion-scan of former children.
     #[test]
     fn reconcile_local_handles_a_directory_that_became_empty() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(root_path.join("sub")).unwrap();
         std::fs::write(root_path.join("sub/only.txt"), b"x").unwrap();
 
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
         reconcile_local_inner(&db, &root).unwrap();
         assert!(db.get_file(&root.id, "/sub/only.txt").unwrap().is_some());
 
@@ -982,14 +955,14 @@ mod tests {
     /// (see the test below); with one, it descends and filters per entry.
     #[test]
     fn a_file_under_an_ignored_directory_is_never_staged() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(root_path.join("build")).unwrap();
         std::fs::write(root_path.join("build/output.bin"), b"data").unwrap();
 
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
         db.set_ignore_patterns("build/").unwrap();
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
 
         reconcile_local_inner(&db, &root).unwrap();
 
@@ -1006,13 +979,13 @@ mod tests {
     /// keeps a drive root from spending its walk inside `$RECYCLE.BIN`.
     #[test]
     fn an_ignored_subtree_is_not_scanned_for_deletions() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(root_path.join("build")).unwrap();
 
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
         db.set_ignore_patterns("build/").unwrap();
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
         // Synced before the pattern existed, and gone from disk since.
         db.upsert_file(&root.id, "/build/old.bin", 1, 1, b"h", "synced", None).unwrap();
 
@@ -1033,7 +1006,7 @@ mod tests {
     /// unlike a deferred whole-tree pass.
     #[test]
     fn resumed_walk_skips_the_completed_top_level_subtree_but_stays_correct() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(&root_path).unwrap();
         std::fs::write(root_path.join("a.txt"), b"hello").unwrap(); // sorts first
@@ -1042,7 +1015,7 @@ mod tests {
         std::fs::write(root_path.join("c.txt"), b"hello").unwrap();
 
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
 
         // Simulate "crashed after completing the first top-level entry":
         // persist a checkpoint for /a.txt without ever running the real walk.
@@ -1100,13 +1073,13 @@ mod tests {
     /// here, not happenstance in the diff.
     #[test]
     fn deletion_check_never_deletes_an_unseen_file_that_still_exists() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(&root_path).unwrap();
         std::fs::write(root_path.join("old.bak"), b"still here").unwrap();
 
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
         db.upsert_file(&root.id, "/old.bak", 10, 1, b"h", "synced", Some(b"h")).unwrap();
         db.set_ignore_patterns("*.bak").unwrap();
 
@@ -1127,7 +1100,7 @@ mod tests {
     /// isolation.
     #[test]
     fn reconcile_local_normalises_nfd_filenames_to_match_nfc_db_rows() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(&root_path).unwrap();
 
@@ -1141,7 +1114,7 @@ mod tests {
         std::fs::write(root_path.join(nfd_name), b"hello").unwrap();
 
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
 
         reconcile_local_inner(&db, &root).unwrap();
 
@@ -1165,7 +1138,7 @@ mod tests {
     /// fixtures used elsewhere in this module.
     #[test]
     fn reconcile_local_handles_a_wide_directory_correctly() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(&root_path).unwrap();
         const N: usize = 2000;
@@ -1174,7 +1147,7 @@ mod tests {
         }
 
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
         reconcile_local_inner(&db, &root).unwrap();
 
         let files = db.list_all_files(&root.id).unwrap();
@@ -1204,7 +1177,7 @@ mod tests {
     /// failure here means the recursion itself, not an unrelated OS limit.
     #[test]
     fn reconcile_local_survives_deep_nesting_without_stack_overflow() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(&root_path).unwrap();
 
@@ -1217,7 +1190,7 @@ mod tests {
         std::fs::write(leaf.join("deep.txt"), b"x").unwrap();
 
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
 
         reconcile_local_inner(&db, &root).unwrap();
 
@@ -1232,7 +1205,7 @@ mod tests {
     /// while a sibling that does not match is staged as usual.
     #[test]
     fn reconcile_local_skips_ignored_files() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let db_path   = tmp.path().join("db.sqlite");
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(&root_path).unwrap();
@@ -1241,7 +1214,7 @@ mod tests {
 
         let db = LocalDb::open(&db_path).unwrap();
         db.set_ignore_patterns("*.bak").unwrap();
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
 
         reconcile_local_inner(&db, &root).unwrap();
 
@@ -1261,7 +1234,7 @@ mod tests {
     /// file is. Guards against the default ever silently going empty.
     #[test]
     fn reconcile_local_applies_default_patterns_when_unset() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(&root_path).unwrap();
         std::fs::write(root_path.join("Thumbs.db"), b"junk").unwrap();
@@ -1269,7 +1242,7 @@ mod tests {
 
         // No set_ignore_patterns call → defaults must apply.
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
 
         reconcile_local_inner(&db, &root).unwrap();
 
@@ -1290,7 +1263,7 @@ mod tests {
     /// `.conflict.` files were left orphaned on disk.
     #[test]
     fn reconcile_local_preserves_open_conflict() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(&root_path).unwrap();
         let content = b"server-version";
@@ -1298,7 +1271,7 @@ mod tests {
         std::fs::write(&fpath, content).unwrap();
 
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
 
         // Simulate a conflict whose on-disk file already holds the server
         // version (as handle_conflict leaves it): server_hash == content_hash,
@@ -1334,14 +1307,14 @@ mod tests {
     /// can catch the file.
     #[tokio::test]
     async fn a_file_added_while_the_client_was_dead_is_found_after_a_resumed_walk() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(root_path.join("done")).unwrap();
         std::fs::create_dir_all(root_path.join("todo")).unwrap();
         std::fs::write(root_path.join("todo/later.txt"), b"later").unwrap();
 
         let db   = Arc::new(LocalDb::open(tmp.path().join("db.sqlite")).unwrap());
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
 
         // The killed run had finished '/done' and written its checkpoint.
         db.config_set(&format!("reconcile_checkpoint_{}", root.id), "/done").unwrap();
@@ -1373,13 +1346,13 @@ mod tests {
     /// started at the top has no gap, and must not walk the root twice.
     #[tokio::test]
     async fn a_walk_without_a_checkpoint_runs_exactly_once() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(&root_path).unwrap();
         std::fs::write(root_path.join("a.txt"), b"a").unwrap();
 
         let db   = Arc::new(LocalDb::open(tmp.path().join("db.sqlite")).unwrap());
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
 
         let removes  = Arc::new(ServerRemoves::default());
         let sync_now = tokio::sync::Notify::new();
@@ -1394,12 +1367,12 @@ mod tests {
     /// window between the note and the pull's own DB update.
     #[tokio::test]
     async fn a_server_initiated_removal_is_not_staged_as_a_local_delete() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let root_path = tmp.path().join("root");
         std::fs::create_dir_all(root_path.join("docs")).unwrap();
 
         let db   = Arc::new(LocalDb::open(tmp.path().join("db.sqlite")).unwrap());
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
         // Both rows are tracked; neither file is on disk any more.
         db.upsert_file(&root.id, "/docs/pulled-away.txt", 1, 1, b"h", "synced", None).unwrap();
         db.upsert_file(&root.id, "/docs/really-gone.txt", 1, 1, b"h", "synced", None).unwrap();
@@ -1472,7 +1445,7 @@ mod tests {
     /// the subtree over.
     #[tokio::test]
     async fn a_resumed_walk_reaches_unexplored_files_without_redoing_the_subtree() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let root_path = tmp.path().join("root");
         // One dominant top-level entry — the shape that made the old
         // checkpoint useless on a drive root.
@@ -1482,7 +1455,7 @@ mod tests {
         std::fs::write(root_path.join("data/b/new.txt"), b"new").unwrap();
 
         let db   = Arc::new(LocalDb::open(tmp.path().join("db.sqlite")).unwrap());
-        let root = test_root("root-1", &root_path);
+        let root = sync_root("root-1", &root_path);
         // The killed run got as far as /data/a.
         db.config_set(&format!("reconcile_checkpoint_{}", root.id), "/data/a").unwrap();
 

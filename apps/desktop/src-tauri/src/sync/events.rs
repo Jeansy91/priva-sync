@@ -398,19 +398,7 @@ pub(super) fn stage_dir_created(db: &LocalDb, root: &SyncRootEntry, path: &Path)
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct TempDir(std::path::PathBuf);
-    impl TempDir {
-        fn new() -> Self {
-            let p = std::env::temp_dir()
-                .join(format!("priva-sync-events-test-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
-    }
+    use crate::test_support::{sync_root, temp_dir};
 
     // A file that is gone again before staging reads it is not a
     // failure. The watcher reports its removal on its own. The name must not
@@ -418,11 +406,11 @@ mod tests {
     // return early with `Ok(None)` before the file is ever touched.
     #[test]
     fn a_file_removed_before_staging_counts_as_vanished_not_failed() {
-        let tmp = TempDir::new();
-        let db = crate::db::LocalDb::open(tmp.0.join("db.sqlite")).unwrap();
-        let root = test_root(&tmp.0);
+        let tmp = temp_dir();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = test_root(tmp.path());
 
-        let err = stage_upload(&db, &root, &tmp.0.join("gone.dat"))
+        let err = stage_upload(&db, &root, &tmp.path().join("gone.dat"))
             .expect_err("nothing to read");
         assert!(vanished_before_staging(&err), "{err:#}");
 
@@ -435,10 +423,10 @@ mod tests {
     // a real change must still go through.
     #[test]
     fn an_unchanged_queued_file_is_not_restaged() {
-        let tmp = TempDir::new();
-        let db = crate::db::LocalDb::open(tmp.0.join("db.sqlite")).unwrap();
-        let root = test_root(&tmp.0);
-        let file = tmp.0.join("queued.dat");
+        let tmp = temp_dir();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = test_root(tmp.path());
+        let file = tmp.path().join("queued.dat");
         std::fs::write(&file, b"one").unwrap();
 
         assert!(stage_upload(&db, &root, &file).unwrap().is_some(), "first sight stages");
@@ -455,29 +443,20 @@ mod tests {
     }
 
     fn test_root(local_path: &Path) -> SyncRootEntry {
-        SyncRootEntry {
-            id:             "root-1".to_string(),
-            name:           "test".to_string(),
-            local_path:     local_path.to_string_lossy().to_string(),
-            server_root_id: "srv-1".to_string(),
-            download_mode:  "on_demand".to_string(),
-            read_only:      false,
-            paused:         false,
-            kind:           crate::db::ROOT_KIND_OWNED.to_string(),
-        }
+        sync_root("root-1", local_path)
     }
 
     #[test]
     fn stages_an_empty_directory_as_pending() {
-        let tmp = TempDir::new();
-        let db = crate::db::LocalDb::open(tmp.0.join("db.sqlite")).unwrap();
-        let root = test_root(&tmp.0);
+        let tmp = temp_dir();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = test_root(tmp.path());
         db.upsert_sync_root(
             &root.id, &root.name, &root.local_path,
             &root.server_root_id, &root.download_mode, root.read_only, &root.kind,
         ).unwrap();
 
-        let dir = tmp.0.join("empty-sub");
+        let dir = tmp.path().join("empty-sub");
         std::fs::create_dir_all(&dir).unwrap();
 
         stage_dir_created(&db, &root, &dir).expect("stage_dir_created ok");
@@ -493,15 +472,15 @@ mod tests {
     /// already deliberately excludes for non-empty directories.
     #[test]
     fn skips_a_directory_that_already_has_content() {
-        let tmp = TempDir::new();
-        let db = crate::db::LocalDb::open(tmp.0.join("db.sqlite")).unwrap();
-        let root = test_root(&tmp.0);
+        let tmp = temp_dir();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = test_root(tmp.path());
         db.upsert_sync_root(
             &root.id, &root.name, &root.local_path,
             &root.server_root_id, &root.download_mode, root.read_only, &root.kind,
         ).unwrap();
 
-        let dir = tmp.0.join("filled-sub");
+        let dir = tmp.path().join("filled-sub");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), b"x").unwrap();
 
@@ -519,15 +498,15 @@ mod tests {
     /// notification read "hochgeladen".
     #[test]
     fn skips_a_directory_the_pull_side_already_recorded() {
-        let tmp = TempDir::new();
-        let db = crate::db::LocalDb::open(tmp.0.join("db.sqlite")).unwrap();
-        let root = test_root(&tmp.0);
+        let tmp = temp_dir();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = test_root(tmp.path());
         db.upsert_sync_root(
             &root.id, &root.name, &root.local_path,
             &root.server_root_id, &root.download_mode, root.read_only, &root.kind,
         ).unwrap();
 
-        let dir = tmp.0.join("from-server");
+        let dir = tmp.path().join("from-server");
         std::fs::create_dir_all(&dir).unwrap();
         db.upsert_dir(&root.id, "/from-server", "synced").unwrap();
 
@@ -542,15 +521,15 @@ mod tests {
     /// only churn the row, and the guard must not accidentally clear it.
     #[test]
     fn leaves_an_already_pending_directory_alone() {
-        let tmp = TempDir::new();
-        let db = crate::db::LocalDb::open(tmp.0.join("db.sqlite")).unwrap();
-        let root = test_root(&tmp.0);
+        let tmp = temp_dir();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = test_root(tmp.path());
         db.upsert_sync_root(
             &root.id, &root.name, &root.local_path,
             &root.server_root_id, &root.download_mode, root.read_only, &root.kind,
         ).unwrap();
 
-        let dir = tmp.0.join("queued");
+        let dir = tmp.path().join("queued");
         std::fs::create_dir_all(&dir).unwrap();
         db.upsert_dir(&root.id, "/queued", "pending").unwrap();
 
@@ -566,15 +545,15 @@ mod tests {
     /// freshly staged file.
     #[test]
     fn stages_an_empty_directory_with_its_identity() {
-        let tmp = TempDir::new();
-        let db = crate::db::LocalDb::open(tmp.0.join("db.sqlite")).unwrap();
-        let root = test_root(&tmp.0);
+        let tmp = temp_dir();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = test_root(tmp.path());
         db.upsert_sync_root(
             &root.id, &root.name, &root.local_path,
             &root.server_root_id, &root.download_mode, root.read_only, &root.kind,
         ).unwrap();
 
-        let dir = tmp.0.join("empty-sub");
+        let dir = tmp.path().join("empty-sub");
         std::fs::create_dir_all(&dir).unwrap();
 
         stage_dir_created(&db, &root, &dir).expect("stage_dir_created ok");
@@ -585,9 +564,9 @@ mod tests {
 
     #[test]
     fn read_only_mount_never_stages_a_dir() {
-        let tmp = TempDir::new();
-        let db = crate::db::LocalDb::open(tmp.0.join("db.sqlite")).unwrap();
-        let mut root = test_root(&tmp.0);
+        let tmp = temp_dir();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let mut root = test_root(tmp.path());
         root.read_only = true;
         root.kind = crate::db::ROOT_KIND_MOUNT.to_string();
         db.upsert_sync_root(
@@ -595,7 +574,7 @@ mod tests {
             &root.server_root_id, &root.download_mode, root.read_only, &root.kind,
         ).unwrap();
 
-        let dir = tmp.0.join("sub");
+        let dir = tmp.path().join("sub");
         std::fs::create_dir_all(&dir).unwrap();
 
         stage_dir_created(&db, &root, &dir).expect("stage_dir_created ok");
@@ -611,15 +590,15 @@ mod tests {
     /// placeholder from being recalled over the network.
     #[test]
     fn a_synced_row_with_unchanged_size_and_mtime_is_answered_without_hashing() {
-        let tmp = TempDir::new();
-        let db = crate::db::LocalDb::open(tmp.0.join("db.sqlite")).unwrap();
-        let root = test_root(&tmp.0);
+        let tmp = temp_dir();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = test_root(tmp.path());
         db.upsert_sync_root(
             &root.id, &root.name, &root.local_path,
             &root.server_root_id, &root.download_mode, root.read_only, &root.kind,
         ).unwrap();
 
-        let file = tmp.0.join("a.txt");
+        let file = tmp.path().join("a.txt");
         std::fs::write(&file, b"on-disk bytes").unwrap();
         let meta  = file.metadata().unwrap();
         let mtime = meta.modified().unwrap()
@@ -644,15 +623,15 @@ mod tests {
     /// check cannot pass by coincidence on a fast filesystem.
     #[test]
     fn a_file_whose_size_changed_is_staged_as_pending() {
-        let tmp = TempDir::new();
-        let db = crate::db::LocalDb::open(tmp.0.join("db.sqlite")).unwrap();
-        let root = test_root(&tmp.0);
+        let tmp = temp_dir();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = test_root(tmp.path());
         db.upsert_sync_root(
             &root.id, &root.name, &root.local_path,
             &root.server_root_id, &root.download_mode, root.read_only, &root.kind,
         ).unwrap();
 
-        let file = tmp.0.join("b.txt");
+        let file = tmp.path().join("b.txt");
         std::fs::write(&file, b"much longer content than before").unwrap();
         db.upsert_file(&root.id, "/b.txt", 3, 0, b"old", "synced", Some(b"old")).unwrap();
 
@@ -668,15 +647,15 @@ mod tests {
     /// still recognises there is nothing to upload.
     #[test]
     fn content_matching_the_server_hash_is_not_staged() {
-        let tmp = TempDir::new();
-        let db = crate::db::LocalDb::open(tmp.0.join("db.sqlite")).unwrap();
-        let root = test_root(&tmp.0);
+        let tmp = temp_dir();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = test_root(tmp.path());
         db.upsert_sync_root(
             &root.id, &root.name, &root.local_path,
             &root.server_root_id, &root.download_mode, root.read_only, &root.kind,
         ).unwrap();
 
-        let file = tmp.0.join("c.txt");
+        let file = tmp.path().join("c.txt");
         std::fs::write(&file, b"server content").unwrap();
         let server_hash = super::super::hash_file(&file).unwrap();
         db.upsert_file(&root.id, "/c.txt", 1, 1, &server_hash, "synced", Some(&server_hash)).unwrap();
@@ -692,9 +671,9 @@ mod tests {
 
     #[test]
     fn read_only_mount_never_stages_a_file() {
-        let tmp = TempDir::new();
-        let db = crate::db::LocalDb::open(tmp.0.join("db.sqlite")).unwrap();
-        let mut root = test_root(&tmp.0);
+        let tmp = temp_dir();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let mut root = test_root(tmp.path());
         root.read_only = true;
         root.kind = crate::db::ROOT_KIND_MOUNT.to_string();
         db.upsert_sync_root(
@@ -702,7 +681,7 @@ mod tests {
             &root.server_root_id, &root.download_mode, root.read_only, &root.kind,
         ).unwrap();
 
-        let file = tmp.0.join("d.txt");
+        let file = tmp.path().join("d.txt");
         std::fs::write(&file, b"x").unwrap();
 
         stage_upload(&db, &root, &file).expect("stage_upload ok");
@@ -716,15 +695,15 @@ mod tests {
     /// the next write invalidates is pure waste.
     #[test]
     fn a_pending_file_that_grew_is_refreshed_without_rehashing() {
-        let tmp = TempDir::new();
-        let db = crate::db::LocalDb::open(tmp.0.join("db.sqlite")).unwrap();
-        let root = test_root(&tmp.0);
+        let tmp = temp_dir();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = test_root(tmp.path());
         db.upsert_sync_root(
             &root.id, &root.name, &root.local_path,
             &root.server_root_id, &root.download_mode, root.read_only, &root.kind,
         ).unwrap();
 
-        let file = tmp.0.join("big.bin");
+        let file = tmp.path().join("big.bin");
         std::fs::write(&file, b"partial").unwrap();
         stage_upload(&db, &root, &file).expect("stage_upload ok");
 
@@ -746,15 +725,15 @@ mod tests {
     /// hash, so a file that lands in one write is ready to upload immediately.
     #[test]
     fn a_first_sighting_stages_the_real_hash() {
-        let tmp = TempDir::new();
-        let db = crate::db::LocalDb::open(tmp.0.join("db.sqlite")).unwrap();
-        let root = test_root(&tmp.0);
+        let tmp = temp_dir();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = test_root(tmp.path());
         db.upsert_sync_root(
             &root.id, &root.name, &root.local_path,
             &root.server_root_id, &root.download_mode, root.read_only, &root.kind,
         ).unwrap();
 
-        let file = tmp.0.join("small.txt");
+        let file = tmp.path().join("small.txt");
         std::fs::write(&file, b"done").unwrap();
         stage_upload(&db, &root, &file).expect("stage_upload ok");
 
@@ -768,15 +747,15 @@ mod tests {
     /// matched against it. Staging is the "touch" that fills it in.
     #[test]
     fn a_first_sighting_records_the_files_identity() {
-        let tmp = TempDir::new();
-        let db = crate::db::LocalDb::open(tmp.0.join("db.sqlite")).unwrap();
-        let root = test_root(&tmp.0);
+        let tmp = temp_dir();
+        let db = crate::db::LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = test_root(tmp.path());
         db.upsert_sync_root(
             &root.id, &root.name, &root.local_path,
             &root.server_root_id, &root.download_mode, root.read_only, &root.kind,
         ).unwrap();
 
-        let file = tmp.0.join("small.txt");
+        let file = tmp.path().join("small.txt");
         std::fs::write(&file, b"done").unwrap();
         stage_upload(&db, &root, &file).expect("stage_upload ok");
 
