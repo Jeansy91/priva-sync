@@ -1,11 +1,16 @@
 package handler
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
 
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+
+	"privasync/server/internal/api/middleware"
 	"privasync/server/internal/model"
 )
 
@@ -38,4 +43,27 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeError(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg, "code": code})
+}
+
+// syncRootGetter is the one lookup requireSyncRoot needs (ADR-0029).
+type syncRootGetter interface {
+	GetSyncRoot(ctx context.Context, id, userID uuid.UUID) (*model.SyncRoot, error)
+}
+
+// requireSyncRoot validates the {rootID} param and loads that sync root for the
+// caller. Writes the 400/404 response and returns ok=false on failure; every
+// lookup error is a 404.
+func requireSyncRoot(w http.ResponseWriter, r *http.Request, roots syncRootGetter) (*model.SyncRoot, bool) {
+	claims := middleware.ClaimsFromContext(r.Context())
+	rootID, err := uuid.Parse(chi.URLParam(r, "rootID"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, ErrInvalidRootID, "invalid root id")
+		return nil, false
+	}
+	root, err := roots.GetSyncRoot(r.Context(), rootID, claims.UserID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
+		return nil, false
+	}
+	return root, true
 }

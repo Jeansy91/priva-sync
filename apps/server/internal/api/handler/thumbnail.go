@@ -194,15 +194,8 @@ var videoExts = map[string]struct{}{
 // pro Content-Hash, sodass identische Inhalte denselben Thumb teilen.
 func (h *FileHandler) Thumbnail(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
-	rootID, err := uuid.Parse(chi.URLParam(r, "rootID"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrInvalidRootID, "invalid root id")
-		return
-	}
-
-	root, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
+	root, ok := requireSyncRoot(w, r, h.syncRoots)
+	if !ok {
 		return
 	}
 	h.serveThumbnail(w, r, claims.UserID, root.ID, r.URL.Query().Get("path"))

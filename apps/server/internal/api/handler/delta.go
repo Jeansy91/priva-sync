@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
 	"privasync/server/internal/api/middleware"
@@ -122,16 +121,11 @@ func plannedSize(ops []delta.Op, limit int64) (total int64, ok bool) {
 // client falls back to a full upload.
 func (h *DeltaHandler) DeltaRequest(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
-	rootID, err := uuid.Parse(chi.URLParam(r, "rootID"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrInvalidRootID, "invalid root id")
+	root, ok := requireSyncRoot(w, r, h.syncRoots)
+	if !ok {
 		return
 	}
-	root, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
-		return
-	}
+	rootID := root.ID
 
 	cleanPath, err := sanitizePath(r.URL.Query().Get("path"))
 	if err != nil {
@@ -240,16 +234,11 @@ func decodeOps(req *deltaApplyRequest) ([]delta.Op, error) {
 // carries the client's known server_version (RFC 7232).
 func (h *DeltaHandler) DeltaApply(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
-	rootID, err := uuid.Parse(chi.URLParam(r, "rootID"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrInvalidRootID, "invalid root id")
+	root, ok := requireSyncRoot(w, r, h.syncRoots)
+	if !ok {
 		return
 	}
-	root, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
-		return
-	}
+	rootID := root.ID
 
 	if !h.acquire(claims.UserID) {
 		w.Header().Set("Retry-After", "5")

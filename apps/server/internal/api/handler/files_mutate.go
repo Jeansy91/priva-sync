@@ -10,9 +10,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/go-chi/chi/v5"
-	"github.com/google/uuid"
-
 	"privasync/server/internal/api/middleware"
 	"privasync/server/internal/audit"
 	"privasync/server/internal/model"
@@ -38,15 +35,11 @@ func (h *FileHandler) mutationDeps() mutationDeps {
 // failure.
 func (h *FileHandler) resolveOwnRoot(w http.ResponseWriter, r *http.Request) (MutationContext, bool) {
 	claims := middleware.ClaimsFromContext(r.Context())
-	rootID, err := uuid.Parse(chi.URLParam(r, "rootID"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrInvalidRootID, "invalid root id")
+	root, ok := requireSyncRoot(w, r, h.syncRoots)
+	if !ok {
 		return MutationContext{}, false
 	}
-	if _, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID); err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
-		return MutationContext{}, false
-	}
+	rootID := root.ID
 	return MutationContext{Owner: claims.UserID, Actor: claims.UserID, RootID: rootID}, true
 }
 
@@ -67,15 +60,11 @@ func (h *FileHandler) UploadFile(w http.ResponseWriter, r *http.Request) {
 // across clients. Body: {"path": "/foo/bar", "mtime": "..."}.
 func (h *FileHandler) CreateDirectory(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
-	rootID, err := uuid.Parse(chi.URLParam(r, "rootID"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrInvalidRootID, "invalid root id")
+	root, ok := requireSyncRoot(w, r, h.syncRoots)
+	if !ok {
 		return
 	}
-	if _, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID); err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
-		return
-	}
+	rootID := root.ID
 
 	var body struct {
 		Path  string    `json:"path"`
@@ -135,17 +124,11 @@ func (h *FileHandler) CreateDirectory(w http.ResponseWriter, r *http.Request) {
 // GET /api/v1/sync-roots/{rootID}/files/download?path=/foo/bar.txt
 func (h *FileHandler) DownloadFile(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
-	rootID, err := uuid.Parse(chi.URLParam(r, "rootID"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrInvalidRootID, "invalid root id")
+	root, ok := requireSyncRoot(w, r, h.syncRoots)
+	if !ok {
 		return
 	}
-
-	root, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
-		return
-	}
+	rootID := root.ID
 
 	filePath := r.URL.Query().Get("path")
 	cleanPath, err := sanitizePath(filePath)

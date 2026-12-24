@@ -6,9 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/go-chi/chi/v5"
-	"github.com/google/uuid"
-
 	"privasync/server/internal/api/middleware"
 )
 
@@ -23,16 +20,11 @@ type archiveEntry struct {
 // der Client das Archiv nicht vollständig herunterladen, nur um es zu zeigen.
 func (h *FileHandler) ListArchive(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
-	rootID, err := uuid.Parse(chi.URLParam(r, "rootID"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrInvalidRootID, "invalid root id")
+	root, ok := requireSyncRoot(w, r, h.syncRoots)
+	if !ok {
 		return
 	}
-	root, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
-		return
-	}
+	rootID := root.ID
 
 	cleanPath, err := sanitizePath(r.URL.Query().Get("path"))
 	if err != nil {

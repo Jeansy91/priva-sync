@@ -6,9 +6,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/go-chi/chi/v5"
-	"github.com/google/uuid"
-
 	"privasync/server/internal/api/middleware"
 	"privasync/server/internal/audit"
 	"privasync/server/internal/model"
@@ -29,15 +26,11 @@ import (
 // See ADR-0015.
 func (h *ShareHandler) CreatePublicLink(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
-	rootID, err := uuid.Parse(chi.URLParam(r, "rootID"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrInvalidRootID, "invalid root id")
+	root, ok := requireSyncRoot(w, r, h.syncRoots)
+	if !ok {
 		return
 	}
-	if _, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID); err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
-		return
-	}
+	rootID := root.ID
 	var req struct {
 		Path      string  `json:"path"`
 		Kind      string  `json:"kind"`
@@ -88,15 +81,11 @@ func (h *ShareHandler) CreatePublicLink(w http.ResponseWriter, r *http.Request) 
 // deleted. Idempotent — a missing share is a no-op. See ADR-0015.
 func (h *ShareHandler) DeletePublicLink(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
-	rootID, err := uuid.Parse(chi.URLParam(r, "rootID"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrInvalidRootID, "invalid root id")
+	root, ok := requireSyncRoot(w, r, h.syncRoots)
+	if !ok {
 		return
 	}
-	if _, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID); err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
-		return
-	}
+	rootID := root.ID
 	path := strings.TrimSpace(r.URL.Query().Get("path"))
 	kind := r.URL.Query().Get("kind")
 	if path == "" || (kind != "read" && kind != "write") {
