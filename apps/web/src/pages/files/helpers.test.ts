@@ -1,6 +1,10 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
+import { renderHook } from '@testing-library/react'
 import type { FileEntry, SharedMount } from '@privasync/api-client'
-import { formatDate, thumbHostFor, type DirEntry } from './helpers'
+import {
+  buildDirSelection, buildEntries, formatDate, isAncestorOrEqual, isSelectedEntry, parentPath,
+  pathSegments, rebasePath, thumbHostFor, toFilesUrl, toMountUrl, useClickOutside, type DirEntry,
+} from './helpers'
 
 function file(over: Partial<FileEntry> = {}): FileEntry {
   return {
@@ -67,5 +71,88 @@ describe('thumbHostFor', () => {
   it('Verzeichnis: kein Host', () => {
     const entry: DirEntry = { kind: 'dir', name: 'Photos', path: '/Photos' }
     expect(thumbHostFor(entry, { id: 'r-1' })).toBeNull()
+  })
+})
+
+describe('buildEntries', () => {
+  it('lists direct children, derives folders from deeper paths, folders first', () => {
+    const files = [
+      file({ id: '1', path: '/Docs/z.txt' }),
+      file({ id: '2', path: '/Docs/sub/deep.txt' }),
+      file({ id: '3', path: '/Docs/a.txt' }),
+      file({ id: '4', path: '/Docs/sub', is_dir: true }),
+      file({ id: '5', path: '/Docs/empty', is_dir: true }),
+      file({ id: '6', path: '/Other/x.txt' }),
+      file({ id: '7', path: '/Docs/' }),
+    ]
+    const out = buildEntries(files, '/Docs')
+    expect(out.map((e) => `${e.kind}:${e.name}`)).toEqual(['dir:empty', 'dir:sub', 'file:a.txt', 'file:z.txt'])
+    expect(out[1]).toEqual({ kind: 'dir', name: 'sub', path: '/Docs/sub' })
+  })
+})
+
+describe('selection', () => {
+  it('builds an empty directory stub', () => {
+    expect(buildDirSelection('/a/b', 'b')).toEqual({
+      kind: 'dir', name: 'b', path: '/a/b', itemCount: 0, totalSize: 0, latestMtime: null,
+    })
+  })
+
+  it('matches files by id and directories by path', () => {
+    const f: DirEntry = { kind: 'file', name: 'cat.jpg', file: file() }
+    const d: DirEntry = { kind: 'dir', name: 'b', path: '/a/b' }
+    expect(isSelectedEntry(null, f)).toBe(false)
+    expect(isSelectedEntry({ kind: 'file', file: file() }, f)).toBe(true)
+    expect(isSelectedEntry({ kind: 'file', file: file({ id: 'other' }) }, f)).toBe(false)
+    expect(isSelectedEntry(buildDirSelection('/a/b', 'b'), d)).toBe(true)
+    expect(isSelectedEntry(buildDirSelection('/a', 'a'), d)).toBe(false)
+    expect(isSelectedEntry(buildDirSelection('/a/b', 'b'), f)).toBe(false)
+  })
+})
+
+describe('path helpers', () => {
+  it('splits, compares and rebases paths', () => {
+    expect(pathSegments('/')).toEqual([])
+    expect(pathSegments('/a/b')).toEqual([{ label: 'a', path: '/a' }, { label: 'b', path: '/a/b' }])
+    expect(isAncestorOrEqual('/a', '/a')).toBe(true)
+    expect(isAncestorOrEqual('/a', '/a/b')).toBe(true)
+    expect(isAncestorOrEqual('/', '/a')).toBe(true)
+    expect(isAncestorOrEqual('/a', '/ab')).toBe(false)
+    expect(parentPath('/a/b')).toBe('/a')
+    expect(parentPath('/a')).toBe('/')
+    expect(rebasePath('/a', '/a', '/z')).toBe('/z')
+    expect(rebasePath('/a/b', '/a', '/z')).toBe('/z/b')
+    expect(rebasePath('/ab', '/a', '/z')).toBe('/ab')
+  })
+
+  it('builds encoded files and mount URLs', () => {
+    expect(toFilesUrl('My Root')).toBe('/files/My%20Root')
+    expect(toFilesUrl('r', '/a b/#c')).toBe('/files/r/a%20b/%23c')
+    expect(toMountUrl('s-1')).toBe('/files/_m/s-1')
+    expect(toMountUrl('s-1', '/a b/c')).toBe('/files/_m/s-1/a%20b/c')
+  })
+})
+
+describe('useClickOutside', () => {
+  it('closes on a mousedown outside only while open', () => {
+    const inside = document.createElement('div')
+    document.body.appendChild(inside)
+    const onClose = vi.fn()
+    const ref = { current: inside }
+    const press = (target: Node) => target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+    const { rerender, unmount } = renderHook(({ open }) => useClickOutside(ref, open, onClose), {
+      initialProps: { open: false },
+    })
+    press(document.body)
+    expect(onClose).not.toHaveBeenCalled()
+    rerender({ open: true })
+    press(inside)
+    expect(onClose).not.toHaveBeenCalled()
+    press(document.body)
+    expect(onClose).toHaveBeenCalledOnce()
+    unmount()
+    press(document.body)
+    expect(onClose).toHaveBeenCalledOnce()
+    inside.remove()
   })
 })
