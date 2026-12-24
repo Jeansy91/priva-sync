@@ -68,6 +68,7 @@ func (h *ShareHandler) MoveMountFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		slog.Error("mount move: coordinator failed", "root_id", mc.RootID, "from", fromPath, "to", toPath, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}

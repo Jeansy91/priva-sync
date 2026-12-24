@@ -104,22 +104,15 @@ func (c *Impl) MoveFile(ctx context.Context, cmd MoveCmd) (MoveResult, error) {
 		return c.realMoveConflict(ctx, cmd, root.ID, src)
 	}
 
-	// Phase 4 — DB rename, then TX: outbox enqueue + bus, single commit.
+	// Phase 4 — one TX: DB rename + outbox enqueue + bus.
 	actor := resolveActor(cmd.ActorUserID, cmd.UserID)
-	moved, err := c.files.MoveFile(ctx, cmd.SyncRootID, cmd.From, cmd.To, actor)
-	if errors.Is(err, repository.ErrConflict) {
-		// Race: another client occupied cmd.To between pre-flight and UPDATE.
-		// Mirror the pre-flight branch.
-		if cmd.IfMatch != nil {
-			return MoveResult{File: src, Conflict: ConflictVersionMismatch}, nil
+	var moved *model.File
+	err = c.withRootTx(ctx, cmd.SyncRootID, func(tx pgx.Tx, batch *outbox.Batch) error {
+		var err error
+		moved, err = c.files.MoveFileTx(ctx, tx, cmd.SyncRootID, cmd.From, cmd.To, actor)
+		if err != nil {
+			return err
 		}
-		return c.realMoveConflict(ctx, cmd, root.ID, src)
-	}
-	if err != nil {
-		return MoveResult{}, err
-	}
-
-	err = c.withMutationTx(ctx, func(tx pgx.Tx, batch *outbox.Batch) error {
 		if err := batch.Add(RenamePayload{
 			UserID: cmd.UserID, RootID: root.ID, From: cmd.From, To: cmd.To,
 		}); err != nil {
@@ -139,6 +132,14 @@ func (c *Impl) MoveFile(ctx context.Context, cmd MoveCmd) (MoveResult, error) {
 			From: cmd.From, To: cmd.To,
 		})
 	})
+	if errors.Is(err, repository.ErrConflict) {
+		// Race: another client occupied cmd.To between pre-flight and UPDATE.
+		// Mirror the pre-flight branch.
+		if cmd.IfMatch != nil {
+			return MoveResult{File: src, Conflict: ConflictVersionMismatch}, nil
+		}
+		return c.realMoveConflict(ctx, cmd, root.ID, src)
+	}
 	if err != nil {
 		return MoveResult{}, err
 	}
@@ -159,16 +160,13 @@ func (c *Impl) moveDirectory(ctx context.Context, cmd MoveCmd, rootID uuid.UUID)
 	}
 
 	actor := resolveActor(cmd.ActorUserID, cmd.UserID)
-	moved, err := c.files.MoveDirectory(ctx, cmd.SyncRootID, cmd.From, cmd.To, actor)
-	if errors.Is(err, repository.ErrConflict) {
-		// Race: another client occupied cmd.To between pre-flight and UPDATE.
-		return MoveResult{Conflict: ConflictVersionMismatch}, nil
-	}
-	if err != nil {
-		return MoveResult{}, err
-	}
-
-	err = c.withMutationTx(ctx, func(tx pgx.Tx, batch *outbox.Batch) error {
+	var moved *model.File
+	err := c.withRootTx(ctx, cmd.SyncRootID, func(tx pgx.Tx, batch *outbox.Batch) error {
+		var err error
+		moved, err = c.files.MoveDirectoryTx(ctx, tx, cmd.SyncRootID, cmd.From, cmd.To, actor)
+		if err != nil {
+			return err
+		}
 		if err := batch.Add(RenamePayload{
 			UserID: cmd.UserID, RootID: rootID, From: cmd.From, To: cmd.To,
 		}); err != nil {
@@ -188,6 +186,10 @@ func (c *Impl) moveDirectory(ctx context.Context, cmd MoveCmd, rootID uuid.UUID)
 			From: cmd.From, To: cmd.To,
 		})
 	})
+	if errors.Is(err, repository.ErrConflict) {
+		// Race: another client occupied cmd.To between pre-flight and UPDATE.
+		return MoveResult{Conflict: ConflictVersionMismatch}, nil
+	}
 	if err != nil {
 		return MoveResult{}, err
 	}
@@ -216,7 +218,7 @@ func (c *Impl) realMoveConflict(ctx context.Context, cmd MoveCmd, rootID uuid.UU
 		KeptEvent: bus.FileConflictKept{
 			UserID: cmd.UserID, RootID: rootID, FileID: src.ID, Bytes: src.Size,
 		},
-		ResolveFile: func(context.Context) (*model.File, error) { return src, nil },
+		ResolveFile: func(context.Context, pgx.Tx) (*model.File, error) { return src, nil },
 	})
 	if err != nil {
 		return MoveResult{}, err

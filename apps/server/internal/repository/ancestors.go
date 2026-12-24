@@ -2,9 +2,12 @@ package repository
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"privasync/server/internal/storage"
 )
@@ -13,6 +16,42 @@ import (
 // so ancestor materialisation works inside a caller's TX as well as outside.
 type execer interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// querier adds the single-row read to execer, for writes that return the row
+// they produced. *pgxpool.Pool and pgx.Tx both satisfy it.
+type querier interface {
+	execer
+	rowScanner
+}
+
+// LockSyncRootTx serialises the writers of one sync root until tx ends. Every
+// transaction that writes files rows of a root takes it first (ADR-0097): the
+// seq a row gets at write time then becomes visible in seq order, so a client
+// reading the changes feed cannot move its cursor past a row that commits
+// later, and two such transactions can never wait on each other's row locks.
+func LockSyncRootTx(ctx context.Context, tx pgx.Tx, syncRootID uuid.UUID) error {
+	if _, err := tx.Exec(ctx,
+		`SELECT pg_advisory_xact_lock(hashtextextended('files_root:' || $1::text, 0))`,
+		syncRootID,
+	); err != nil {
+		return fmt.Errorf("locking sync root: %w", err)
+	}
+	return nil
+}
+
+// inTx runs fn in a transaction of its own, for the pool-level variants of
+// writes that otherwise run inside a caller's transaction.
+func inTx(ctx context.Context, db *pgxpool.Pool, fn func(tx pgx.Tx) error) error {
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // dirAncestors lists the directories a row at path needs above it, outermost

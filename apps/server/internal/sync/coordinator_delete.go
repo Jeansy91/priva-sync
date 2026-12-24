@@ -105,15 +105,16 @@ func (c *Impl) DeleteFile(ctx context.Context, cmd DeleteCmd) (DeleteResult, err
 
 	var deleted *model.File
 	var revoked []uuid.UUID
-	err = c.withMutationTx(ctx, func(tx pgx.Tx, batch *outbox.Batch) error {
+	err = c.withRootTx(ctx, cmd.SyncRootID, func(tx pgx.Tx, batch *outbox.Batch) error {
 		var err error
-		// Shares anchored at the path die with it (no stale access for a
-		// later folder of the same name).
-		revoked, err = c.revokeSharesTx(ctx, tx, batch, cmd.SyncRootID, cmd.Path)
+		// The files row before the shares: a move locks them in this order.
+		deleted, err = c.trash.SoftDeleteTx(ctx, tx, cmd.SyncRootID, cmd.Path, trashPath, actor)
 		if err != nil {
 			return err
 		}
-		deleted, err = c.trash.SoftDelete(ctx, cmd.SyncRootID, cmd.Path, trashPath, actor)
+		// Shares anchored at the path die with it (no stale access for a
+		// later folder of the same name).
+		revoked, err = c.revokeSharesTx(ctx, tx, batch, cmd.SyncRootID, cmd.Path)
 		if err != nil {
 			return err
 		}
@@ -191,9 +192,9 @@ func (c *Impl) deleteSubtreeFile(ctx context.Context, rootID, userID, actor uuid
 	trashPath := storage.BuildTrashPath(row.Path, time.Now())
 
 	var deleted *model.File
-	err := c.withMutationTx(ctx, func(tx pgx.Tx, batch *outbox.Batch) error {
+	err := c.withRootTx(ctx, rootID, func(tx pgx.Tx, batch *outbox.Batch) error {
 		var err error
-		deleted, err = c.trash.SoftDelete(ctx, rootID, row.Path, trashPath, actor)
+		deleted, err = c.trash.SoftDeleteTx(ctx, tx, rootID, row.Path, trashPath, actor)
 		if err != nil {
 			return err
 		}
@@ -227,8 +228,8 @@ func (c *Impl) deleteSubtreeFile(ctx context.Context, rootID, userID, actor uuid
 }
 
 func (c *Impl) deleteSubtreeDir(ctx context.Context, rootID, userID uuid.UUID, row model.File) error {
-	return c.withMutationTx(ctx, func(tx pgx.Tx, batch *outbox.Batch) error {
-		if err := c.trash.MarkDeleted(ctx, rootID, row.Path); err != nil {
+	return c.withRootTx(ctx, rootID, func(tx pgx.Tx, batch *outbox.Batch) error {
+		if err := c.trash.MarkDeletedTx(ctx, tx, rootID, row.Path); err != nil {
 			return err
 		}
 		return PublishDurable(batch, userID, sseevents.FileDeleted{
@@ -248,7 +249,7 @@ func (c *Impl) DeleteSyncRoot(ctx context.Context, cmd DeleteSyncRootCmd) (Delet
 	var sizes *repository.SyncRootSizes
 	var grants []repository.DeletedShare
 	var shareIDs []uuid.UUID
-	err := c.withMutationTx(ctx, func(tx pgx.Tx, _ *outbox.Batch) error {
+	err := c.withRootTx(ctx, cmd.SyncRootID, func(tx pgx.Tx, _ *outbox.Batch) error {
 		var err error
 		sizes, err = c.syncRoots.SumSyncRootSizesTx(ctx, tx, cmd.SyncRootID)
 		if err != nil {

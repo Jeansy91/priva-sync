@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"path"
 	"strconv"
@@ -178,6 +179,7 @@ func uploadResolved(w http.ResponseWriter, r *http.Request, d mutationDeps, mc M
 			writeError(w, http.StatusInsufficientStorage, ErrQuotaExceeded, "storage quota exceeded")
 			return
 		}
+		slog.Error("upload: quota check failed", "path", cleanPath, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
@@ -192,9 +194,10 @@ func uploadResolved(w http.ResponseWriter, r *http.Request, d mutationDeps, mc M
 
 	r.Body = http.MaxBytesReader(w, r.Body, d.maxUpload)
 	rootStr := mc.RootID.String()
-	stagingPath := cleanPath + ".staging-" + uuid.NewString()
+	stagingPath := storage.StagingPath(cleanPath)
 	written, contentHash, err := d.storage.WriteFile(mc.Owner, rootStr, stagingPath, r.Body)
 	if err != nil {
+		slog.Error("upload: staging write failed", "path", cleanPath, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrUploadFailed, "upload failed")
 		return
 	}
@@ -223,6 +226,7 @@ func uploadResolved(w http.ResponseWriter, r *http.Request, d mutationDeps, mc M
 			writeError(w, http.StatusInsufficientStorage, ErrQuotaExceeded, "storage quota exceeded")
 			return
 		}
+		slog.Error("upload: coordinator failed", "path", cleanPath, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}

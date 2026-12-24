@@ -91,18 +91,17 @@ func (c *Impl) CopyFile(ctx context.Context, cmd CopyCmd) (CopyResult, error) {
 		return CopyResult{}, err
 	}
 
-	// Phase 4 — forge the new row, then TX: outbox copy + announce + book quota.
+	// Phase 4 — one TX: forge the new row + outbox copy + announce + book
+	// quota. A client that occupied cmd.To since the pre-flight surfaces as
+	// repository.ErrConflict.
 	actor := resolveActor(cmd.ActorUserID, cmd.UserID)
-	copied, err := c.files.CopyFile(ctx, cmd.SyncRootID, cmd.From, cmd.To, actor)
-	if errors.Is(err, repository.ErrConflict) {
-		// Race: another client occupied cmd.To between pre-flight and INSERT.
-		return CopyResult{}, repository.ErrConflict
-	}
-	if err != nil {
-		return CopyResult{}, err
-	}
-
-	err = c.withMutationTx(ctx, func(tx pgx.Tx, batch *outbox.Batch) error {
+	var copied *model.File
+	err = c.withRootTx(ctx, cmd.SyncRootID, func(tx pgx.Tx, batch *outbox.Batch) error {
+		var err error
+		copied, err = c.files.CopyFileTx(ctx, tx, cmd.SyncRootID, cmd.From, cmd.To, actor)
+		if err != nil {
+			return err
+		}
 		if err := batch.Add(CopyPayload{
 			UserID: cmd.UserID, RootID: root.ID, From: cmd.From, To: cmd.To,
 		}); err != nil {
@@ -151,15 +150,13 @@ func (c *Impl) copyDirectory(ctx context.Context, cmd CopyCmd, rootID uuid.UUID)
 	}
 
 	actor := resolveActor(cmd.ActorUserID, cmd.UserID)
-	dir, err := c.files.CopyDirectory(ctx, cmd.SyncRootID, cmd.From, cmd.To, actor)
-	if errors.Is(err, repository.ErrConflict) {
-		return CopyResult{}, repository.ErrConflict
-	}
-	if err != nil {
-		return CopyResult{}, err
-	}
-
-	err = c.withMutationTx(ctx, func(tx pgx.Tx, batch *outbox.Batch) error {
+	var dir *model.File
+	err = c.withRootTx(ctx, cmd.SyncRootID, func(tx pgx.Tx, batch *outbox.Batch) error {
+		var err error
+		dir, err = c.files.CopyDirectoryTx(ctx, tx, cmd.SyncRootID, cmd.From, cmd.To, actor)
+		if err != nil {
+			return err
+		}
 		if err := batch.Add(CopyPayload{
 			UserID: cmd.UserID, RootID: rootID, From: cmd.From, To: cmd.To,
 			Tree: true, Entries: entries,

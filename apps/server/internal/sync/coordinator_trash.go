@@ -64,9 +64,9 @@ func (c *Impl) RestoreFromTrash(ctx context.Context, cmd RestoreCmd) (RestoreRes
 	actor := resolveActor(cmd.ActorUserID, cmd.UserID)
 
 	var restored *model.File
-	err = c.withMutationTx(ctx, func(tx pgx.Tx, batch *outbox.Batch) error {
+	err = c.withRootTx(ctx, cmd.SyncRootID, func(tx pgx.Tx, batch *outbox.Batch) error {
 		var err error
-		restored, err = c.trash.RestoreFromTrash(ctx, cmd.FileID, actor)
+		restored, err = c.trash.RestoreFromTrashTx(ctx, tx, cmd.FileID, actor)
 		if err != nil {
 			return err
 		}
@@ -120,8 +120,8 @@ func (c *Impl) realRestoreConflict(ctx context.Context, cmd RestoreCmd, rootID u
 			UserID: cmd.UserID, RootID: rootID, FileID: trashed.ID, Bytes: trashed.Size,
 		},
 		// Restore the row, but onto the loser-path so the occupant stays.
-		ResolveFile: func(ctx context.Context) (*model.File, error) {
-			return c.trash.RestoreFromTrashAtPath(ctx, trashed.ID, conflictPath, actor)
+		ResolveFile: func(ctx context.Context, tx pgx.Tx) (*model.File, error) {
+			return c.trash.RestoreFromTrashAtPathTx(ctx, tx, trashed.ID, conflictPath, actor)
 		},
 	})
 	if err != nil {

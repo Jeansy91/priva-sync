@@ -109,7 +109,7 @@ func (s *Service) CreateStaging(userID uuid.UUID, rootID, targetPath string) (st
 	if err := ValidateUserPath(targetPath); err != nil {
 		return "", nil, err
 	}
-	staging := targetPath + ".staging-" + uuid.NewString()
+	staging := StagingPath(targetPath)
 	root, rel, err := s.open(userID, rootID, staging)
 	if err != nil {
 		return "", nil, err
@@ -300,6 +300,12 @@ func (s *Service) pruneEmptyTrashDirs(rootBase, startDir string) {
 }
 
 // MoveFile verschiebt eine Datei atomar innerhalb desselben Sync-Roots.
+//
+// The outbox may run a move again after it already happened. A missing source
+// with an existing target counts as done only where that proves it: the source
+// is a staging file, or the target a trash path -- both are unique to one move.
+// For any other pair the same picture can mean an earlier move is still queued,
+// so the error stands and the entry is retried.
 func (s *Service) MoveFile(userID uuid.UUID, rootID, fromPath, toPath string) error {
 	src, err := s.safePath(userID, rootID, fromPath)
 	if err != nil {
@@ -314,7 +320,15 @@ func (s *Service) MoveFile(userID uuid.UUID, rootID, fromPath, toPath string) er
 		return fmt.Errorf("creating destination directories: %w", err)
 	}
 
-	return os.Rename(src, dst)
+	err = os.Rename(src, dst)
+	if errors.Is(err, os.ErrNotExist) && (isStagingName(path.Base(fromPath)) || isTrashPath(toPath)) {
+		_, srcErr := os.Lstat(src)
+		_, dstErr := os.Lstat(dst)
+		if errors.Is(srcErr, os.ErrNotExist) && dstErr == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 // CopyFile dupliziert eine Datei innerhalb des Sync-Roots. Verwendet von
@@ -448,6 +462,17 @@ func copyRegularFile(src, dst string) error {
 		return fmt.Errorf("copying bytes: %w", err)
 	}
 	return nil
+}
+
+// HasFile reports whether a regular file of exactly size bytes sits at
+// filePath. Any doubt, a stat error included, is a no.
+func (s *Service) HasFile(userID uuid.UUID, rootID, filePath string, size int64) bool {
+	abs, err := s.safePath(userID, rootID, filePath)
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(abs)
+	return err == nil && info.Mode().IsRegular() && info.Size() == size
 }
 
 // FileSize returns the on-disk size of a file. No tracking entry required —
@@ -660,7 +685,7 @@ func (s *Service) PurgeStagingFor(userID uuid.UUID, rootID, targetPath string) (
 	}
 	// The target path is user-chosen and may contain glob metacharacters
 	// (* ? [), so the directory is read and names are compared literally:
-	// only "<basename>.staging-<uuid>" qualifies.
+	// only "<stem>.staging-<uuid>" qualifies.
 	dir, base := filepath.Split(absPath)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -670,7 +695,7 @@ func (s *Service) PurgeStagingFor(userID uuid.UUID, rootID, targetPath string) (
 		return 0, fmt.Errorf("listing staging files: %w", err)
 	}
 
-	prefix := base + stagingMarker
+	prefix := stagingStem(base) + stagingMarker
 	removed := 0
 	for _, e := range entries {
 		name := e.Name()

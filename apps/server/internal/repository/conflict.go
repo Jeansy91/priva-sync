@@ -26,8 +26,17 @@ func NewConflictRepository(db *pgxpool.Pool) *ConflictRepository {
 // CreateConflict records a conflict. loserMTime is the loser copy's own
 // modification time; nil when unknown.
 func (r *ConflictRepository) CreateConflict(ctx context.Context, fileID uuid.UUID, conflictPath string, clientID *uuid.UUID, loserMTime *time.Time) (*model.Conflict, error) {
+	return createConflict(ctx, r.db, fileID, conflictPath, clientID, loserMTime)
+}
+
+// CreateConflictTx is CreateConflict inside the caller's transaction.
+func (r *ConflictRepository) CreateConflictTx(ctx context.Context, tx pgx.Tx, fileID uuid.UUID, conflictPath string, clientID *uuid.UUID, loserMTime *time.Time) (*model.Conflict, error) {
+	return createConflict(ctx, tx, fileID, conflictPath, clientID, loserMTime)
+}
+
+func createConflict(ctx context.Context, q rowScanner, fileID uuid.UUID, conflictPath string, clientID *uuid.UUID, loserMTime *time.Time) (*model.Conflict, error) {
 	var c model.Conflict
-	err := r.db.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		INSERT INTO conflicts (file_id, conflict_path, client_id, loser_mtime)
 		VALUES ($1, $2, $3, $4)
 		RETURNING id, file_id, conflict_path, client_id, resolved, created_at, resolved_at

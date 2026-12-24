@@ -13,12 +13,40 @@ import (
 )
 
 func (r *FileRepository) Upsert(ctx context.Context, f *model.File) (*model.File, error) {
-	if err := ensureAncestors(ctx, r.db, f.SyncRootID, f.Path); err != nil {
+	return upsertFile(ctx, r.db, f)
+}
+
+// UpsertTx is Upsert inside the caller's transaction, ancestors included.
+func (r *FileRepository) UpsertTx(ctx context.Context, tx pgx.Tx, f *model.File) (*model.File, error) {
+	return upsertFile(ctx, tx, f)
+}
+
+// FindByPathForUpdateTx returns the live row at path and locks it until tx
+// ends, so a version check made on it still holds when the row is written.
+// ErrNotFound when no live row sits there.
+func (r *FileRepository) FindByPathForUpdateTx(ctx context.Context, tx pgx.Tx, syncRootID uuid.UUID, path string) (*model.File, error) {
+	var f model.File
+	err := scanFile(tx.QueryRow(ctx, `
+		SELECT `+fileColumns+`
+		FROM files WHERE sync_root_id = $1 AND path = $2 AND is_deleted = FALSE
+		FOR NO KEY UPDATE
+	`, syncRootID, path), &f)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+func upsertFile(ctx context.Context, q querier, f *model.File) (*model.File, error) {
+	if err := ensureAncestors(ctx, q, f.SyncRootID, f.Path); err != nil {
 		return nil, fmt.Errorf("materialising directories above %s: %w", f.Path, err)
 	}
 
 	var out model.File
-	err := scanFile(r.db.QueryRow(ctx, `
+	err := scanFile(q.QueryRow(ctx, `
 		INSERT INTO files (user_id, sync_root_id, path, size, mtime, content_hash, is_deleted, is_dir, last_modifier_user_id, block_hashes)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		ON CONFLICT (sync_root_id, path) WHERE is_deleted = FALSE DO UPDATE SET
@@ -46,12 +74,28 @@ func (r *FileRepository) Upsert(ctx context.Context, f *model.File) (*model.File
 // can be synced between clients. Returns ErrConflict if the same path
 // is already occupied by a file.
 func (r *FileRepository) CreateDirectory(ctx context.Context, userID, syncRootID uuid.UUID, dirPath string, mtime time.Time) (*model.File, error) {
-	if err := ensureAncestors(ctx, r.db, syncRootID, dirPath); err != nil {
+	var out *model.File
+	err := inTx(ctx, r.db, func(tx pgx.Tx) error {
+		if err := LockSyncRootTx(ctx, tx, syncRootID); err != nil {
+			return err
+		}
+		var err error
+		out, err = createDirectory(ctx, tx, userID, syncRootID, dirPath, mtime)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func createDirectory(ctx context.Context, q querier, userID, syncRootID uuid.UUID, dirPath string, mtime time.Time) (*model.File, error) {
+	if err := ensureAncestors(ctx, q, syncRootID, dirPath); err != nil {
 		return nil, fmt.Errorf("materialising directories above %s: %w", dirPath, err)
 	}
 
 	var out model.File
-	err := scanFile(r.db.QueryRow(ctx, `
+	err := scanFile(q.QueryRow(ctx, `
 		INSERT INTO files (user_id, sync_root_id, path, size, mtime, content_hash, is_deleted, is_dir)
 		VALUES ($1, $2, $3, 0, $4, NULL, FALSE, TRUE)
 		ON CONFLICT (sync_root_id, path) WHERE is_deleted = FALSE DO UPDATE SET
@@ -116,28 +160,6 @@ func CreateDirectoryWithStorage(
 	return dir, mkdirErr, nil
 }
 
-// UpsertWithVersionCheck upserts a file record, but first checks that the
-// caller's known server_version matches the current value (optimistic lock).
-// If there is a version mismatch, it returns (existingFile, true, nil) so
-// the handler can return a 409 with the current server state.
-// Pass clientVersion = -1 to skip the version check (e.g. brand-new file).
-func (r *FileRepository) UpsertWithVersionCheck(
-	ctx context.Context,
-	f *model.File,
-	clientVersion int64,
-) (*model.File, bool, error) {
-	if clientVersion >= 0 {
-		existing, err := r.FindByPath(ctx, f.SyncRootID, f.Path)
-		if err == nil && !existing.IsDeleted {
-			if existing.ServerVersion != clientVersion {
-				return existing, true, nil // conflict
-			}
-		}
-	}
-	result, err := r.Upsert(ctx, f)
-	return result, false, err
-}
-
 // MoveFileWithVersionCheck moves a file with an optimistic version check
 // (move-move conflict detection). Pass clientVersion = -1 to skip the check.
 //
@@ -197,17 +219,26 @@ func (r *FileRepository) MoveFileWithVersionCheck(
 // ErrConflict is returned when toPath already holds a live entry; ErrNotFound
 // when neither the directory row nor any descendant exists.
 func (r *FileRepository) MoveDirectory(ctx context.Context, syncRootID uuid.UUID, fromPath, toPath string, actor uuid.UUID) (*model.File, error) {
-	// Destination must be free — a live row at toPath (file or dir) blocks.
-	existing, err := r.FindByPath(ctx, syncRootID, toPath)
-	if err == nil && !existing.IsDeleted {
-		return nil, ErrConflict
-	}
-
-	tx, err := r.db.Begin(ctx)
+	var out *model.File
+	err := inTx(ctx, r.db, func(tx pgx.Tx) error {
+		var err error
+		out, err = r.MoveDirectoryTx(ctx, tx, syncRootID, fromPath, toPath, actor)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback(ctx)
+	return out, nil
+}
+
+// MoveDirectoryTx is MoveDirectory inside the caller's transaction.
+func (r *FileRepository) MoveDirectoryTx(ctx context.Context, tx pgx.Tx, syncRootID uuid.UUID, fromPath, toPath string, actor uuid.UUID) (*model.File, error) {
+	// Destination must be free — a live row at toPath (file or dir) blocks.
+	if occupied, err := liveRowExists(ctx, tx, syncRootID, toPath); err != nil {
+		return nil, err
+	} else if occupied {
+		return nil, ErrConflict
+	}
 
 	if err := ensureAncestors(ctx, tx, syncRootID, toPath); err != nil {
 		return nil, fmt.Errorf("materialising directories above %s: %w", toPath, err)
@@ -266,10 +297,6 @@ func (r *FileRepository) MoveDirectory(ctx context.Context, syncRootID uuid.UUID
 	} else if err != nil {
 		return nil, err
 	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
-	}
 	return &out, nil
 }
 
@@ -282,15 +309,31 @@ func (r *FileRepository) MoveDirectory(ctx context.Context, syncRootID uuid.UUID
 // ErrNotFound is returned when no live row sits at fromPath; ErrConflict when
 // toPath is already occupied by a live row.
 func (r *FileRepository) CopyFile(ctx context.Context, syncRootID uuid.UUID, fromPath, toPath string, actor uuid.UUID) (*model.File, error) {
-	if existing, err := r.FindByPath(ctx, syncRootID, toPath); err == nil && !existing.IsDeleted {
+	var out *model.File
+	err := inTx(ctx, r.db, func(tx pgx.Tx) error {
+		var err error
+		out, err = r.CopyFileTx(ctx, tx, syncRootID, fromPath, toPath, actor)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// CopyFileTx is CopyFile inside the caller's transaction.
+func (r *FileRepository) CopyFileTx(ctx context.Context, tx pgx.Tx, syncRootID uuid.UUID, fromPath, toPath string, actor uuid.UUID) (*model.File, error) {
+	if occupied, err := liveRowExists(ctx, tx, syncRootID, toPath); err != nil {
+		return nil, err
+	} else if occupied {
 		return nil, ErrConflict
 	}
-	if err := ensureAncestors(ctx, r.db, syncRootID, toPath); err != nil {
+	if err := ensureAncestors(ctx, tx, syncRootID, toPath); err != nil {
 		return nil, fmt.Errorf("materialising directories above %s: %w", toPath, err)
 	}
 
 	var out model.File
-	err := scanFile(r.db.QueryRow(ctx, `
+	err := scanFile(tx.QueryRow(ctx, `
 		INSERT INTO files (user_id, sync_root_id, path, size, mtime, content_hash,
 		                   is_deleted, is_dir, last_modifier_user_id, block_hashes)
 		SELECT user_id, sync_root_id, $3, size, mtime, content_hash,
@@ -322,16 +365,32 @@ func (r *FileRepository) CopyFile(ctx context.Context, syncRootID uuid.UUID, fro
 // ErrConflict is returned when toPath already holds a live entry; ErrNotFound
 // when neither the directory row nor any descendant exists.
 func (r *FileRepository) CopyDirectory(ctx context.Context, syncRootID uuid.UUID, fromPath, toPath string, actor uuid.UUID) (*model.File, error) {
-	if existing, err := r.FindByPath(ctx, syncRootID, toPath); err == nil && !existing.IsDeleted {
+	var out *model.File
+	err := inTx(ctx, r.db, func(tx pgx.Tx) error {
+		var err error
+		out, err = r.CopyDirectoryTx(ctx, tx, syncRootID, fromPath, toPath, actor)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// CopyDirectoryTx is CopyDirectory inside the caller's transaction.
+func (r *FileRepository) CopyDirectoryTx(ctx context.Context, tx pgx.Tx, syncRootID uuid.UUID, fromPath, toPath string, actor uuid.UUID) (*model.File, error) {
+	if occupied, err := liveRowExists(ctx, tx, syncRootID, toPath); err != nil {
+		return nil, err
+	} else if occupied {
 		return nil, ErrConflict
 	}
 
-	if err := ensureAncestors(ctx, r.db, syncRootID, toPath); err != nil {
+	if err := ensureAncestors(ctx, tx, syncRootID, toPath); err != nil {
 		return nil, fmt.Errorf("materialising directories above %s: %w", toPath, err)
 	}
 
 	_, lo, hi := subtreeRange(fromPath)
-	tag, err := r.db.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
 		INSERT INTO files (user_id, sync_root_id, path, size, mtime, content_hash,
 		                   is_deleted, is_dir, last_modifier_user_id, block_hashes)
 		SELECT user_id, sync_root_id,
@@ -355,14 +414,18 @@ func (r *FileRepository) CopyDirectory(ctx context.Context, syncRootID uuid.UUID
 
 	// Like MoveDirectory: an implicit source directory (no own row) leaves
 	// nothing at toPath after the copy — synthesise a dir row to announce.
-	out, err := r.FindByPath(ctx, syncRootID, toPath)
-	if errors.Is(err, ErrNotFound) {
+	var out model.File
+	err = scanFile(tx.QueryRow(ctx, `
+		SELECT `+fileColumns+`
+		FROM files WHERE sync_root_id = $1 AND path = $2 AND is_deleted = FALSE
+	`, syncRootID, toPath), &out)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return &model.File{SyncRootID: syncRootID, Path: toPath, IsDir: true}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return out, nil
+	return &out, nil
 }
 
 // SubtreeEntries lists the live rows below dirPath (not dirPath itself) as
@@ -408,26 +471,35 @@ func (r *FileRepository) SubtreeEntries(ctx context.Context, syncRootID uuid.UUI
 // path-keyed desktop pull removes the old copy instead of keeping it next to
 // the renamed file. Tombstone + rewrite are one statement.
 func (r *FileRepository) MoveFile(ctx context.Context, syncRootID uuid.UUID, fromPath, toPath string, actor uuid.UUID) (*model.File, error) {
-	// Check whether the destination path already exists (and is not deleted).
-	existing, err := r.FindByPath(ctx, syncRootID, toPath)
-	if err == nil && !existing.IsDeleted {
-		return nil, ErrConflict
-	}
-
 	// One transaction for the row and for the shares anchored at its path, so a
 	// shared file or folder never stays behind at the old name.
-	tx, err := r.db.Begin(ctx)
+	var out *model.File
+	err := inTx(ctx, r.db, func(tx pgx.Tx) error {
+		var err error
+		out, err = r.MoveFileTx(ctx, tx, syncRootID, fromPath, toPath, actor)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback(ctx)
+	return out, nil
+}
+
+// MoveFileTx is MoveFile inside the caller's transaction.
+func (r *FileRepository) MoveFileTx(ctx context.Context, tx pgx.Tx, syncRootID uuid.UUID, fromPath, toPath string, actor uuid.UUID) (*model.File, error) {
+	// Check whether the destination path already exists (and is not deleted).
+	if occupied, err := liveRowExists(ctx, tx, syncRootID, toPath); err != nil {
+		return nil, err
+	} else if occupied {
+		return nil, ErrConflict
+	}
 
 	if err := ensureAncestors(ctx, tx, syncRootID, toPath); err != nil {
 		return nil, fmt.Errorf("materialising directories above %s: %w", toPath, err)
 	}
 
 	var out model.File
-	err = scanFile(tx.QueryRow(ctx, `
+	err := scanFile(tx.QueryRow(ctx, `
 		WITH tombstone AS (
 			INSERT INTO files (user_id, sync_root_id, path, size, mtime, content_hash,
 			                   is_deleted, is_dir, updated_at, deleted_at, last_modifier_user_id)
@@ -456,8 +528,14 @@ func (r *FileRepository) MoveFile(ctx context.Context, syncRootID uuid.UUID, fro
 	if err := RewriteSharePathsTx(ctx, tx, syncRootID, fromPath, toPath); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
-	}
 	return &out, nil
+}
+
+func liveRowExists(ctx context.Context, q rowScanner, syncRootID uuid.UUID, path string) (bool, error) {
+	var exists bool
+	err := q.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM files WHERE sync_root_id = $1 AND path = $2 AND is_deleted = FALSE)`,
+		syncRootID, path,
+	).Scan(&exists)
+	return exists, err
 }

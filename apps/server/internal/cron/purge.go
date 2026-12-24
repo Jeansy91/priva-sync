@@ -100,11 +100,13 @@ func (p *Purger) purgeOne(ctx context.Context, f model.File) error {
 	evt := bus.FilePurgedByCron{
 		UserID: f.UserID, RootID: f.SyncRootID, FileID: f.ID, Bytes: f.Size,
 	}
-	if err := p.bus.PublishCritical(ctx, tx, evt); err != nil {
-		return fmt.Errorf("publish: %w", err)
-	}
+	// Row first, counters second: the same lock order as every coordinator
+	// mutation, which holds its files row while it books the user's quota.
 	if err := p.trash.PurgeTrashRecordTx(ctx, tx, f.ID); err != nil {
 		return fmt.Errorf("delete record: %w", err)
+	}
+	if err := p.bus.PublishCritical(ctx, tx, evt); err != nil {
+		return fmt.Errorf("publish: %w", err)
 	}
 	return tx.Commit(ctx)
 }

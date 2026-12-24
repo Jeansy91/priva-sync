@@ -13,6 +13,7 @@ import (
 
 	"privasync/server/internal/audit"
 	"privasync/server/internal/officedoc"
+	"privasync/server/internal/storage"
 	syncpkg "privasync/server/internal/sync"
 )
 
@@ -144,7 +145,7 @@ func (h *FileHandler) saveOfficeCallback(r *http.Request, claims officedoc.Callb
 	}
 
 	rootStr := rootID.String()
-	stagingPath := claims.Path + ".staging-" + uuid.NewString()
+	stagingPath := storage.StagingPath(claims.Path)
 	// +1 so a body exactly at the limit is distinguishable from one that
 	// exceeds it, mirroring http.MaxBytesReader's own convention.
 	limited := io.LimitReader(resp.Body, h.maxUploadBytes+1)
