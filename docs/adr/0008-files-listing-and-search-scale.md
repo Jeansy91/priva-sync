@@ -16,7 +16,7 @@ Bisheriger Stand:
   jeden Ordner und hält das vollständige Ergebnis in `allFiles` —
   `buildEntries` aggregiert daraus die aktuell sichtbare Ebene.
 - Die Suche filtert clientseitig über `allFiles` (siehe
-  [`searchEntries.ts`](../../apps/web/src/pages/files/searchEntries.ts)).
+  [`searchEntries.ts`](../../apps/web/src/pages/files/list/searchEntries.ts)).
 
 Für kleine Roots funktioniert das. Bei einem Root mit Millionen Einträgen
 kollabiert das Modell: Der erste Klick auf den Root-Knoten zieht potenziell

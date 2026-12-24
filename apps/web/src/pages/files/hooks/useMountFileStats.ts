@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { SharedMount } from '@privasync/api-client'
 import { apiClient } from '../../../store/auth'
-import type { MountFileStats } from '../rootSections'
+import type { MountFileStats } from '../list/rootSections'
 
 // Lazily loads file metadata (id, size, mtime, …) for every file-mount in
 // the root list and caches it by mount id. The mount list endpoint carries

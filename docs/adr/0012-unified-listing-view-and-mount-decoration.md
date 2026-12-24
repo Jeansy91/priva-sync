@@ -7,9 +7,9 @@
 
 Die Web-Files-Oberfläche pflegt derzeit drei nahezu redundante View-Komponenten:
 
-- [`FilesTableView`](../../apps/web/src/pages/files/FilesTableView.tsx) — flacher Listing innerhalb eines Sync-Roots.
-- [`FilesGridView`](../../apps/web/src/pages/files/FilesGridView.tsx) — Grid-Variante davon.
-- [`FilesGlobalSearchResults`](../../apps/web/src/pages/files/FilesGlobalSearchResults.tsx) — gruppierte Tabelle pro Treffer-Root.
+- [`FilesTableView`](../../apps/web/src/pages/files/list/FilesTableView.tsx) — flacher Listing innerhalb eines Sync-Roots.
+- [`FilesGridView`](../../apps/web/src/pages/files/list/FilesGridView.tsx) — Grid-Variante davon.
+- [`FilesGlobalSearchResults`](../../apps/web/src/pages/files/list/FilesGlobalSearchResults.tsx) — gruppierte Tabelle pro Treffer-Root.
 - [`FilesRootSectionsView`](../../apps/web/src/pages/files/FilesRootSectionsView.tsx) — gruppierte Tabelle für die Root-Liste („Eigene" + „Mit mir geteilt").
 
 Hinzu kommt im Datenmodell ein dritter Eintrags-Kind: `DetailSelection.kind: 'file' | 'dir' | 'mount'`. Ein Shared Mount ist damit ein eigener Typ neben Datei und Verzeichnis — obwohl er sich, sobald man ihn betritt, exakt wie ein Sync-Root verhält und ein Datei-Mount sich exakt wie eine Datei verhält. ADR-0010 hatte die Empfänger-Sicht skizziert, das UI-Modell aber nicht ausformuliert.

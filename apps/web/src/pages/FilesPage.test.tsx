@@ -462,7 +462,7 @@ describe('FilesPage — Upload Split-Button', () => {
     expect(uploadedPath).toBe('/docs/sub/foo.txt')
   })
 
-  // Rekursiver D&D-Walk wird als Unit in pages/files/uploadDrop.test.ts geprüft —
+  // Rekursiver D&D-Walk wird als Unit in pages/files/upload/uploadDrop.test.ts geprüft —
   // der React-onDrop-Pfad selbst lässt sich mit jsdom-Synthetic-Events nicht
   // zuverlässig befüllen (dataTransfer.items wird nicht durchgereicht).
 })
