@@ -5,6 +5,7 @@
 //! [`crate::tray_menu`] so they stay testable without a running app; this
 //! module owns everything that needs a Tauri handle.
 
+use crate::db::SyncStatus;
 use std::sync::{Arc, Mutex};
 use tauri::{
     image::Image,
@@ -93,7 +94,7 @@ fn signature(lang: &str, roots: &[SyncRootEntry], update_version: Option<&str>) 
 /// Returns `(status_label, conflicts_label, conflict_count)`.
 fn labels(db: &LocalDb, lang: &str) -> (String, String, usize) {
     let pending = db.list_pending_all().unwrap_or_default();
-    let conflict_count = pending.iter().filter(|f| f.sync_status == "conflict").count();
+    let conflict_count = pending.iter().filter(|f| f.sync_status == SyncStatus::Conflict).count();
     let pending_count  = pending.len() - conflict_count;
 
     let status_label = if conflict_count > 0 {
@@ -269,14 +270,14 @@ mod tests {
         let db = LocalDb::open(":memory:").unwrap();
         db.upsert_sync_root("r1", "R", "/r", "srv", "eager", false, ROOT_KIND_OWNED).unwrap();
         for (path, status) in [("/a", "pending"), ("/b", "pending_delete"), ("/c", "synced"), ("/d", "pending_failed")] {
-            db.upsert_file("r1", path, 1, 1, b"h", status, None).unwrap();
+            db.upsert_file("r1", path, 1, 1, b"h", crate::db::SyncStatus::from(status), None).unwrap();
         }
         let (status, conflicts, count) = labels(&db, "en");
         assert_eq!(status, rust_i18n::t!("tray.status.syncing", locale = "en", count = 2));
         assert_eq!(conflicts, rust_i18n::t!("tray.conflicts.none", locale = "en"));
         assert_eq!(count, 0);
 
-        db.upsert_file("r1", "/e", 1, 1, b"h", "conflict", None).unwrap();
+        db.upsert_file("r1", "/e", 1, 1, b"h", SyncStatus::Conflict, None).unwrap();
         let (status, conflicts, count) = labels(&db, "en");
         assert_eq!(status, rust_i18n::t!("tray.status.conflicts", locale = "en", count = 1));
         assert_eq!(conflicts, rust_i18n::t!("tray.conflicts.show", locale = "en", count = 1));

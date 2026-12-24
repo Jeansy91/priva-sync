@@ -3,6 +3,7 @@
 //! placeholder, so Explorer's status column has something to show for files
 //! synced in an earlier session. Runs as its own task (ADR-0070).
 
+use crate::db::SyncStatus;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
@@ -313,7 +314,7 @@ struct OpenDir {
     entries: std::fs::ReadDir,
     /// Sync status of the tracked files directly inside it — one directory's
     /// worth of rows, never the whole root's.
-    tracked: std::collections::HashMap<String, String>,
+    tracked: std::collections::HashMap<String, SyncStatus>,
 }
 
 /// One blocking chunk of the placeholder pass: takes work off `stack` and
@@ -381,7 +382,7 @@ fn convert_chunk(
 
             touched += 1;
             stats.files_processed += 1;
-            match cloud_files::convert_to_placeholder(&path, &rel, status == "synced") {
+            match cloud_files::convert_to_placeholder(&path, &rel, *status == SyncStatus::Synced) {
                 ConvertOutcome::Succeeded          => stats.files_succeeded += 1,
                 ConvertOutcome::AlreadyPlaceholder => stats.files_already += 1,
                 ConvertOutcome::NotUnderSyncRoot   => stats.files_not_under_root += 1,
@@ -471,6 +472,7 @@ fn open_directory(
 mod tests {
     // ── PlaceholderPasses ────────────────────────────────────────────────────
 
+    use crate::db::SyncStatus;
     use super::{PassOutcome, PlaceholderPasses, PLACEHOLDER_MAX_ATTEMPTS};
 
     #[test]
@@ -560,7 +562,7 @@ mod tests {
         let db   = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
         let root = sync_root("root-1", &base);
         for path in ["/a.txt", "/docs/b.txt", "/docs/deep/c.txt"] {
-            db.upsert_file(&root.id, path, 1, 1, b"h", "synced", None).unwrap();
+            db.upsert_file(&root.id, path, 1, 1, b"h", SyncStatus::Synced, None).unwrap();
         }
 
         let (stats, _) = drain(&db, &root, &base);
@@ -586,7 +588,7 @@ mod tests {
         for i in 0..total {
             let name = format!("f{i}.bin");
             std::fs::write(base.join(&name), b"x").unwrap();
-            db.upsert_file(&root.id, &format!("/{name}"), 1, 1, b"h", "synced", None).unwrap();
+            db.upsert_file(&root.id, &format!("/{name}"), 1, 1, b"h", SyncStatus::Synced, None).unwrap();
         }
 
         let mut stack = vec![Pending::Dir(base.clone())];

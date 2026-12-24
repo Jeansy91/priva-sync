@@ -6,6 +6,7 @@
 //! single-shot PUT, chunked uploads, deletes, and the upload-side `with_retry`
 //! invocations. Read-only and paused roots are short-circuited at the top.
 
+use crate::db::SyncStatus;
 use anyhow::Result;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -110,7 +111,7 @@ impl SyncEngine {
 
             let local_path = Path::new(&root.local_path).join(file.path.trim_start_matches('/'));
 
-            if file.sync_status == "pending_delete" {
+            if file.sync_status == SyncStatus::PendingDelete {
                 to_upload.push(file.clone());
                 continue;
             }
@@ -453,7 +454,7 @@ impl SyncEngine {
                 // did: the file may have vanished since. `Unreadable` stays out
                 // of the delete branch on purpose — it falls through to Upload,
                 // where opening the file fails and records a retryable failure.
-                let is_delete = file.sync_status == "pending_delete"
+                let is_delete = file.sync_status == SyncStatus::PendingDelete
                     || matches!(probe_local(&local_path), LocalPresence::Gone);
                 let action    = if is_delete { "delete" } else { "upload" };
 

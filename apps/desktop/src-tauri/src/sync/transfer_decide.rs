@@ -15,6 +15,7 @@
 //! here). [`is_blocked_by_remote_quota`] is the one piece of outcome
 //! classification that does belong here — see its own docs.
 
+use crate::db::SyncStatus;
 use super::CHUNKED_UPLOAD_THRESHOLD;
 use super::retry::is_remote_quota_error;
 
@@ -72,8 +73,11 @@ pub(crate) fn mtime_secs(meta: &std::fs::Metadata) -> i64 {
 /// `pending_delete` and `conflict` are deliberately absent: both describe
 /// something other than "send the bytes on disk", and a write event on such a
 /// path has to go through full staging rather than quietly refreshing the row.
-pub(crate) fn is_staged_for_upload(status: &str) -> bool {
-    matches!(status, "pending" | "pending_failed" | "blocked_remote_quota" | "in_use")
+pub(crate) fn is_staged_for_upload(status: &SyncStatus) -> bool {
+    matches!(
+        status,
+        SyncStatus::Pending | SyncStatus::PendingFailed | SyncStatus::BlockedRemoteQuota | SyncStatus::InUse
+    )
 }
 
 /// Whether a staged file has stopped changing since staging recorded it.
@@ -247,17 +251,17 @@ mod tests {
     /// compares against — it would never upload again.
     #[test]
     fn every_retryable_upload_state_counts_as_staged() {
-        assert!(is_staged_for_upload("pending"));
-        assert!(is_staged_for_upload("pending_failed"));
-        assert!(is_staged_for_upload("blocked_remote_quota"));
-        assert!(is_staged_for_upload("in_use"));
+        assert!(is_staged_for_upload(&SyncStatus::Pending));
+        assert!(is_staged_for_upload(&SyncStatus::PendingFailed));
+        assert!(is_staged_for_upload(&SyncStatus::BlockedRemoteQuota));
+        assert!(is_staged_for_upload(&SyncStatus::InUse));
     }
 
     #[test]
     fn delete_conflict_and_synced_are_not_staged_uploads() {
-        assert!(!is_staged_for_upload("pending_delete"));
-        assert!(!is_staged_for_upload("conflict"));
-        assert!(!is_staged_for_upload("synced"));
+        assert!(!is_staged_for_upload(&SyncStatus::PendingDelete));
+        assert!(!is_staged_for_upload(&SyncStatus::Conflict));
+        assert!(!is_staged_for_upload(&SyncStatus::Synced));
     }
 
     #[test]

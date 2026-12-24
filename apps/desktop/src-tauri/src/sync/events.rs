@@ -4,6 +4,7 @@
 //! root. Methods here translate those into rows in `local_files` with the
 //! appropriate `sync_status`, so the next sync cycle picks them up.
 
+use crate::db::SyncStatus;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 use anyhow::Result;
@@ -221,7 +222,7 @@ impl SyncEngine {
         if should_mark_disappeared(&self.db, &root.id, &rel) {
             self.db.mark_disappeared(&root.id, &rel)?;
         } else {
-            self.db.upsert_file(&root.id, &rel, 0, 0, &[], "pending_delete", None)?;
+            self.db.upsert_file(&root.id, &rel, 0, 0, &[], SyncStatus::PendingDelete, None)?;
         }
         Ok(Some(rel))
     }
@@ -287,7 +288,7 @@ pub(super) fn stage_upload(db: &LocalDb, root: &SyncRootEntry, path: &Path) -> R
     // every watcher event paid a full read of the file even when the
     // answer was "nothing to do".
     if let Ok(Some(known)) = db.get_file(&root.id, &rel) {
-        if known.sync_status == "synced" && known.size == size && known.mtime == mtime {
+        if known.sync_status == SyncStatus::Synced && known.size == size && known.mtime == mtime {
             return Ok(None);
         }
         // Already staged and the file has moved on since — it is still being
@@ -318,7 +319,7 @@ pub(super) fn stage_upload(db: &LocalDb, root: &SyncRootEntry, path: &Path) -> R
         // the same second as staging is not seen here; it only loses the lane
         // boost, because the upload pre-pass in `process_uploads` re-hashes
         // before sending.
-        if known.sync_status == "pending"
+        if known.sync_status == SyncStatus::Pending
             && upload_is_settled(known.size, known.mtime, size, mtime)
         {
             return Ok(None);
@@ -336,7 +337,7 @@ pub(super) fn stage_upload(db: &LocalDb, root: &SyncRootEntry, path: &Path) -> R
         }
     }
 
-    db.upsert_file(&root.id, &rel, size, mtime, &hash, "pending", None)?;
+    db.upsert_file(&root.id, &rel, size, mtime, &hash, SyncStatus::Pending, None)?;
     // Lazily fill the identity that later lets a disappeared row be
     // recognised as this file's move source (ADR-0063). Best-effort: a
     // filesystem that gives none just leaves today's behaviour in place.
@@ -382,11 +383,11 @@ pub(super) fn stage_dir_created(db: &LocalDb, root: &SyncRootEntry, path: &Path)
     // Those uploads are also what made a pure download cycle's toast read
     // "hochgeladen".
     if let Ok(Some(known)) = db.get_file(&root.id, &rel) {
-        if known.is_dir && matches!(known.sync_status.as_str(), "synced" | "pending") {
+        if known.is_dir && matches!(known.sync_status, SyncStatus::Synced | SyncStatus::Pending) {
             return Ok(None);
         }
     }
-    db.upsert_dir(&root.id, &rel, "pending")?;
+    db.upsert_dir(&root.id, &rel, SyncStatus::Pending)?;
     // Lazily fill the identity that later lets a disappeared directory row
     // be recognised as this folder's move source (ADR-0063).
     if let Ok(identity) = crate::identity::read(path) {
@@ -463,7 +464,7 @@ mod tests {
 
         let rec = db.get_file(&root.id, "/empty-sub").unwrap().expect("db row");
         assert!(rec.is_dir, "row must be marked is_dir");
-        assert_eq!(rec.sync_status, "pending");
+        assert_eq!(rec.sync_status, SyncStatus::Pending);
     }
 
     /// A directory that already has content by the time we look must NOT get
@@ -508,12 +509,12 @@ mod tests {
 
         let dir = tmp.path().join("from-server");
         std::fs::create_dir_all(&dir).unwrap();
-        db.upsert_dir(&root.id, "/from-server", "synced").unwrap();
+        db.upsert_dir(&root.id, "/from-server", SyncStatus::Synced).unwrap();
 
         stage_dir_created(&db, &root, &dir).expect("stage_dir_created ok");
 
         let rec = db.get_file(&root.id, "/from-server").unwrap().expect("db row");
-        assert_eq!(rec.sync_status, "synced",
+        assert_eq!(rec.sync_status, SyncStatus::Synced,
             "a directory already known as synced must not be re-staged for upload");
     }
 
@@ -531,12 +532,12 @@ mod tests {
 
         let dir = tmp.path().join("queued");
         std::fs::create_dir_all(&dir).unwrap();
-        db.upsert_dir(&root.id, "/queued", "pending").unwrap();
+        db.upsert_dir(&root.id, "/queued", SyncStatus::Pending).unwrap();
 
         stage_dir_created(&db, &root, &dir).expect("stage_dir_created ok");
 
         let rec = db.get_file(&root.id, "/queued").unwrap().expect("db row");
-        assert_eq!(rec.sync_status, "pending");
+        assert_eq!(rec.sync_status, SyncStatus::Pending);
         assert!(rec.is_dir);
     }
 
@@ -606,14 +607,14 @@ mod tests {
 
         db.upsert_file(
             &root.id, "/a.txt", meta.len() as i64, mtime,
-            b"not-the-real-hash", "synced", Some(b"not-the-real-hash"),
+            b"not-the-real-hash", SyncStatus::Synced, Some(b"not-the-real-hash"),
         ).unwrap();
 
         stage_upload(&db, &root, &file).expect("stage_upload ok");
 
         assert_eq!(
             db.get_file(&root.id, "/a.txt").unwrap().unwrap().sync_status,
-            "synced",
+            SyncStatus::Synced,
             "the size/mtime fast-path must short-circuit before the hash",
         );
     }
@@ -633,12 +634,12 @@ mod tests {
 
         let file = tmp.path().join("b.txt");
         std::fs::write(&file, b"much longer content than before").unwrap();
-        db.upsert_file(&root.id, "/b.txt", 3, 0, b"old", "synced", Some(b"old")).unwrap();
+        db.upsert_file(&root.id, "/b.txt", 3, 0, b"old", SyncStatus::Synced, Some(b"old")).unwrap();
 
         stage_upload(&db, &root, &file).expect("stage_upload ok");
 
         let rec = db.get_file(&root.id, "/b.txt").unwrap().unwrap();
-        assert_eq!(rec.sync_status, "pending");
+        assert_eq!(rec.sync_status, SyncStatus::Pending);
         assert_eq!(rec.size, "much longer content than before".len() as i64);
     }
 
@@ -658,13 +659,13 @@ mod tests {
         let file = tmp.path().join("c.txt");
         std::fs::write(&file, b"server content").unwrap();
         let server_hash = super::super::hash_file(&file).unwrap();
-        db.upsert_file(&root.id, "/c.txt", 1, 1, &server_hash, "synced", Some(&server_hash)).unwrap();
+        db.upsert_file(&root.id, "/c.txt", 1, 1, &server_hash, SyncStatus::Synced, Some(&server_hash)).unwrap();
 
         stage_upload(&db, &root, &file).expect("stage_upload ok");
 
         assert_eq!(
             db.get_file(&root.id, "/c.txt").unwrap().unwrap().sync_status,
-            "synced",
+            SyncStatus::Synced,
             "matching the server hash must not queue an upload",
         );
     }
@@ -708,14 +709,14 @@ mod tests {
         stage_upload(&db, &root, &file).expect("stage_upload ok");
 
         let staged = db.get_file(&root.id, "/big.bin").unwrap().expect("db row");
-        assert_eq!(staged.sync_status, "pending");
+        assert_eq!(staged.sync_status, SyncStatus::Pending);
         let staged_hash = staged.content_hash.clone();
 
         std::fs::write(&file, b"partial-plus-a-lot-more").unwrap();
         stage_upload(&db, &root, &file).expect("stage_upload ok");
 
         let grown = db.get_file(&root.id, "/big.bin").unwrap().expect("db row");
-        assert_eq!(grown.sync_status, "pending");
+        assert_eq!(grown.sync_status, SyncStatus::Pending);
         assert_eq!(grown.size, 23, "size must track the file so the settle check can compare");
         assert_eq!(grown.content_hash, staged_hash,
             "the hash is deliberately left stale — the upload path re-hashes");
@@ -738,7 +739,7 @@ mod tests {
         stage_upload(&db, &root, &file).expect("stage_upload ok");
 
         let rec = db.get_file(&root.id, "/small.txt").unwrap().expect("db row");
-        assert_eq!(rec.sync_status, "pending");
+        assert_eq!(rec.sync_status, SyncStatus::Pending);
         assert_eq!(rec.content_hash, blake3::hash(b"done").as_bytes().to_vec());
     }
 

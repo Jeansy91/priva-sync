@@ -4,6 +4,7 @@
 //! no side effects and no async dependencies, which makes them trivially unit-
 //! testable. Race-guard logic against the watcher belongs here.
 
+use crate::db::SyncStatus;
 use crate::api::{PrefixMoveEvent, ServerFileEntry};
 use crate::db::{LocalDb, LocalFile, SyncRootEntry};
 use std::collections::{HashMap, HashSet};
@@ -206,7 +207,7 @@ pub(crate) fn should_attempt_server_move(
 ) -> bool {
     matches!(
         db.get_file(root_id, from_rel).ok().flatten(),
-        Some(f) if f.sync_status == "synced"
+        Some(f) if f.sync_status == SyncStatus::Synced
     )
 }
 
@@ -233,7 +234,7 @@ pub(crate) fn should_persist_upload_result(
 ) -> bool {
     !matches!(
         db.get_file(root_id, path).ok().flatten(),
-        Some(f) if f.sync_status == "pending_delete"
+        Some(f) if f.sync_status == SyncStatus::PendingDelete
     )
 }
 
@@ -399,7 +400,7 @@ mod tests {
         let tmp = temp_dir();
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
 
-        db.upsert_file("r1", "/old.txt", 3, 0, &[1, 2, 3], "synced", Some(&[1, 2, 3])).unwrap();
+        db.upsert_file("r1", "/old.txt", 3, 0, &[1, 2, 3], SyncStatus::Synced, Some(&[1, 2, 3])).unwrap();
         // No id yet → not listed.
         assert!(db.list_server_file_ids("r1").unwrap().is_empty());
 
@@ -459,7 +460,7 @@ mod tests {
             size,
             mtime:          0,
             content_hash:   hash.to_vec(),
-            sync_status:    status.to_string(),
+            sync_status:    SyncStatus::from(status),
             server_hash:    None,
             server_version: -1,
             attempt_count:  0,
@@ -535,16 +536,16 @@ mod tests {
 
         assert!(!should_attempt_server_move(&db, "root-x", "/missing.txt"));
 
-        db.upsert_file("root-x", "/copy.txt", 10, 0, &[1,2,3], "pending", None).unwrap();
+        db.upsert_file("root-x", "/copy.txt", 10, 0, &[1,2,3], SyncStatus::Pending, None).unwrap();
         assert!(!should_attempt_server_move(&db, "root-x", "/copy.txt"));
 
-        db.upsert_file("root-x", "/gone.txt", 0, 0, &[], "pending_delete", None).unwrap();
+        db.upsert_file("root-x", "/gone.txt", 0, 0, &[], SyncStatus::PendingDelete, None).unwrap();
         assert!(!should_attempt_server_move(&db, "root-x", "/gone.txt"));
 
-        db.upsert_file("root-x", "/conf.txt", 10, 0, &[1,2,3], "conflict", None).unwrap();
+        db.upsert_file("root-x", "/conf.txt", 10, 0, &[1,2,3], SyncStatus::Conflict, None).unwrap();
         assert!(!should_attempt_server_move(&db, "root-x", "/conf.txt"));
 
-        db.upsert_file("root-x", "/ok.txt", 10, 0, &[1,2,3], "synced", Some(&[1,2,3])).unwrap();
+        db.upsert_file("root-x", "/ok.txt", 10, 0, &[1,2,3], SyncStatus::Synced, Some(&[1,2,3])).unwrap();
         assert!(should_attempt_server_move(&db, "root-x", "/ok.txt"));
     }
 
@@ -558,10 +559,10 @@ mod tests {
 
         assert!(!should_mark_disappeared(&db, "root-x", "/missing.txt"));
 
-        db.upsert_file("root-x", "/no-identity.txt", 10, 0, &[1, 2, 3], "synced", None).unwrap();
+        db.upsert_file("root-x", "/no-identity.txt", 10, 0, &[1, 2, 3], SyncStatus::Synced, None).unwrap();
         assert!(!should_mark_disappeared(&db, "root-x", "/no-identity.txt"));
 
-        db.upsert_file("root-x", "/known.txt", 10, 0, &[1, 2, 3], "synced", None).unwrap();
+        db.upsert_file("root-x", "/known.txt", 10, 0, &[1, 2, 3], SyncStatus::Synced, None).unwrap();
         db.set_file_identity("root-x", "/known.txt", b"vol1-id42").unwrap();
         assert!(should_mark_disappeared(&db, "root-x", "/known.txt"));
     }
@@ -619,13 +620,13 @@ mod tests {
 
         assert!(should_persist_upload_result(&db, "root-x", "/new.txt"));
 
-        db.upsert_file("root-x", "/pend.txt", 10, 0, &[1,2,3], "pending", None).unwrap();
+        db.upsert_file("root-x", "/pend.txt", 10, 0, &[1,2,3], SyncStatus::Pending, None).unwrap();
         assert!(should_persist_upload_result(&db, "root-x", "/pend.txt"));
 
-        db.upsert_file("root-x", "/dead.txt", 0, 0, &[], "pending_delete", None).unwrap();
+        db.upsert_file("root-x", "/dead.txt", 0, 0, &[], SyncStatus::PendingDelete, None).unwrap();
         assert!(!should_persist_upload_result(&db, "root-x", "/dead.txt"));
 
-        db.upsert_file("root-x", "/ok.txt", 10, 0, &[1,2,3], "synced", Some(&[1,2,3])).unwrap();
+        db.upsert_file("root-x", "/ok.txt", 10, 0, &[1,2,3], SyncStatus::Synced, Some(&[1,2,3])).unwrap();
         assert!(should_persist_upload_result(&db, "root-x", "/ok.txt"));
     }
 
@@ -637,13 +638,13 @@ mod tests {
     fn should_persist_upload_result_skips_a_retired_rename_source() {
         let tmp = temp_dir();
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
-        db.upsert_file("root-x", "/copy.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("root-x", "/copy.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
 
         db.mark_pending_delete("root-x", "/copy.txt").unwrap();
 
         let rec = db.get_file("root-x", "/copy.txt").unwrap()
             .expect("row must not be dropped while an upload may be in flight");
-        assert_eq!(rec.sync_status, "pending_delete");
+        assert_eq!(rec.sync_status, SyncStatus::PendingDelete);
         assert!(!should_persist_upload_result(&db, "root-x", "/copy.txt"));
     }
 
@@ -655,15 +656,15 @@ mod tests {
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
         let get = |p: &str| db.get_file("root-x", p).unwrap().unwrap();
 
-        db.upsert_file("root-x", "/never.txt", 1, 0, &[1], "pending_delete", None).unwrap();
+        db.upsert_file("root-x", "/never.txt", 1, 0, &[1], SyncStatus::PendingDelete, None).unwrap();
         assert!(!delete_reached_server(&get("/never.txt")), "never uploaded");
 
-        db.upsert_file("root-x", "/pulled.txt", 1, 0, &[1], "pending_delete", Some(&[1])).unwrap();
+        db.upsert_file("root-x", "/pulled.txt", 1, 0, &[1], SyncStatus::PendingDelete, Some(&[1])).unwrap();
         assert!(delete_reached_server(&get("/pulled.txt")), "server_hash set, version still -1");
 
-        db.upsert_file("root-x", "/edited.txt", 1, 0, &[1], "pending", None).unwrap();
+        db.upsert_file("root-x", "/edited.txt", 1, 0, &[1], SyncStatus::Pending, None).unwrap();
         db.set_synced_with_version("root-x", "/edited.txt", &[1], 4).unwrap();
-        db.upsert_file("root-x", "/edited.txt", 1, 0, &[2], "pending_delete", None).unwrap();
+        db.upsert_file("root-x", "/edited.txt", 1, 0, &[2], SyncStatus::PendingDelete, None).unwrap();
         assert!(delete_reached_server(&get("/edited.txt")), "version survives a re-stage");
     }
 }

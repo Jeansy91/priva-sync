@@ -15,6 +15,7 @@
 //! `SyncEngine`, which needs a real Tauri `AppHandle` this crate's tests have
 //! no way to construct.
 
+use crate::db::SyncStatus;
 use std::collections::HashSet;
 use tracing::{info, warn};
 
@@ -52,7 +53,7 @@ pub(super) async fn resolve_disappeared_for_root(
         if d.disappeared_seen {
             // Survived a full resolve pass with no partner -- a genuine
             // deletion, not a rename whose `To` just hasn't landed yet.
-            db.upsert_file(&root.id, &d.path, 0, 0, &[], "pending_delete", None)?;
+            db.upsert_file(&root.id, &d.path, 0, 0, &[], SyncStatus::PendingDelete, None)?;
         } else {
             db.mark_disappeared_missed(&root.id, &d.path)?;
         }
@@ -80,7 +81,7 @@ async fn apply_disappeared_move(db: &LocalDb, api: &AuthedApi, root: &SyncRootEn
         // scratch file onto the original), not a rename. A server move onto
         // an occupied path would spawn a conflict copy. Retire the source;
         // the staged target uploads as a regular overwrite.
-        let _ = db.upsert_file(&root.id, &m.from_rel, 0, 0, &[], "pending_delete", None);
+        let _ = db.upsert_file(&root.id, &m.from_rel, 0, 0, &[], SyncStatus::PendingDelete, None);
         return;
     }
 
@@ -136,14 +137,14 @@ mod tests {
     #[tokio::test]
     async fn a_synced_source_matched_to_a_staged_file_moves_server_side() {
         let db = test_db();
-        db.upsert_file("root-1", "/old.txt", 10, 100, b"content-hash", "synced", Some(b"content-hash")).unwrap();
+        db.upsert_file("root-1", "/old.txt", 10, 100, b"content-hash", SyncStatus::Synced, Some(b"content-hash")).unwrap();
         db.set_file_identity("root-1", "/old.txt", b"id-1").unwrap();
         // A prior successful upload records a server_version -- required for
         // should_attempt_server_move's sibling check on this path too.
         db.set_synced_with_version("root-1", "/old.txt", b"content-hash", 5).unwrap();
         db.mark_disappeared("root-1", "/old.txt").unwrap();
 
-        db.upsert_file("root-1", "/new.txt", 10, 100, b"content-hash", "pending", None).unwrap();
+        db.upsert_file("root-1", "/new.txt", 10, 100, b"content-hash", SyncStatus::Pending, None).unwrap();
         db.set_file_identity("root-1", "/new.txt", b"id-1").unwrap();
 
         let mut server = mockito::Server::new_async().await;
@@ -162,7 +163,7 @@ mod tests {
         mock.assert_async().await;
         assert!(db.get_file("root-1", "/old.txt").unwrap().is_none(), "the old row must be gone, collapsed into the new path");
         let moved = db.get_file("root-1", "/new.txt").unwrap().expect("row must exist at the new path");
-        assert_eq!(moved.sync_status, "synced");
+        assert_eq!(moved.sync_status, SyncStatus::Synced);
         assert_eq!(moved.server_hash, Some(b"content-hash".to_vec()));
     }
 
@@ -173,13 +174,13 @@ mod tests {
     #[tokio::test]
     async fn a_never_synced_source_is_dropped_locally_without_a_server_call() {
         let db = test_db();
-        db.upsert_file("root-1", "/old.txt", 10, 100, b"content-hash", "synced", None).unwrap();
+        db.upsert_file("root-1", "/old.txt", 10, 100, b"content-hash", SyncStatus::Synced, None).unwrap();
         db.set_file_identity("root-1", "/old.txt", b"id-1").unwrap();
         db.mark_disappeared("root-1", "/old.txt").unwrap();
         // server_version stays at its default -1 -- this row was staged and
         // touched by the walk (identity got filled) but never uploaded.
 
-        db.upsert_file("root-1", "/new.txt", 10, 100, b"content-hash", "pending", None).unwrap();
+        db.upsert_file("root-1", "/new.txt", 10, 100, b"content-hash", SyncStatus::Pending, None).unwrap();
         db.set_file_identity("root-1", "/new.txt", b"id-1").unwrap();
 
         let server = mockito::Server::new_async().await;
@@ -189,7 +190,7 @@ mod tests {
 
         assert!(db.get_file("root-1", "/old.txt").unwrap().is_none());
         let staged = db.get_file("root-1", "/new.txt").unwrap().expect("staged row untouched");
-        assert_eq!(staged.sync_status, "pending", "left for the normal upload path to pick up");
+        assert_eq!(staged.sync_status, SyncStatus::Pending, "left for the normal upload path to pick up");
     }
 
     /// An atomic-save editor renames its scratch file onto the original. The
@@ -200,18 +201,18 @@ mod tests {
     async fn a_rename_onto_an_occupied_target_is_not_sent_as_a_server_move() {
         let db = test_db();
         // Original X, known to the server at v5.
-        db.upsert_file("root-1", "/X.3mf", 10, 100, b"old-hash", "synced", Some(b"old-hash")).unwrap();
+        db.upsert_file("root-1", "/X.3mf", 10, 100, b"old-hash", SyncStatus::Synced, Some(b"old-hash")).unwrap();
         db.set_file_identity("root-1", "/X.3mf", b"id-old").unwrap();
         db.set_synced_with_version("root-1", "/X.3mf", b"old-hash", 5).unwrap();
 
         // The editor's scratch file, already uploaded under its own name.
-        db.upsert_file("root-1", "/X.3mf.new", 12, 200, b"new-hash", "synced", Some(b"new-hash")).unwrap();
+        db.upsert_file("root-1", "/X.3mf.new", 12, 200, b"new-hash", SyncStatus::Synced, Some(b"new-hash")).unwrap();
         db.set_file_identity("root-1", "/X.3mf.new", b"id-new").unwrap();
         db.set_synced_with_version("root-1", "/X.3mf.new", b"new-hash", 0).unwrap();
 
         // The scratch file disappears, X is re-staged with its identity and content.
         db.mark_disappeared("root-1", "/X.3mf.new").unwrap();
-        db.upsert_file("root-1", "/X.3mf", 12, 200, b"new-hash", "pending", None).unwrap();
+        db.upsert_file("root-1", "/X.3mf", 12, 200, b"new-hash", SyncStatus::Pending, None).unwrap();
         db.set_file_identity("root-1", "/X.3mf", b"id-new").unwrap();
 
         let mut server = mockito::Server::new_async().await;
@@ -227,9 +228,9 @@ mod tests {
 
         mv.assert_async().await;
         let source = db.get_file("root-1", "/X.3mf.new").unwrap().expect("source row kept for the delete");
-        assert_eq!(source.sync_status, "pending_delete");
+        assert_eq!(source.sync_status, SyncStatus::PendingDelete);
         let target = db.get_file("root-1", "/X.3mf").unwrap().expect("target row untouched");
-        assert_eq!(target.sync_status, "pending", "left for the normal upload path as an overwrite");
+        assert_eq!(target.sync_status, SyncStatus::Pending, "left for the normal upload path as an overwrite");
     }
 
     /// The "second look" rule: a disappeared row with no matching staged path
@@ -238,7 +239,7 @@ mod tests {
     #[tokio::test]
     async fn an_unmatched_row_becomes_pending_delete_only_after_a_second_miss() {
         let db = test_db();
-        db.upsert_file("root-1", "/gone.txt", 10, 100, b"h", "synced", None).unwrap();
+        db.upsert_file("root-1", "/gone.txt", 10, 100, b"h", SyncStatus::Synced, None).unwrap();
         db.set_file_identity("root-1", "/gone.txt", b"id-1").unwrap();
         db.mark_disappeared("root-1", "/gone.txt").unwrap();
 
@@ -248,11 +249,11 @@ mod tests {
 
         resolve_disappeared_for_root(&db, &api, &root).await.unwrap();
         let after_first = db.get_file("root-1", "/gone.txt").unwrap().unwrap();
-        assert_eq!(after_first.sync_status, "disappeared", "one miss is not enough yet");
+        assert_eq!(after_first.sync_status, SyncStatus::Disappeared, "one miss is not enough yet");
         assert!(after_first.disappeared_seen);
 
         resolve_disappeared_for_root(&db, &api, &root).await.unwrap();
         let after_second = db.get_file("root-1", "/gone.txt").unwrap().unwrap();
-        assert_eq!(after_second.sync_status, "pending_delete", "survived a full pass unmatched -- a real deletion");
+        assert_eq!(after_second.sync_status, SyncStatus::PendingDelete, "survived a full pass unmatched -- a real deletion");
     }
 }

@@ -149,6 +149,7 @@ impl crate::sync::chunked::ChunkedSessionStore for LocalDb {
 
 #[cfg(test)]
 mod tests {
+    use crate::db::SyncStatus;
     use super::super::LocalDb;
     use std::time::{Duration, SystemTime};
 
@@ -206,7 +207,7 @@ mod tests {
     fn snapshot_ids_are_listed_for_startup_cleanup() {
         let (_tmp, db) = test_db();
         db.upsert_sync_root("local", "root", "test-root", "r1", "on_demand", false, "personal").unwrap();
-        db.upsert_file("local", "/mod.pak", 4096, 1700, b"hash", "pending", None).unwrap();
+        db.upsert_file("local", "/mod.pak", 4096, 1700, b"hash", SyncStatus::Pending, None).unwrap();
         remember(&db, "u-1", "snapshot-1", b"hash");
 
         assert_eq!(

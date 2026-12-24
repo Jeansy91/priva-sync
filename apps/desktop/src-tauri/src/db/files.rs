@@ -1,6 +1,6 @@
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
-use super::{LocalDb, LocalFile, LOCAL_FILE_COLUMNS, LOCAL_FILE_COLUMNS_LF};
+use super::{LocalDb, LocalFile, SyncStatus, LOCAL_FILE_COLUMNS, LOCAL_FILE_COLUMNS_LF};
 
 /// Upload-queue lanes, served highest first (ADR-0059): a change the live
 /// watcher registered goes before the walk's backlog.
@@ -83,7 +83,7 @@ impl LocalDb {
         size: i64,
         mtime: i64,
         hash: &[u8],
-        sync_status: &str,
+        sync_status: SyncStatus,
         server_hash: Option<&[u8]>,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
@@ -142,7 +142,7 @@ impl LocalDb {
         &self,
         sync_root_id: &str,
         path:         &str,
-        sync_status:  &str,
+        sync_status:  SyncStatus,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -486,7 +486,7 @@ impl LocalDb {
         &self,
         sync_root_id: &str,
         dir_path:     &str,
-    ) -> Result<std::collections::HashMap<String, String>> {
+    ) -> Result<std::collections::HashMap<String, SyncStatus>> {
         let escaped = escape_like(dir_path);
         let immediate_pattern = format!("{escaped}/%");
         let deeper_pattern    = format!("{escaped}/%/%");
@@ -502,7 +502,7 @@ impl LocalDb {
         )?;
         let rows = stmt.query_map(
             params![sync_root_id, immediate_pattern, deeper_pattern],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, SyncStatus>(1)?)),
         )?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
@@ -1029,7 +1029,7 @@ mod tests {
     fn every_reader_fills_the_identity_columns() {
         let db = LocalDb::open(":memory:").unwrap();
         db.upsert_sync_root("r1", "R", "/r", "srv", "eager", false, crate::db::ROOT_KIND_OWNED).unwrap();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_file_identity("r1", "/a.txt", b"id-1").unwrap();
         db.mark_disappeared_missed("r1", "/a.txt").unwrap();
 
@@ -1057,13 +1057,13 @@ mod tests {
     #[test]
     fn upsert_then_get_round_trips_a_file_row() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 10, 100, b"hash1", "pending", Some(b"srvhash")).unwrap();
+        db.upsert_file("r1", "/a.txt", 10, 100, b"hash1", SyncStatus::Pending, Some(b"srvhash")).unwrap();
 
         let got = db.get_file("r1", "/a.txt").unwrap().expect("row must exist");
         assert_eq!(got.size, 10);
         assert_eq!(got.mtime, 100);
         assert_eq!(got.content_hash, b"hash1");
-        assert_eq!(got.sync_status, "pending");
+        assert_eq!(got.sync_status, SyncStatus::Pending);
         assert_eq!(got.server_hash, Some(b"srvhash".to_vec()));
         assert_eq!(got.server_version, -1, "server_version defaults to -1 until a successful upload");
         assert!(!got.is_dir);
@@ -1072,14 +1072,14 @@ mod tests {
     #[test]
     fn upsert_on_existing_key_overwrites_fields() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 10, 100, b"h1", "pending", None).unwrap();
-        db.upsert_file("r1", "/a.txt", 20, 200, b"h2", "synced", Some(b"h2")).unwrap();
+        db.upsert_file("r1", "/a.txt", 10, 100, b"h1", SyncStatus::Pending, None).unwrap();
+        db.upsert_file("r1", "/a.txt", 20, 200, b"h2", SyncStatus::Synced, Some(b"h2")).unwrap();
 
         let got = db.get_file("r1", "/a.txt").unwrap().unwrap();
         assert_eq!(got.size, 20);
         assert_eq!(got.mtime, 200);
         assert_eq!(got.content_hash, b"h2");
-        assert_eq!(got.sync_status, "synced");
+        assert_eq!(got.sync_status, SyncStatus::Synced);
     }
 
     #[test]
@@ -1091,7 +1091,7 @@ mod tests {
     #[test]
     fn set_file_identity_then_get_file_round_trips() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 10, 100, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 10, 100, b"h", SyncStatus::Pending, None).unwrap();
         db.set_file_identity("r1", "/a.txt", b"identity-bytes").unwrap();
 
         let got = db.get_file("r1", "/a.txt").unwrap().unwrap();
@@ -1101,7 +1101,7 @@ mod tests {
     #[test]
     fn get_file_returns_none_identity_when_never_set() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 10, 100, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 10, 100, b"h", SyncStatus::Pending, None).unwrap();
 
         let got = db.get_file("r1", "/a.txt").unwrap().unwrap();
         assert_eq!(got.file_identity, None);
@@ -1113,13 +1113,13 @@ mod tests {
     #[test]
     fn mark_disappeared_flips_status_and_preserves_everything_else() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 10, 100, b"h1", "synced", Some(b"h1")).unwrap();
+        db.upsert_file("r1", "/a.txt", 10, 100, b"h1", SyncStatus::Synced, Some(b"h1")).unwrap();
         db.set_file_identity("r1", "/a.txt", b"vol1-id42").unwrap();
 
         db.mark_disappeared("r1", "/a.txt").unwrap();
 
         let got = db.get_file("r1", "/a.txt").unwrap().unwrap();
-        assert_eq!(got.sync_status, "disappeared");
+        assert_eq!(got.sync_status, SyncStatus::Disappeared);
         assert_eq!(got.size, 10);
         assert_eq!(got.mtime, 100);
         assert_eq!(got.content_hash, b"h1");
@@ -1130,10 +1130,10 @@ mod tests {
     #[test]
     fn list_disappeared_scopes_to_root_and_status() {
         let db = test_db();
-        db.upsert_file("r1", "/gone.txt", 1, 1, b"h", "synced", None).unwrap();
+        db.upsert_file("r1", "/gone.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
         db.mark_disappeared("r1", "/gone.txt").unwrap();
-        db.upsert_file("r1", "/still-here.txt", 1, 1, b"h", "synced", None).unwrap();
-        db.upsert_file("r2", "/also-gone.txt", 1, 1, b"h", "synced", None).unwrap();
+        db.upsert_file("r1", "/still-here.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
+        db.upsert_file("r2", "/also-gone.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
         db.mark_disappeared("r2", "/also-gone.txt").unwrap();
 
         let got: Vec<String> = db.list_disappeared("r1").unwrap().into_iter().map(|f| f.path).collect();
@@ -1145,11 +1145,11 @@ mod tests {
     #[test]
     fn list_staged_files_scopes_to_pending_rows_files_and_dirs() {
         let db = test_db();
-        db.upsert_file("r1", "/new.txt", 1, 1, b"h", "pending", None).unwrap();
-        db.upsert_file("r1", "/synced.txt", 1, 1, b"h", "synced", None).unwrap();
-        db.upsert_file("r1", "/gone.txt", 1, 1, b"h", "pending_delete", None).unwrap();
-        db.upsert_dir("r1", "/new-dir", "pending").unwrap();
-        db.upsert_dir("r1", "/synced-dir", "synced").unwrap();
+        db.upsert_file("r1", "/new.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
+        db.upsert_file("r1", "/synced.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
+        db.upsert_file("r1", "/gone.txt", 1, 1, b"h", SyncStatus::PendingDelete, None).unwrap();
+        db.upsert_dir("r1", "/new-dir", SyncStatus::Pending).unwrap();
+        db.upsert_dir("r1", "/synced-dir", SyncStatus::Synced).unwrap();
 
         let mut got: Vec<String> = db.list_staged_files("r1").unwrap().into_iter().map(|f| f.path).collect();
         got.sort();
@@ -1163,24 +1163,24 @@ mod tests {
     #[test]
     fn mark_disappeared_missed_sets_the_seen_flag_without_changing_status() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 10, 100, b"h1", "synced", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 10, 100, b"h1", SyncStatus::Synced, None).unwrap();
         db.mark_disappeared("r1", "/a.txt").unwrap();
 
         db.mark_disappeared_missed("r1", "/a.txt").unwrap();
 
         let got = db.get_file("r1", "/a.txt").unwrap().unwrap();
-        assert_eq!(got.sync_status, "disappeared", "still open for one more cycle's join");
+        assert_eq!(got.sync_status, SyncStatus::Disappeared, "still open for one more cycle's join");
         assert!(got.disappeared_seen);
     }
 
     #[test]
     fn list_immediate_children_scopes_to_one_directory_level() {
         let db = test_db();
-        db.upsert_file("r1", "/top.txt", 1, 1, b"h", "synced", None).unwrap();       // root-level, not under /foo
-        db.upsert_file("r1", "/foo/a.txt", 1, 1, b"h", "synced", None).unwrap();     // immediate child of /foo
-        db.upsert_dir("r1", "/foo/sub", "synced").unwrap();                         // immediate child of /foo
-        db.upsert_file("r1", "/foo/sub/deep.txt", 1, 1, b"h", "synced", None).unwrap(); // grandchild, must be excluded
-        db.upsert_file("r1", "/foobar.txt", 1, 1, b"h", "synced", None).unwrap();    // sibling with shared prefix, must be excluded
+        db.upsert_file("r1", "/top.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();       // root-level, not under /foo
+        db.upsert_file("r1", "/foo/a.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();     // immediate child of /foo
+        db.upsert_dir("r1", "/foo/sub", SyncStatus::Synced).unwrap();                         // immediate child of /foo
+        db.upsert_file("r1", "/foo/sub/deep.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap(); // grandchild, must be excluded
+        db.upsert_file("r1", "/foobar.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();    // sibling with shared prefix, must be excluded
 
         let mut got = db.list_immediate_children("r1", "/foo").unwrap();
         got.sort();
@@ -1190,9 +1190,9 @@ mod tests {
     #[test]
     fn list_immediate_children_at_root_excludes_pending_delete_and_nested() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "synced", None).unwrap();
-        db.upsert_file("r1", "/gone.txt", 0, 0, &[], "pending_delete", None).unwrap();
-        db.upsert_file("r1", "/dir/nested.txt", 1, 1, b"h", "synced", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
+        db.upsert_file("r1", "/gone.txt", 0, 0, &[], SyncStatus::PendingDelete, None).unwrap();
+        db.upsert_file("r1", "/dir/nested.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
 
         let got = db.list_immediate_children("r1", "").unwrap();
         assert_eq!(got, vec!["/a.txt".to_string()],
@@ -1206,8 +1206,8 @@ mod tests {
     #[test]
     fn list_immediate_children_excludes_disappeared() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "synced", None).unwrap();
-        db.upsert_file("r1", "/moved-away.txt", 10, 100, b"h1", "synced", Some(b"h1")).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
+        db.upsert_file("r1", "/moved-away.txt", 10, 100, b"h1", SyncStatus::Synced, Some(b"h1")).unwrap();
         db.set_file_identity("r1", "/moved-away.txt", b"id-1").unwrap();
         db.mark_disappeared("r1", "/moved-away.txt").unwrap();
 
@@ -1224,8 +1224,8 @@ mod tests {
     #[test]
     fn list_immediate_children_escapes_percent_and_underscore_in_the_directory_name() {
         let db = test_db();
-        db.upsert_file("r1", "/50%_off/a.txt", 1, 1, b"h", "synced", None).unwrap();
-        db.upsert_file("r1", "/50X_off/a.txt", 1, 1, b"h", "synced", None).unwrap(); // would match an unescaped "50%_off" pattern
+        db.upsert_file("r1", "/50%_off/a.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
+        db.upsert_file("r1", "/50X_off/a.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap(); // would match an unescaped "50%_off" pattern
 
         let got = db.list_immediate_children("r1", "/50%_off").unwrap();
         assert_eq!(got, vec!["/50%_off/a.txt".to_string()],
@@ -1244,8 +1244,8 @@ mod tests {
     #[test]
     fn list_immediate_children_is_case_sensitive() {
         let db = test_db();
-        db.upsert_file("r1", "/Foo/a.txt", 1, 1, b"h", "synced", None).unwrap();
-        db.upsert_file("r1", "/foo/b.txt", 1, 1, b"h", "synced", None).unwrap();
+        db.upsert_file("r1", "/Foo/a.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
+        db.upsert_file("r1", "/foo/b.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
 
         let got = db.list_immediate_children("r1", "/Foo").unwrap();
         assert_eq!(got, vec!["/Foo/a.txt".to_string()],
@@ -1255,35 +1255,35 @@ mod tests {
     #[test]
     fn upsert_dir_stages_an_empty_directory_row() {
         let db = test_db();
-        db.upsert_dir("r1", "/sub", "pending").unwrap();
+        db.upsert_dir("r1", "/sub", SyncStatus::Pending).unwrap();
 
         let got = db.get_file("r1", "/sub").unwrap().unwrap();
         assert!(got.is_dir);
         assert_eq!(got.size, 0);
-        assert_eq!(got.sync_status, "pending");
+        assert_eq!(got.sync_status, SyncStatus::Pending);
     }
 
     #[test]
     fn upsert_dir_on_existing_key_flips_is_dir_and_keeps_updating_status() {
         let db = test_db();
-        db.upsert_file("r1", "/sub", 5, 5, b"h", "pending", None).unwrap();
-        db.upsert_dir("r1", "/sub", "synced").unwrap();
+        db.upsert_file("r1", "/sub", 5, 5, b"h", SyncStatus::Pending, None).unwrap();
+        db.upsert_dir("r1", "/sub", SyncStatus::Synced).unwrap();
 
         let got = db.get_file("r1", "/sub").unwrap().unwrap();
         assert!(got.is_dir);
-        assert_eq!(got.sync_status, "synced");
+        assert_eq!(got.sync_status, SyncStatus::Synced);
     }
 
     #[test]
     fn list_pending_batch_includes_pending_and_pending_delete_and_due_failed() {
         let db = test_db();
         let now = chrono::Utc::now().timestamp();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending", None).unwrap();
-        db.upsert_file("r1", "/b.txt", 1, 1, b"h", "pending_delete", None).unwrap();
-        db.upsert_file("r1", "/c.txt", 1, 1, b"h", "synced", None).unwrap();
-        db.upsert_file("r1", "/due.txt", 1, 1, b"h", "pending_failed", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
+        db.upsert_file("r1", "/b.txt", 1, 1, b"h", SyncStatus::PendingDelete, None).unwrap();
+        db.upsert_file("r1", "/c.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
+        db.upsert_file("r1", "/due.txt", 1, 1, b"h", SyncStatus::PendingFailed, None).unwrap();
         db.set_failed("r1", "/due.txt", "boom", now - 10).unwrap();
-        db.upsert_file("r1", "/future.txt", 1, 1, b"h", "pending_failed", None).unwrap();
+        db.upsert_file("r1", "/future.txt", 1, 1, b"h", SyncStatus::PendingFailed, None).unwrap();
         db.set_failed("r1", "/future.txt", "boom", now + 10_000).unwrap();
 
         let mut paths: Vec<String> = db.list_pending_batch("r1", 10).unwrap().into_iter().map(|f| f.path).collect();
@@ -1295,7 +1295,7 @@ mod tests {
     fn list_pending_batch_includes_due_blocked_remote_quota() {
         let db = test_db();
         let now = chrono::Utc::now().timestamp();
-        db.upsert_file("r1", "/quota.txt", 1, 1, b"h", "blocked_remote_quota", None).unwrap();
+        db.upsert_file("r1", "/quota.txt", 1, 1, b"h", SyncStatus::BlockedRemoteQuota, None).unwrap();
         db.set_blocked_remote_quota("r1", "/quota.txt", now - 1).unwrap();
 
         let paths: Vec<String> = db.list_pending_batch("r1", 10).unwrap().into_iter().map(|f| f.path).collect();
@@ -1308,8 +1308,8 @@ mod tests {
         db.upsert_sync_root("r1", "Active", "/r1", "srv1", "eager", false, super::super::ROOT_KIND_OWNED).unwrap();
         db.upsert_sync_root("r2", "Paused", "/r2", "srv2", "eager", false, super::super::ROOT_KIND_OWNED).unwrap();
         db.set_sync_root_paused("r2", true).unwrap();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending", None).unwrap();
-        db.upsert_file("r2", "/b.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
+        db.upsert_file("r2", "/b.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
 
         let paths: Vec<String> = db.list_pending_all().unwrap().into_iter().map(|f| f.path).collect();
         assert_eq!(paths, vec!["/a.txt".to_string()], "rows from a paused root must not appear");
@@ -1323,10 +1323,10 @@ mod tests {
     fn list_all_local_failures_finds_rows_list_pending_all_deliberately_excludes() {
         let db = test_db();
         db.upsert_sync_root("r1", "Active", "/r1", "srv1", "eager", false, super::super::ROOT_KIND_OWNED).unwrap();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending", None).unwrap();
-        db.upsert_file("r1", "/b.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
+        db.upsert_file("r1", "/b.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_failed("r1", "/b.txt", "boom", 999).unwrap();
-        db.upsert_file("r1", "/c.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/c.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_blocked_remote_quota("r1", "/c.txt", 888).unwrap();
 
         let pending_all: Vec<String> = db.list_pending_all().unwrap().into_iter().map(|f| f.path).collect();
@@ -1345,7 +1345,7 @@ mod tests {
         let db = test_db();
         db.upsert_sync_root("r1", "Paused", "/r1", "srv1", "eager", false, super::super::ROOT_KIND_OWNED).unwrap();
         db.set_sync_root_paused("r1", true).unwrap();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_failed("r1", "/a.txt", "boom", 999).unwrap();
 
         let paths: Vec<String> = db.list_all_local_failures().unwrap().into_iter().map(|f| f.path).collect();
@@ -1357,14 +1357,14 @@ mod tests {
     #[test]
     fn list_all_local_failures_orders_due_soonest_first_manual_only_last() {
         let db = test_db();
-        db.upsert_file("r1", "/manual.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/manual.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_failed("r1", "/manual.txt", "boom", i64::MAX).unwrap();
         // set_failed's next_retry_at is caller-supplied; simulate the real
         // "manual-only" case (see retry::compute_next_retry) with a NULL.
         db.conn.lock().unwrap().execute(
             "UPDATE local_files SET next_retry_at = NULL WHERE path = '/manual.txt'", [],
         ).unwrap();
-        db.upsert_file("r1", "/soon.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/soon.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_failed("r1", "/soon.txt", "boom", 100).unwrap();
 
         let paths: Vec<String> = db.list_all_local_failures().unwrap().into_iter().map(|f| f.path).collect();
@@ -1374,9 +1374,9 @@ mod tests {
     #[test]
     fn list_all_files_returns_every_status() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "synced", None).unwrap();
-        db.upsert_file("r1", "/b.txt", 1, 1, b"h", "pending", None).unwrap();
-        db.upsert_file("r2", "/c.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
+        db.upsert_file("r1", "/b.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
+        db.upsert_file("r2", "/c.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
 
         let files = db.list_all_files("r1").unwrap();
         assert_eq!(files.len(), 2, "must only return rows for the requested root");
@@ -1385,18 +1385,18 @@ mod tests {
     #[test]
     fn file_statuses_in_dir_is_scoped_to_one_directory() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt",           1, 1, b"h", "synced",  None).unwrap();
-        db.upsert_file("r1", "/docs/b.txt",      1, 1, b"h", "pending", None).unwrap();
-        db.upsert_file("r1", "/docs/deep/c.txt", 1, 1, b"h", "synced",  None).unwrap();
-        db.upsert_dir("r1", "/docs/deep", "synced").unwrap();
-        db.upsert_file("r2", "/docs/other.txt",  1, 1, b"h", "synced",  None).unwrap();
+        db.upsert_file("r1", "/a.txt",           1, 1, b"h", SyncStatus::Synced,  None).unwrap();
+        db.upsert_file("r1", "/docs/b.txt",      1, 1, b"h", SyncStatus::Pending, None).unwrap();
+        db.upsert_file("r1", "/docs/deep/c.txt", 1, 1, b"h", SyncStatus::Synced,  None).unwrap();
+        db.upsert_dir("r1", "/docs/deep", SyncStatus::Synced).unwrap();
+        db.upsert_file("r2", "/docs/other.txt",  1, 1, b"h", SyncStatus::Synced,  None).unwrap();
 
         let root = db.file_statuses_in_dir("r1", "").unwrap();
         assert_eq!(root.len(), 1, "only the root's own files, not the subtree");
-        assert_eq!(root.get("/a.txt").map(String::as_str), Some("synced"));
+        assert_eq!(root.get("/a.txt").cloned(), Some(SyncStatus::Synced));
 
         let docs = db.file_statuses_in_dir("r1", "/docs").unwrap();
-        assert_eq!(docs.get("/docs/b.txt").map(String::as_str), Some("pending"));
+        assert_eq!(docs.get("/docs/b.txt").cloned(), Some(SyncStatus::Pending));
         assert!(!docs.contains_key("/docs/deep/c.txt"), "deeper levels belong to their own chunk");
         assert!(!docs.contains_key("/docs/deep"), "directory rows are not placeholder-file candidates");
     }
@@ -1407,8 +1407,8 @@ mod tests {
     #[test]
     fn file_statuses_in_dir_skips_pending_delete() {
         let db = test_db();
-        db.upsert_file("r1", "/gone.txt", 1, 1, b"h", "pending_delete", None).unwrap();
-        db.upsert_file("r1", "/here.txt", 1, 1, b"h", "synced",         None).unwrap();
+        db.upsert_file("r1", "/gone.txt", 1, 1, b"h", SyncStatus::PendingDelete, None).unwrap();
+        db.upsert_file("r1", "/here.txt", 1, 1, b"h", SyncStatus::Synced,         None).unwrap();
 
         let rows = db.file_statuses_in_dir("r1", "").unwrap();
         assert_eq!(rows.len(), 1);
@@ -1420,8 +1420,8 @@ mod tests {
     #[test]
     fn file_statuses_in_dir_escapes_like_wildcards() {
         let db = test_db();
-        db.upsert_file("r1", "/50%_off/a.txt", 1, 1, b"h", "synced", None).unwrap();
-        db.upsert_file("r1", "/50xyoff/b.txt", 1, 1, b"h", "synced", None).unwrap();
+        db.upsert_file("r1", "/50%_off/a.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
+        db.upsert_file("r1", "/50xyoff/b.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
 
         let rows = db.file_statuses_in_dir("r1", "/50%_off").unwrap();
         assert_eq!(rows.len(), 1);
@@ -1432,9 +1432,9 @@ mod tests {
     fn list_pending_batch_caps_the_queue_and_keeps_path_order() {
         let db = test_db();
         for i in 0..5 {
-            db.upsert_file("r1", &format!("/f{i}.txt"), 1, 1, b"h", "pending", None).unwrap();
+            db.upsert_file("r1", &format!("/f{i}.txt"), 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         }
-        db.upsert_file("r1", "/synced.txt", 1, 1, b"h", "synced", None).unwrap();
+        db.upsert_file("r1", "/synced.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
 
         let batch: Vec<String> = db.list_pending_batch("r1", 3).unwrap()
             .into_iter().map(|f| f.path).collect();
@@ -1451,9 +1451,9 @@ mod tests {
     fn list_pending_batch_serves_the_priority_lane_first() {
         let db = test_db();
         for i in 0..5 {
-            db.upsert_file("r1", &format!("/aaa{i}.txt"), 1, 1, b"h", "pending", None).unwrap();
+            db.upsert_file("r1", &format!("/aaa{i}.txt"), 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         }
-        db.upsert_file("r1", "/zzz-live.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/zzz-live.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_priority("r1", "/zzz-live.txt").unwrap();
 
         let batch: Vec<String> = db.list_pending_batch("r1", 3).unwrap()
@@ -1467,7 +1467,7 @@ mod tests {
     fn priority_lane_and_bulk_queue_each_keep_path_order() {
         let db = test_db();
         for name in ["/b.txt", "/d.txt", "/a.txt", "/c.txt"] {
-            db.upsert_file("r1", name, 1, 1, b"h", "pending", None).unwrap();
+            db.upsert_file("r1", name, 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         }
         db.set_priority("r1", "/d.txt").unwrap();
         db.set_priority("r1", "/b.txt").unwrap();
@@ -1486,7 +1486,7 @@ mod tests {
     #[test]
     fn only_the_first_raise_of_a_row_counts_as_an_arrival() {
         let db = test_db();
-        db.upsert_file("r1", "/growing.bin", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/growing.bin", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
 
         assert!(db.set_priority("r1", "/growing.bin").unwrap(), "entering the lane is an arrival");
         assert!(!db.set_priority("r1", "/growing.bin").unwrap(), "already in the lane — not again");
@@ -1494,7 +1494,7 @@ mod tests {
 
         // Once it syncs and changes again, it is a genuine new arrival.
         db.set_synced("r1", "/growing.bin", b"h").unwrap();
-        db.upsert_file("r1", "/growing.bin", 2, 2, b"h2", "pending", None).unwrap();
+        db.upsert_file("r1", "/growing.bin", 2, 2, b"h2", SyncStatus::Pending, None).unwrap();
         assert!(db.set_priority("r1", "/growing.bin").unwrap());
     }
 
@@ -1504,8 +1504,8 @@ mod tests {
     #[test]
     fn set_priority_ignores_rows_that_are_not_queued() {
         let db = test_db();
-        db.upsert_file("r1", "/done.txt", 1, 1, b"h", "synced",   None).unwrap();
-        db.upsert_file("r1", "/open.txt", 1, 1, b"h", "conflict", None).unwrap();
+        db.upsert_file("r1", "/done.txt", 1, 1, b"h", SyncStatus::Synced,   None).unwrap();
+        db.upsert_file("r1", "/open.txt", 1, 1, b"h", SyncStatus::Conflict, None).unwrap();
         assert!(!db.set_priority("r1", "/done.txt").unwrap());
         assert!(!db.set_priority("r1", "/open.txt").unwrap());
         // A missing row must not error either — the watcher can fire for a
@@ -1521,8 +1521,8 @@ mod tests {
     #[test]
     fn priority_survives_a_retryable_failure() {
         let db = test_db();
-        db.upsert_file("r1", "/bulk.txt", 1, 1, b"h", "pending", None).unwrap();
-        db.upsert_file("r1", "/live.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/bulk.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
+        db.upsert_file("r1", "/live.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_priority("r1", "/live.txt").unwrap();
 
         let past = chrono::Utc::now().timestamp() - 60;
@@ -1539,25 +1539,25 @@ mod tests {
     fn terminal_transitions_clear_the_priority_flag() {
         let db = test_db();
 
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_priority("r1", "/a.txt").unwrap();
         db.set_synced("r1", "/a.txt", b"h").unwrap();
-        db.upsert_file("r1", "/a.txt", 2, 2, b"h2", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 2, 2, b"h2", SyncStatus::Pending, None).unwrap();
 
-        db.upsert_file("r1", "/b.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/b.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_priority("r1", "/b.txt").unwrap();
         db.set_synced_with_version("r1", "/b.txt", b"h", 7).unwrap();
-        db.upsert_file("r1", "/b.txt", 2, 2, b"h2", "pending", None).unwrap();
+        db.upsert_file("r1", "/b.txt", 2, 2, b"h2", SyncStatus::Pending, None).unwrap();
 
-        db.upsert_file("r1", "/c.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/c.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_priority("r1", "/c.txt").unwrap();
         db.set_conflict("r1", "/c.txt", "/tmp/c.conflict.txt").unwrap();
         db.resolve_conflict("r1", "/c.txt", true).unwrap();
 
-        db.upsert_file("r1", "/d.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/d.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_priority("r1", "/d.txt").unwrap();
         db.upsert_synced_with_version("r1", "/d.txt", 2, 2, b"h2", 3).unwrap();
-        db.upsert_file("r1", "/d.txt", 3, 3, b"h3", "pending", None).unwrap();
+        db.upsert_file("r1", "/d.txt", 3, 3, b"h3", SyncStatus::Pending, None).unwrap();
 
         // Nothing is left in the lane, so the batch is plain path order.
         let batch: Vec<String> = db.list_pending_batch("r1", 10).unwrap()
@@ -1569,7 +1569,7 @@ mod tests {
     fn has_pending_reflects_pending_and_synced_transitions() {
         let db = test_db();
         assert!(!db.has_pending("r1").unwrap());
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         assert!(db.has_pending("r1").unwrap());
         db.set_synced("r1", "/a.txt", b"h").unwrap();
         assert!(!db.has_pending("r1").unwrap(), "a synced root has nothing pending");
@@ -1581,10 +1581,10 @@ mod tests {
         db.upsert_sync_root("r1", "R1", "/local/r1", "srv-1", "eager", false, super::super::ROOT_KIND_OWNED).unwrap();
         assert_eq!(db.pending_summary_all().unwrap(), (false, false));
 
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         assert_eq!(db.pending_summary_all().unwrap(), (false, true));
 
-        db.upsert_file("r1", "/b.txt", 1, 1, b"h", "conflict", None).unwrap();
+        db.upsert_file("r1", "/b.txt", 1, 1, b"h", SyncStatus::Conflict, None).unwrap();
         assert_eq!(db.pending_summary_all().unwrap(), (true, true));
     }
 
@@ -1594,7 +1594,7 @@ mod tests {
     fn pending_summary_all_ignores_paused_roots() {
         let db = test_db();
         db.upsert_sync_root("r1", "R1", "/local/r1", "srv-1", "eager", false, super::super::ROOT_KIND_OWNED).unwrap();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_sync_root_paused("r1", true).unwrap();
 
         assert_eq!(db.pending_summary_all().unwrap(), (false, false));
@@ -1604,9 +1604,9 @@ mod tests {
     fn count_pending_matches_list_pending_batch_without_the_cap() {
         let db = test_db();
         for i in 0..5 {
-            db.upsert_file("r1", &format!("/f{i}.txt"), 1, 1, b"h", "pending", None).unwrap();
+            db.upsert_file("r1", &format!("/f{i}.txt"), 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         }
-        db.upsert_file("r1", "/done.txt", 1, 1, b"h", "synced", None).unwrap();
+        db.upsert_file("r1", "/done.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
 
         // The number the progress bar counts against: the whole queue, not
         // what one capped batch happened to take.
@@ -1620,9 +1620,9 @@ mod tests {
         db.upsert_sync_root("r1", "R1", "/local/r1", "srv-1", "eager", false, super::super::ROOT_KIND_OWNED).unwrap();
         assert_eq!(db.pending_counts_all().unwrap(), (0, 0));
 
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending",  None).unwrap();
-        db.upsert_file("r1", "/b.txt", 1, 1, b"h", "pending",  None).unwrap();
-        db.upsert_file("r1", "/c.txt", 1, 1, b"h", "conflict", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending,  None).unwrap();
+        db.upsert_file("r1", "/b.txt", 1, 1, b"h", SyncStatus::Pending,  None).unwrap();
+        db.upsert_file("r1", "/c.txt", 1, 1, b"h", SyncStatus::Conflict, None).unwrap();
         // Conflicts count as pending too — same predicate as list_pending_all.
         assert_eq!(db.pending_counts_all().unwrap(), (3, 1));
 
@@ -1636,10 +1636,10 @@ mod tests {
     fn delete_and_tracked_counts_cover_the_whole_root_not_a_batch() {
         let db = test_db();
         for i in 0..10 {
-            let status = if i < 6 { "pending_delete" } else { "synced" };
+            let status = if i < 6 { SyncStatus::PendingDelete } else { SyncStatus::Synced };
             db.upsert_file("r1", &format!("/f{i}.txt"), 1, 1, b"h", status, None).unwrap();
         }
-        db.upsert_file("r2", "/other.txt", 1, 1, b"h", "pending_delete", None).unwrap();
+        db.upsert_file("r2", "/other.txt", 1, 1, b"h", SyncStatus::PendingDelete, None).unwrap();
 
         assert_eq!(db.count_tracked_files("r1").unwrap(), 10);
         assert_eq!(db.count_pending_deletes("r1").unwrap(), 6);
@@ -1654,12 +1654,12 @@ mod tests {
     #[test]
     fn count_pending_deletes_counts_directory_descendants_not_the_row() {
         let db = test_db();
-        db.upsert_dir("r1", "/docs", "pending_delete").unwrap();
-        db.upsert_file("r1", "/docs/a.txt", 1, 1, b"h", "synced", None).unwrap();
-        db.upsert_file("r1", "/docs/b.txt", 1, 1, b"h", "synced", None).unwrap();
-        db.upsert_dir("r1", "/docs/sub", "synced").unwrap();
-        db.upsert_file("r1", "/docs/sub/c.txt", 1, 1, b"h", "synced", None).unwrap();
-        db.upsert_file("r1", "/untouched.txt", 1, 1, b"h", "synced", None).unwrap();
+        db.upsert_dir("r1", "/docs", SyncStatus::PendingDelete).unwrap();
+        db.upsert_file("r1", "/docs/a.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
+        db.upsert_file("r1", "/docs/b.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
+        db.upsert_dir("r1", "/docs/sub", SyncStatus::Synced).unwrap();
+        db.upsert_file("r1", "/docs/sub/c.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
+        db.upsert_file("r1", "/untouched.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
 
         // The dir row itself (1) plus every descendant row regardless of
         // is_dir (3 files + 1 subdirectory) — not the 1 the row alone gives.
@@ -1672,8 +1672,8 @@ mod tests {
     #[test]
     fn count_pending_deletes_respects_path_boundary_not_just_prefix() {
         let db = test_db();
-        db.upsert_dir("r1", "/docs", "pending_delete").unwrap();
-        db.upsert_file("r1", "/docsomething.txt", 1, 1, b"h", "synced", None).unwrap();
+        db.upsert_dir("r1", "/docs", SyncStatus::PendingDelete).unwrap();
+        db.upsert_file("r1", "/docsomething.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
 
         assert_eq!(db.count_pending_deletes("r1").unwrap(), 1, "sibling with shared prefix must not count as a descendant");
     }
@@ -1684,10 +1684,10 @@ mod tests {
     #[test]
     fn count_pending_deletes_escapes_like_wildcards_in_directory_name() {
         let db = test_db();
-        db.upsert_dir("r1", "/50%_off", "pending_delete").unwrap();
-        db.upsert_file("r1", "/50%_off/a.txt", 1, 1, b"h", "synced", None).unwrap();
+        db.upsert_dir("r1", "/50%_off", SyncStatus::PendingDelete).unwrap();
+        db.upsert_file("r1", "/50%_off/a.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
         // Without escaping, "_" would match any single character here too.
-        db.upsert_file("r1", "/50X_offX.txt", 1, 1, b"h", "synced", None).unwrap();
+        db.upsert_file("r1", "/50X_offX.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
 
         assert_eq!(db.count_pending_deletes("r1").unwrap(), 2, "only the real descendant counts");
     }
@@ -1702,9 +1702,9 @@ mod tests {
         let db = test_db();
         assert_eq!(db.count_pending_incoming_deletes("r1").unwrap(), 0, "fresh root has nothing staged");
 
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending_incoming_delete", None).unwrap();
-        db.upsert_file("r1", "/b.txt", 1, 1, b"h", "pending_incoming_delete", None).unwrap();
-        db.upsert_file("r1", "/c.txt", 1, 1, b"h", "synced", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::PendingIncomingDelete, None).unwrap();
+        db.upsert_file("r1", "/b.txt", 1, 1, b"h", SyncStatus::PendingIncomingDelete, None).unwrap();
+        db.upsert_file("r1", "/c.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
 
         assert_eq!(db.count_pending_incoming_deletes("r1").unwrap(), 2, "only rows flagged for incoming delete count");
     }
@@ -1717,13 +1717,13 @@ mod tests {
     #[test]
     fn mark_pending_incoming_delete_flips_status_only() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 5, 100, b"hash", "synced", Some(b"srv-hash")).unwrap();
+        db.upsert_file("r1", "/a.txt", 5, 100, b"hash", SyncStatus::Synced, Some(b"srv-hash")).unwrap();
 
         db.mark_pending_incoming_delete("r1", "/a.txt").unwrap();
 
         let files = db.list_all_files("r1").unwrap();
         let row = files.iter().find(|f| f.path == "/a.txt").unwrap();
-        assert_eq!(row.sync_status, "pending_incoming_delete");
+        assert_eq!(row.sync_status, SyncStatus::PendingIncomingDelete);
         assert_eq!(row.size, 5, "staging must not touch unrelated fields");
     }
 
@@ -1733,9 +1733,9 @@ mod tests {
     #[test]
     fn list_pending_incoming_deletes_returns_only_staged_rows() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending_incoming_delete", None).unwrap();
-        db.upsert_file("r1", "/b.txt", 1, 1, b"h", "synced", None).unwrap();
-        db.upsert_dir("r1", "/docs", "pending_incoming_delete").unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::PendingIncomingDelete, None).unwrap();
+        db.upsert_file("r1", "/b.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
+        db.upsert_dir("r1", "/docs", SyncStatus::PendingIncomingDelete).unwrap();
 
         let staged = db.list_pending_incoming_deletes("r1").unwrap();
 
@@ -1749,9 +1749,9 @@ mod tests {
     #[test]
     fn has_unsynced_under_sees_the_whole_subtree() {
         let db = test_db();
-        db.upsert_file("r1", "/docs/deep/waiting.txt", 1, 1, b"h", "pending", None).unwrap();
-        db.upsert_file("r1", "/docs/done.txt",         1, 1, b"h", "synced",  None).unwrap();
-        db.upsert_file("r1", "/other/done.txt",        1, 1, b"h", "synced",  None).unwrap();
+        db.upsert_file("r1", "/docs/deep/waiting.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
+        db.upsert_file("r1", "/docs/done.txt",         1, 1, b"h", SyncStatus::Synced,  None).unwrap();
+        db.upsert_file("r1", "/other/done.txt",        1, 1, b"h", SyncStatus::Synced,  None).unwrap();
 
         assert!(db.has_unsynced_under("r1", "/docs").unwrap(),
             "a pending file several levels down still blocks the folder");
@@ -1767,10 +1767,10 @@ mod tests {
     fn list_file_paths_after_pages_by_keyset() {
         let db = test_db();
         for name in ["/a.txt", "/b.txt", "/c.txt"] {
-            db.upsert_file("r1", name, 1, 1, b"h", "synced", None).unwrap();
+            db.upsert_file("r1", name, 1, 1, b"h", SyncStatus::Synced, None).unwrap();
         }
-        db.upsert_dir("r1", "/adir", "synced").unwrap();
-        db.upsert_file("r1", "/gone.txt", 1, 1, b"h", "pending_delete", None).unwrap();
+        db.upsert_dir("r1", "/adir", SyncStatus::Synced).unwrap();
+        db.upsert_file("r1", "/gone.txt", 1, 1, b"h", SyncStatus::PendingDelete, None).unwrap();
 
         let first = db.list_file_paths_after("r1", "", 2).unwrap();
         assert_eq!(first, vec!["/a.txt", "/b.txt"], "directories are not hydration candidates");
@@ -1786,7 +1786,7 @@ mod tests {
         let db = test_db();
         db.upsert_sync_root("r1", "R1", "/local/r1", "srv-root-1", "eager", false, super::super::ROOT_KIND_OWNED)
             .unwrap();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
 
         let got = db.get_file_by_server_path("srv-root-1", "/a.txt").unwrap();
         assert!(got.is_some());
@@ -1796,13 +1796,13 @@ mod tests {
     #[test]
     fn set_synced_clears_failure_state_and_sets_server_hash() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_failed("r1", "/a.txt", "boom", 999).unwrap();
 
         db.set_synced("r1", "/a.txt", b"newhash").unwrap();
 
         let got = db.get_file("r1", "/a.txt").unwrap().unwrap();
-        assert_eq!(got.sync_status, "synced");
+        assert_eq!(got.sync_status, SyncStatus::Synced);
         assert_eq!(got.server_hash, Some(b"newhash".to_vec()));
         assert_eq!(got.attempt_count, 0);
         assert!(got.last_error.is_none());
@@ -1815,7 +1815,7 @@ mod tests {
         db.upsert_synced_with_version("r1", "/a.txt", 10, 100, b"h", 3).unwrap();
 
         let got = db.get_file("r1", "/a.txt").unwrap().unwrap();
-        assert_eq!(got.sync_status, "synced");
+        assert_eq!(got.sync_status, SyncStatus::Synced);
         assert_eq!(got.server_version, 3);
         assert_eq!(got.content_hash, b"h");
         assert_eq!(got.server_hash, Some(b"h".to_vec()), "hash doubles as content_hash and server_hash");
@@ -1829,13 +1829,13 @@ mod tests {
     #[test]
     fn set_synced_with_version_stores_version_and_clears_failure() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_failed("r1", "/a.txt", "boom", 999).unwrap();
 
         db.set_synced_with_version("r1", "/a.txt", b"srvhash", 7).unwrap();
 
         let got = db.get_file("r1", "/a.txt").unwrap().unwrap();
-        assert_eq!(got.sync_status, "synced");
+        assert_eq!(got.sync_status, SyncStatus::Synced);
         assert_eq!(got.server_version, 7);
         assert_eq!(got.attempt_count, 0);
     }
@@ -1843,26 +1843,26 @@ mod tests {
     #[test]
     fn resolve_conflict_pending_reuploads_local_bytes() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "conflict", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Conflict, None).unwrap();
         db.set_conflict("r1", "/a.txt", "/copy/a.conflict.1").unwrap();
 
         db.resolve_conflict("r1", "/a.txt", true).unwrap();
 
         let got = db.get_file("r1", "/a.txt").unwrap().unwrap();
-        assert_eq!(got.sync_status, "pending");
+        assert_eq!(got.sync_status, SyncStatus::Pending);
         assert_eq!(db.conflict_copy_path("r1", "/a.txt").unwrap(), None, "resolve must clear the stored copy path");
     }
 
     #[test]
     fn resolve_conflict_not_pending_keeps_server_version() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"local-hash", "conflict", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"local-hash", SyncStatus::Conflict, None).unwrap();
         db.set_conflict("r1", "/a.txt", "/copy/a.conflict.1").unwrap();
 
         db.resolve_conflict("r1", "/a.txt", false).unwrap();
 
         let got = db.get_file("r1", "/a.txt").unwrap().unwrap();
-        assert_eq!(got.sync_status, "synced");
+        assert_eq!(got.sync_status, SyncStatus::Synced);
         assert_eq!(got.server_hash, Some(b"local-hash".to_vec()), "server_hash must be aligned with content_hash");
         assert_eq!(db.conflict_copy_path("r1", "/a.txt").unwrap(), None);
     }
@@ -1872,14 +1872,14 @@ mod tests {
         let db = test_db();
         assert_eq!(db.conflict_copy_path("r1", "/missing.txt").unwrap(), None);
 
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         assert_eq!(db.conflict_copy_path("r1", "/a.txt").unwrap(), None, "no conflict set yet -- must be None, not an error");
     }
 
     #[test]
     fn delete_file_record_removes_the_row() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
 
         db.delete_file_record("r1", "/a.txt").unwrap();
 
@@ -1889,7 +1889,7 @@ mod tests {
     #[test]
     fn rename_file_updates_path_in_place() {
         let db = test_db();
-        db.upsert_file("r1", "/old.txt", 5, 5, b"h", "synced", None).unwrap();
+        db.upsert_file("r1", "/old.txt", 5, 5, b"h", SyncStatus::Synced, None).unwrap();
 
         db.rename_file("r1", "/old.txt", "/new.txt").unwrap();
 
@@ -1906,10 +1906,10 @@ mod tests {
     #[test]
     fn rename_file_moves_the_whole_subtree() {
         let db = test_db();
-        db.upsert_dir("r1", "/dir", "synced").unwrap();
-        db.upsert_file("r1", "/dir/a.txt", 1, 1, b"a", "synced", Some(b"a")).unwrap();
-        db.upsert_file("r1", "/dir/deep/b.txt", 2, 2, b"b", "synced", Some(b"b")).unwrap();
-        db.upsert_file("r1", "/other.txt", 3, 3, b"c", "synced", None).unwrap();
+        db.upsert_dir("r1", "/dir", SyncStatus::Synced).unwrap();
+        db.upsert_file("r1", "/dir/a.txt", 1, 1, b"a", SyncStatus::Synced, Some(b"a")).unwrap();
+        db.upsert_file("r1", "/dir/deep/b.txt", 2, 2, b"b", SyncStatus::Synced, Some(b"b")).unwrap();
+        db.upsert_file("r1", "/other.txt", 3, 3, b"c", SyncStatus::Synced, None).unwrap();
 
         db.rename_file("r1", "/dir", "/moved").unwrap();
 
@@ -1934,8 +1934,8 @@ mod tests {
     #[test]
     fn rename_file_leaves_a_prefix_sharing_sibling_alone() {
         let db = test_db();
-        db.upsert_file("r1", "/dir/a.txt", 1, 1, b"a", "synced", None).unwrap();
-        db.upsert_file("r1", "/dir2/b.txt", 2, 2, b"b", "synced", None).unwrap();
+        db.upsert_file("r1", "/dir/a.txt", 1, 1, b"a", SyncStatus::Synced, None).unwrap();
+        db.upsert_file("r1", "/dir2/b.txt", 2, 2, b"b", SyncStatus::Synced, None).unwrap();
 
         db.rename_file("r1", "/dir", "/moved").unwrap();
 
@@ -1951,14 +1951,14 @@ mod tests {
     #[test]
     fn rename_file_replaces_stale_rows_at_the_destination() {
         let db = test_db();
-        db.upsert_file("r1", "/dir/a.txt", 1, 1, b"real", "synced", Some(b"real")).unwrap();
+        db.upsert_file("r1", "/dir/a.txt", 1, 1, b"real", SyncStatus::Synced, Some(b"real")).unwrap();
         // What a walk would have staged for the same content at its new path.
-        db.upsert_file("r1", "/moved/a.txt", 1, 1, b"real", "pending", None).unwrap();
+        db.upsert_file("r1", "/moved/a.txt", 1, 1, b"real", SyncStatus::Pending, None).unwrap();
 
         db.rename_file("r1", "/dir", "/moved").unwrap();
 
         let got = db.get_file("r1", "/moved/a.txt").unwrap().unwrap();
-        assert_eq!(got.sync_status, "synced",
+        assert_eq!(got.sync_status, SyncStatus::Synced,
             "the moved row wins over the walk's blind-upload duplicate");
         assert_eq!(got.server_hash, Some(b"real".to_vec()));
         assert!(db.get_file("r1", "/dir/a.txt").unwrap().is_none());
@@ -1975,7 +1975,7 @@ mod tests {
     #[test]
     fn rename_file_clears_pending_incoming_delete_status() {
         let db = test_db();
-        db.upsert_file("r1", "/old.txt", 5, 5, b"h", "synced", None).unwrap();
+        db.upsert_file("r1", "/old.txt", 5, 5, b"h", SyncStatus::Synced, None).unwrap();
         db.set_server_file_id("r1", "/old.txt", "srv-1").unwrap();
         db.mark_pending_incoming_delete("r1", "/old.txt").unwrap();
 
@@ -1988,7 +1988,7 @@ mod tests {
         db.rename_file("r1", "/old.txt", "/new.txt").unwrap();
 
         let got = db.get_file("r1", "/new.txt").unwrap().unwrap();
-        assert_eq!(got.sync_status, "synced",
+        assert_eq!(got.sync_status, SyncStatus::Synced,
             "a renamed row was not actually deleted -- the stale staging flag must not survive the move");
         assert!(db.list_pending_incoming_deletes("r1").unwrap().is_empty(),
             "the flush step must not find anything to remove at the new path");
@@ -1999,8 +1999,8 @@ mod tests {
     #[test]
     fn rename_file_escapes_percent_and_underscore_in_the_path() {
         let db = test_db();
-        db.upsert_file("r1", "/50%_off/a.txt", 1, 1, b"a", "synced", None).unwrap();
-        db.upsert_file("r1", "/50X_off/b.txt", 2, 2, b"b", "synced", None).unwrap();
+        db.upsert_file("r1", "/50%_off/a.txt", 1, 1, b"a", SyncStatus::Synced, None).unwrap();
+        db.upsert_file("r1", "/50X_off/b.txt", 2, 2, b"b", SyncStatus::Synced, None).unwrap();
 
         db.rename_file("r1", "/50%_off", "/sale").unwrap();
 
@@ -2014,14 +2014,14 @@ mod tests {
     #[test]
     fn list_unsynced_under_finds_every_state_at_every_depth() {
         let db = test_db();
-        db.upsert_file("r1", "/dir/queued.txt",        1, 1, b"a", "pending",              None).unwrap();
-        db.upsert_file("r1", "/dir/deep/stuck.txt",    1, 1, b"b", "pending_failed",       None).unwrap();
-        db.upsert_file("r1", "/dir/blocked.txt",       1, 1, b"c", "blocked_remote_quota", None).unwrap();
-        db.upsert_file("r1", "/dir/open.txt",          1, 1, b"d", "conflict",             None).unwrap();
-        db.upsert_file("r1", "/dir/done.txt",          1, 1, b"e", "synced",               None).unwrap();
-        db.upsert_file("r1", "/dir/removed.txt",       1, 1, b"f", "pending_delete",       None).unwrap();
-        db.upsert_dir("r1", "/dir/deep", "pending").unwrap();
-        db.upsert_file("r1", "/elsewhere/queued.txt",  1, 1, b"g", "pending",              None).unwrap();
+        db.upsert_file("r1", "/dir/queued.txt",        1, 1, b"a", SyncStatus::Pending,              None).unwrap();
+        db.upsert_file("r1", "/dir/deep/stuck.txt",    1, 1, b"b", SyncStatus::PendingFailed,       None).unwrap();
+        db.upsert_file("r1", "/dir/blocked.txt",       1, 1, b"c", SyncStatus::BlockedRemoteQuota, None).unwrap();
+        db.upsert_file("r1", "/dir/open.txt",          1, 1, b"d", SyncStatus::Conflict,             None).unwrap();
+        db.upsert_file("r1", "/dir/done.txt",          1, 1, b"e", SyncStatus::Synced,               None).unwrap();
+        db.upsert_file("r1", "/dir/removed.txt",       1, 1, b"f", SyncStatus::PendingDelete,       None).unwrap();
+        db.upsert_dir("r1", "/dir/deep", SyncStatus::Pending).unwrap();
+        db.upsert_file("r1", "/elsewhere/queued.txt",  1, 1, b"g", SyncStatus::Pending,              None).unwrap();
 
         let got = db.list_unsynced_under("r1", "/dir").unwrap();
 
@@ -2038,8 +2038,8 @@ mod tests {
     #[test]
     fn list_unsynced_under_is_empty_when_everything_is_settled() {
         let db = test_db();
-        db.upsert_file("r1", "/dir/done.txt", 1, 1, b"a", "synced", None).unwrap();
-        db.upsert_dir("r1", "/dir/sub", "pending").unwrap();
+        db.upsert_file("r1", "/dir/done.txt", 1, 1, b"a", SyncStatus::Synced, None).unwrap();
+        db.upsert_dir("r1", "/dir/sub", SyncStatus::Pending).unwrap();
 
         assert!(db.list_unsynced_under("r1", "/dir").unwrap().is_empty());
     }
@@ -2048,7 +2048,7 @@ mod tests {
     #[test]
     fn list_unsynced_under_ignores_a_prefix_sharing_sibling() {
         let db = test_db();
-        db.upsert_file("r1", "/dir2/queued.txt", 1, 1, b"a", "pending", None).unwrap();
+        db.upsert_file("r1", "/dir2/queued.txt", 1, 1, b"a", SyncStatus::Pending, None).unwrap();
 
         assert!(db.list_unsynced_under("r1", "/dir").unwrap().is_empty());
     }
@@ -2057,9 +2057,9 @@ mod tests {
     #[test]
     fn set_and_list_server_file_ids_skips_rows_without_one() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "synced", None).unwrap();
-        db.upsert_file("r1", "/b.txt", 1, 1, b"h", "synced", None).unwrap();
-        db.upsert_dir("r1", "/sub", "synced").unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
+        db.upsert_file("r1", "/b.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
+        db.upsert_dir("r1", "/sub", SyncStatus::Synced).unwrap();
         db.set_server_file_id("r1", "/a.txt", "id-a").unwrap();
         db.set_server_file_id("r1", "/sub", "id-sub").unwrap();
 
@@ -2078,11 +2078,11 @@ mod tests {
     #[test]
     fn set_failed_increments_attempt_count_and_schedules_retry() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
 
         db.set_failed("r1", "/a.txt", "first failure", 100).unwrap();
         let got = db.get_file("r1", "/a.txt").unwrap().unwrap();
-        assert_eq!(got.sync_status, "pending_failed");
+        assert_eq!(got.sync_status, SyncStatus::PendingFailed);
         assert_eq!(got.attempt_count, 1);
         assert_eq!(got.last_error, Some("first failure".to_string()));
         assert_eq!(got.next_retry_at, Some(100));
@@ -2096,13 +2096,13 @@ mod tests {
     #[test]
     fn set_blocked_remote_quota_leaves_attempt_count_untouched() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_failed("r1", "/a.txt", "e", 50).unwrap();
 
         db.set_blocked_remote_quota("r1", "/a.txt", 999).unwrap();
 
         let got = db.get_file("r1", "/a.txt").unwrap().unwrap();
-        assert_eq!(got.sync_status, "blocked_remote_quota");
+        assert_eq!(got.sync_status, SyncStatus::BlockedRemoteQuota);
         assert_eq!(got.next_retry_at, Some(999));
         assert_eq!(got.attempt_count, 1, "quota-block is not a client failure -- attempt_count must not bump");
     }
@@ -2112,14 +2112,14 @@ mod tests {
     #[test]
     fn set_in_use_leaves_attempt_count_untouched_and_reports_entry_once() {
         let db = test_db();
-        db.upsert_file("r1", "/a.accdb", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.accdb", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_failed("r1", "/a.accdb", "e", 50).unwrap();
 
         assert!(db.set_in_use("r1", "/a.accdb", "offen", 999).unwrap(), "first deferral enters the state");
         assert!(!db.set_in_use("r1", "/a.accdb", "offen", 1059).unwrap(), "a retry is no new entry");
 
         let got = db.get_file("r1", "/a.accdb").unwrap().unwrap();
-        assert_eq!(got.sync_status, "in_use");
+        assert_eq!(got.sync_status, SyncStatus::InUse);
         assert_eq!(got.next_retry_at, Some(1059));
         assert_eq!(got.last_error.as_deref(), Some("offen"));
         assert_eq!(got.attempt_count, 1, "in_use is not a client failure -- attempt_count must not bump");
@@ -2130,9 +2130,9 @@ mod tests {
         let db = test_db();
         let now = chrono::Utc::now().timestamp();
         db.upsert_sync_root("r1", "Active", "/r1", "srv1", "eager", false, super::super::ROOT_KIND_OWNED).unwrap();
-        db.upsert_file("r1", "/due.accdb", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/due.accdb", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_in_use("r1", "/due.accdb", "offen", now - 1).unwrap();
-        db.upsert_file("r1", "/later.accdb", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/later.accdb", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_in_use("r1", "/later.accdb", "offen", now + 10_000).unwrap();
 
         let batch: Vec<String> = db.list_pending_batch("r1", 10).unwrap().into_iter().map(|f| f.path).collect();
@@ -2149,13 +2149,13 @@ mod tests {
     #[test]
     fn reset_failed_clears_failure_state_back_to_pending() {
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.set_failed("r1", "/a.txt", "boom", 999).unwrap();
 
         db.reset_failed("r1", "/a.txt").unwrap();
 
         let got = db.get_file("r1", "/a.txt").unwrap().unwrap();
-        assert_eq!(got.sync_status, "pending");
+        assert_eq!(got.sync_status, SyncStatus::Pending);
         assert_eq!(got.attempt_count, 0);
         assert!(got.last_error.is_none());
         assert!(got.next_retry_at.is_none());

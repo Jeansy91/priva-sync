@@ -151,6 +151,7 @@ pub(super) fn materialise_conflict(
 
 #[cfg(test)]
 mod tests {
+    use crate::db::SyncStatus;
     use super::*;
     use std::cell::Cell;
 
@@ -205,14 +206,14 @@ mod tests {
         let local_path = dir.path().join("a.txt");
         std::fs::write(&local_path, b"same content").unwrap();
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 12, 1, b"stale", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 12, 1, b"stale", SyncStatus::Pending, None).unwrap();
         let server_hash = hex::encode(blake3::hash(b"same content").as_bytes());
 
         let settled = settle_upload_conflict_if_identical(&db, "r1", "/a.txt", &local_path, 9, &server_hash);
 
         assert!(settled);
         let row = db.get_file("r1", "/a.txt").unwrap().unwrap();
-        assert_eq!(row.sync_status, "synced");
+        assert_eq!(row.sync_status, SyncStatus::Synced);
         assert_eq!(row.server_version, 9);
         assert!(!make_conflict_path(&local_path).exists());
     }
@@ -223,18 +224,18 @@ mod tests {
         let local_path = dir.path().join("a.txt");
         std::fs::write(&local_path, b"mine").unwrap();
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 4, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 4, 1, b"h", SyncStatus::Pending, None).unwrap();
         let server_hash = hex::encode(blake3::hash(b"theirs").as_bytes());
 
         assert!(!settle_upload_conflict_if_identical(&db, "r1", "/a.txt", &local_path, 9, &server_hash));
-        assert_eq!(db.get_file("r1", "/a.txt").unwrap().unwrap().sync_status, "pending");
+        assert_eq!(db.get_file("r1", "/a.txt").unwrap().unwrap().sync_status, SyncStatus::Pending);
     }
 
     #[test]
     fn settle_upload_conflict_treats_unreadable_local_file_as_real_conflict() {
         let dir = tempfile::tempdir().unwrap();
         let db = test_db();
-        db.upsert_file("r1", "/a.txt", 4, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 4, 1, b"h", SyncStatus::Pending, None).unwrap();
         let server_hash = hex::encode(blake3::hash(b"x").as_bytes());
 
         assert!(!settle_upload_conflict_if_identical(

@@ -233,6 +233,7 @@ impl LocalDb {
 
 #[cfg(test)]
 mod tests {
+    use crate::db::SyncStatus;
     use super::*;
 
     fn test_db() -> LocalDb {
@@ -355,19 +356,19 @@ mod tests {
         assert!(!root_is_skipped(&db, "r1"));
 
         db.set_sync_root_paused("r1", true).unwrap();
-        db.upsert_file("r1", "/a.txt", 0, 0, &[], "pending_delete", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 0, 0, &[], SyncStatus::PendingDelete, None).unwrap();
         assert!(root_is_skipped(&db, "r1"), "paused: rows exist but are not sent");
 
         db.remove_sync_root("r1").unwrap();
         assert!(root_is_skipped(&db, "r1"), "removed: a batch already read is not sent");
 
         // A late watcher event, staged against a stale roots snapshot.
-        db.upsert_file("r1", "/b.txt", 0, 0, &[], "pending_delete", None).unwrap();
+        db.upsert_file("r1", "/b.txt", 0, 0, &[], SyncStatus::PendingDelete, None).unwrap();
         add();
         assert_eq!(db.count_pending_deletes("r1").unwrap(), 0, "the re-added root starts clean");
 
         // An update of an existing root keeps its queue.
-        db.upsert_file("r1", "/c.txt", 0, 0, &[], "pending_delete", None).unwrap();
+        db.upsert_file("r1", "/c.txt", 0, 0, &[], SyncStatus::PendingDelete, None).unwrap();
         add();
         assert_eq!(db.count_pending_deletes("r1").unwrap(), 1);
     }
@@ -376,8 +377,8 @@ mod tests {
     fn clear_pending_deletes_only_removes_pending_delete_rows() {
         let db = test_db();
         db.upsert_sync_root("r1", "R", "/r", "srv", "eager", false, super::super::ROOT_KIND_OWNED).unwrap();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending_delete", None).unwrap();
-        db.upsert_file("r1", "/b.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::PendingDelete, None).unwrap();
+        db.upsert_file("r1", "/b.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
 
         let removed = db.clear_pending_deletes("r1").unwrap();
 
@@ -439,7 +440,7 @@ mod tests {
     fn remove_sync_root_cascades_files_failed_changes_and_config() {
         let db = test_db();
         db.upsert_sync_root("r1", "R", "/r", "srv", "eager", false, super::super::ROOT_KIND_OWNED).unwrap();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", "pending", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.record_failed_server_change("r1", "/a.txt", "e", 1).unwrap();
         db.config_set("last_sync_r1", "1").unwrap();
         db.set_bulk_delete_confirmed("r1").unwrap();

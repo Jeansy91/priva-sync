@@ -1,3 +1,4 @@
+use crate::db::SyncStatus;
 use anyhow::Result;
 use std::path::Path;
 use std::sync::Arc;
@@ -377,8 +378,8 @@ impl SyncEngine {
                     LocalChange::Modified
                 })
             }
-            None => Ok(match f.sync_status.as_str() {
-                "pending_delete" => LocalChange::Deleted,
+            None => Ok(match f.sync_status {
+                SyncStatus::PendingDelete => LocalChange::Deleted,
                 _ => LocalChange::None,
             }),
         }
@@ -401,7 +402,7 @@ pub(crate) fn apply_server_dir_entry(
 
     std::fs::create_dir_all(&local_path)?;
 
-    db.upsert_dir(&root.id, &entry.path, "synced")?;
+    db.upsert_dir(&root.id, &entry.path, SyncStatus::Synced)?;
     Ok(())
 }
 
@@ -449,7 +450,7 @@ pub(crate) fn adopt_server_files(
         // every byte to re-derive it — the whole root, on every restart.
         let known = db.get_file(&root.id, &entry.path)?;
         if known.is_some_and(|f| {
-            f.sync_status == "synced" && Some(f.server_version) == entry.server_version
+            f.sync_status == SyncStatus::Synced && Some(f.server_version) == entry.server_version
         }) {
             continue;
         }
@@ -529,7 +530,7 @@ mod tests {
         let tmp = temp_dir();
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
 
-        db.upsert_file("m1", "/a.txt", 5, 0, &[1, 2, 3], "pending", None)
+        db.upsert_file("m1", "/a.txt", 5, 0, &[1, 2, 3], SyncStatus::Pending, None)
             .unwrap();
         let past = chrono::Utc::now().timestamp() - 10;
         db.set_blocked_remote_quota("m1", "/a.txt", past).unwrap();
@@ -541,7 +542,7 @@ mod tests {
         );
 
         // A not-yet-due block must stay out of the pending set.
-        db.upsert_file("m1", "/b.txt", 5, 0, &[4, 5, 6], "pending", None)
+        db.upsert_file("m1", "/b.txt", 5, 0, &[4, 5, 6], SyncStatus::Pending, None)
             .unwrap();
         let future = chrono::Utc::now().timestamp() + 3600;
         db.set_blocked_remote_quota("m1", "/b.txt", future).unwrap();
@@ -744,7 +745,7 @@ mod tests {
             .unwrap()
             .expect("DB sollte Eintrag haben");
         assert!(rec.is_dir, "is_dir muss true sein");
-        assert_eq!(rec.sync_status, "synced");
+        assert_eq!(rec.sync_status, SyncStatus::Synced);
     }
 
     /// Re-adding a root over pre-existing local files must NOT blind-upload
@@ -783,7 +784,7 @@ mod tests {
 
         let rec = db.get_file(&root.id, "/a.txt").unwrap().expect("db row");
         assert_eq!(
-            rec.sync_status, "synced",
+            rec.sync_status, SyncStatus::Synced,
             "adopted file must be synced, not pending"
         );
         assert_eq!(
@@ -795,7 +796,7 @@ mod tests {
         reconcile_local_inner(&db, &root).unwrap();
         let rec2 = db.get_file(&root.id, "/a.txt").unwrap().unwrap();
         assert_eq!(
-            rec2.sync_status, "synced",
+            rec2.sync_status, SyncStatus::Synced,
             "reconcile must not re-stage an adopted file as pending"
         );
     }

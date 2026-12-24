@@ -20,6 +20,7 @@
 //! in ADR-0037): each level's diff is a same-directory name-set comparison,
 //! not a merge of two independently-ordered walks.
 
+use crate::db::SyncStatus;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -461,7 +462,7 @@ async fn walk_once(
                 continue;
             }
             info!("local deletion detected: {}", db_path);
-            db.upsert_file(&root.id, &db_path, 0, 0, &[], "pending_delete", None)?;
+            db.upsert_file(&root.id, &db_path, 0, 0, &[], SyncStatus::PendingDelete, None)?;
         }
     }
 
@@ -616,7 +617,7 @@ fn reconcile_directory(
                 continue;
             }
             info!("local deletion detected: {}", db_path);
-            db.upsert_file(&root.id, &db_path, 0, 0, &[], "pending_delete", None)?;
+            db.upsert_file(&root.id, &db_path, 0, 0, &[], SyncStatus::PendingDelete, None)?;
         }
     }
 
@@ -631,16 +632,16 @@ fn reconcile_directory(
     }
 
     if let Ok(Some(known)) = db.get_file(&root.id, dir_path) {
-        if known.is_dir && known.sync_status == "synced" {
+        if known.is_dir && known.sync_status == SyncStatus::Synced {
             return Ok(true);
         }
-        if known.is_dir && known.sync_status == "pending" {
+        if known.is_dir && known.sync_status == SyncStatus::Pending {
             info!("reconcile: dir already pending: {}", dir_path);
             return Ok(true);
         }
     }
     info!("reconcile: staging empty dir for upload: {}", dir_path);
-    db.upsert_dir(&root.id, dir_path, "pending")?;
+    db.upsert_dir(&root.id, dir_path, SyncStatus::Pending)?;
     Ok(true)
 }
 
@@ -685,7 +686,7 @@ fn reconcile_one_file_entry(
     // file matches the server, silently dropping the conflict (and orphaning
     // its .conflict copy).
     if let Ok(Some(known)) = db.get_file(&root.id, &rel) {
-        if known.sync_status == "conflict" {
+        if known.sync_status == SyncStatus::Conflict {
             return Ok(true);
         }
     }
@@ -698,7 +699,7 @@ fn reconcile_one_file_entry(
         .as_secs() as i64;
 
     if let Ok(Some(known)) = db.get_file(&root.id, &rel) {
-        if known.sync_status == "synced"
+        if known.sync_status == SyncStatus::Synced
             && known.size  == size
             && known.mtime == mtime
         {
@@ -723,14 +724,14 @@ fn reconcile_one_file_entry(
     if let Ok(Some(known)) = db.get_file(&root.id, &rel) {
         if known.server_hash.as_deref() == Some(hash.as_slice()) {
             let _ = db.upsert_file(
-                &root.id, &rel, size, mtime, &hash, "synced",
+                &root.id, &rel, size, mtime, &hash, SyncStatus::Synced,
                 known.server_hash.as_deref(),
             );
             return Ok(true);
         }
     }
 
-    db.upsert_file(&root.id, &rel, size, mtime, &hash, "pending", None)?;
+    db.upsert_file(&root.id, &rel, size, mtime, &hash, SyncStatus::Pending, None)?;
     Ok(true)
 }
 
@@ -833,7 +834,7 @@ mod tests {
 
         // Row predates the ignore pattern, as if synced before the user
         // excluded it.
-        db.upsert_file(&root.id, "/scratch.bak", 4, 1, b"h", "synced", Some(b"h")).unwrap();
+        db.upsert_file(&root.id, "/scratch.bak", 4, 1, b"h", SyncStatus::Synced, Some(b"h")).unwrap();
 
         // Phase 1 -- mirrors the "process now" branch while the file still
         // exists. An ignored file must not be marked seen.
@@ -855,12 +856,12 @@ mod tests {
             if top_level_seen.contains(&db_path) { continue; }
             let local_child = root_path.join(db_path.trim_start_matches('/'));
             if !local_child.exists() {
-                db.upsert_file(&root.id, &db_path, 0, 0, &[], "pending_delete", None).unwrap();
+                db.upsert_file(&root.id, &db_path, 0, 0, &[], SyncStatus::PendingDelete, None).unwrap();
             }
         }
 
         let row = db.get_file(&root.id, "/scratch.bak").unwrap().unwrap();
-        assert_eq!(row.sync_status, "pending_delete",
+        assert_eq!(row.sync_status, SyncStatus::PendingDelete,
             "an ignored file deleted mid-pass must still be detected -- the bug this guards \
              against: unconditionally marking it \"seen\" when processed would make this \
              permanently invisible even though it correctly reflects real on-disk state by \
@@ -890,7 +891,7 @@ mod tests {
         let dir = files.iter().find(|f| f.path == "/empty-folder")
             .expect("leeres Verzeichnis sollte im DB-Index erscheinen");
         assert!(dir.is_dir, "is_dir muss true sein fuer ein Verzeichnis");
-        assert_eq!(dir.sync_status, "pending");
+        assert_eq!(dir.sync_status, SyncStatus::Pending);
     }
 
     /// The core reason for the hierarchical redesign (ADR-0037): a deletion
@@ -909,15 +910,15 @@ mod tests {
         // First pass adopts the current tree, including the row that will
         // then be deleted from disk.
         reconcile_local_inner(&db, &root).unwrap();
-        db.upsert_file(&root.id, "/a/b/gone.txt", 4, 1, b"h", "synced", Some(b"h")).unwrap();
+        db.upsert_file(&root.id, "/a/b/gone.txt", 4, 1, b"h", SyncStatus::Synced, Some(b"h")).unwrap();
 
         reconcile_local_inner(&db, &root).unwrap();
 
         let gone = db.get_file(&root.id, "/a/b/gone.txt").unwrap().unwrap();
-        assert_eq!(gone.sync_status, "pending_delete",
+        assert_eq!(gone.sync_status, SyncStatus::PendingDelete,
             "a file removed two levels deep must still be detected as deleted");
         let keep = db.get_file(&root.id, "/a/b/keep.txt").unwrap().unwrap();
-        assert_ne!(keep.sync_status, "pending_delete", "the sibling that's still on disk must be untouched");
+        assert_ne!(keep.sync_status, SyncStatus::PendingDelete, "the sibling that's still on disk must be untouched");
     }
 
     /// A directory that goes from "has content" to "empty" (its only file was
@@ -942,12 +943,12 @@ mod tests {
         reconcile_local_inner(&db, &root).unwrap();
 
         let only = db.get_file(&root.id, "/sub/only.txt").unwrap().unwrap();
-        assert_eq!(only.sync_status, "pending_delete");
+        assert_eq!(only.sync_status, SyncStatus::PendingDelete);
         // /sub itself is now empty on disk -- this pass must stage it.
         let sub = db.get_file(&root.id, "/sub").unwrap()
             .expect("now-empty directory must be staged");
         assert!(sub.is_dir);
-        assert_eq!(sub.sync_status, "pending");
+        assert_eq!(sub.sync_status, SyncStatus::Pending);
     }
 
     /// Nothing under an ignored directory is ever staged. With no negation
@@ -987,13 +988,13 @@ mod tests {
         db.set_ignore_patterns("build/").unwrap();
         let root = sync_root("root-1", &root_path);
         // Synced before the pattern existed, and gone from disk since.
-        db.upsert_file(&root.id, "/build/old.bin", 1, 1, b"h", "synced", None).unwrap();
+        db.upsert_file(&root.id, "/build/old.bin", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
 
         reconcile_local_inner(&db, &root).unwrap();
 
         assert_ne!(
             db.get_file(&root.id, "/build/old.bin").unwrap().unwrap().sync_status,
-            "pending_delete",
+            SyncStatus::PendingDelete,
             "an excluded subtree stages nothing at all, deletions included",
         );
     }
@@ -1020,7 +1021,7 @@ mod tests {
         // Simulate "crashed after completing the first top-level entry":
         // persist a checkpoint for /a.txt without ever running the real walk.
         db.config_set(&format!("reconcile_checkpoint_{}", root.id), "/a.txt").unwrap();
-        db.upsert_file(&root.id, "/a.txt", 5, 1, b"h", "synced", Some(b"h")).unwrap();
+        db.upsert_file(&root.id, "/a.txt", 5, 1, b"h", SyncStatus::Synced, Some(b"h")).unwrap();
 
         // A resumed run must still process b_dir/ and c.txt to completion.
         // reconcile_local_inner doesn't resume (it's the unchunked form), so
@@ -1060,7 +1061,7 @@ mod tests {
             "the file after the checkpoint must still be staged");
         // The skipped entry must be untouched, not re-hashed or re-marked.
         let a = db.get_file(&root.id, "/a.txt").unwrap().unwrap();
-        assert_eq!(a.sync_status, "synced", "the fast-forwarded entry must not be reprocessed");
+        assert_eq!(a.sync_status, SyncStatus::Synced, "the fast-forwarded entry must not be reprocessed");
     }
 
     /// The actual backstop against a diff/scoping bug: a DB row that's never
@@ -1080,13 +1081,13 @@ mod tests {
 
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
         let root = sync_root("root-1", &root_path);
-        db.upsert_file(&root.id, "/old.bak", 10, 1, b"h", "synced", Some(b"h")).unwrap();
+        db.upsert_file(&root.id, "/old.bak", 10, 1, b"h", SyncStatus::Synced, Some(b"h")).unwrap();
         db.set_ignore_patterns("*.bak").unwrap();
 
         reconcile_local_inner(&db, &root).unwrap();
 
         let row = db.get_file(&root.id, "/old.bak").unwrap().unwrap();
-        assert_ne!(row.sync_status, "pending_delete",
+        assert_ne!(row.sync_status, SyncStatus::PendingDelete,
             "a file the diff never marks seen must still survive if it's actually still on \
              disk -- this is the re-stat guard, the real backstop against a scoping/diff bug");
     }
@@ -1127,7 +1128,7 @@ mod tests {
         // path string doesn't literally match the stored NFC one.
         reconcile_local_inner(&db, &root).unwrap();
         let row = db.get_file(&root.id, &expected_path).unwrap().unwrap();
-        assert_ne!(row.sync_status, "pending_delete",
+        assert_ne!(row.sync_status, SyncStatus::PendingDelete,
             "NFD-vs-NFC mismatch must not manifest as a phantom deletion");
     }
 
@@ -1159,9 +1160,9 @@ mod tests {
         reconcile_local_inner(&db, &root).unwrap();
 
         let gone = db.get_file(&root.id, "/f01000.txt").unwrap().unwrap();
-        assert_eq!(gone.sync_status, "pending_delete");
+        assert_eq!(gone.sync_status, SyncStatus::PendingDelete);
         let deleted_count = db.list_all_files(&root.id).unwrap()
-            .iter().filter(|f| f.sync_status == "pending_delete").count();
+            .iter().filter(|f| f.sync_status == SyncStatus::PendingDelete).count();
         assert_eq!(deleted_count, 1,
             "exactly one deletion among 2000 siblings must be detected, no false positives");
     }
@@ -1226,7 +1227,7 @@ mod tests {
         );
         let doc = files.iter().find(|f| f.path == "/doc.txt")
             .expect("non-ignored file must still be staged");
-        assert_eq!(doc.sync_status, "pending");
+        assert_eq!(doc.sync_status, SyncStatus::Pending);
     }
 
     /// On a fresh client (no saved patterns) the built-in default seed is
@@ -1279,13 +1280,13 @@ mod tests {
         let hash  = hash_file(&fpath).unwrap();
         let meta  = std::fs::metadata(&fpath).unwrap();
         let mtime = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
-        db.upsert_file("root-1", "/c.txt", content.len() as i64, mtime, &hash, "synced", Some(&hash)).unwrap();
+        db.upsert_file("root-1", "/c.txt", content.len() as i64, mtime, &hash, SyncStatus::Synced, Some(&hash)).unwrap();
         db.set_conflict("root-1", "/c.txt", "E:/x/c.conflict.20260101_000000.txt").unwrap();
 
         reconcile_local_inner(&db, &root).unwrap();
 
         let f = db.get_file("root-1", "/c.txt").unwrap().unwrap();
-        assert_eq!(f.sync_status, "conflict", "open conflict must not be auto-cleared");
+        assert_eq!(f.sync_status, SyncStatus::Conflict, "open conflict must not be auto-cleared");
         assert_eq!(
             db.conflict_copy_path("root-1", "/c.txt").unwrap().as_deref(),
             Some("E:/x/c.conflict.20260101_000000.txt"),
@@ -1374,8 +1375,8 @@ mod tests {
         let db   = Arc::new(LocalDb::open(tmp.path().join("db.sqlite")).unwrap());
         let root = sync_root("root-1", &root_path);
         // Both rows are tracked; neither file is on disk any more.
-        db.upsert_file(&root.id, "/docs/pulled-away.txt", 1, 1, b"h", "synced", None).unwrap();
-        db.upsert_file(&root.id, "/docs/really-gone.txt", 1, 1, b"h", "synced", None).unwrap();
+        db.upsert_file(&root.id, "/docs/pulled-away.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
+        db.upsert_file(&root.id, "/docs/really-gone.txt", 1, 1, b"h", SyncStatus::Synced, None).unwrap();
 
         let removes = Arc::new(ServerRemoves::default());
         removes.lock().unwrap().insert(
@@ -1388,13 +1389,13 @@ mod tests {
 
         assert_ne!(
             db.get_file(&root.id, "/docs/pulled-away.txt").unwrap().unwrap().sync_status,
-            "pending_delete",
+            SyncStatus::PendingDelete,
             "the pull removed this one — sending the deletion back would delete \
              the server's copy (or, after a rename, the file under its new name)",
         );
         assert_eq!(
             db.get_file(&root.id, "/docs/really-gone.txt").unwrap().unwrap().sync_status,
-            "pending_delete",
+            SyncStatus::PendingDelete,
             "a genuine local deletion right next to it still goes through",
         );
     }

@@ -9,6 +9,8 @@ mod chunked_uploads;
 mod failed_changes;
 mod files;
 mod sync_roots;
+mod sync_status;
+pub use sync_status::SyncStatus;
 
 /// Local SQLite database holding the desktop client's sync state.
 pub struct LocalDb {
@@ -345,7 +347,7 @@ pub struct LocalFile {
     pub size: i64,
     pub mtime: i64,
     pub content_hash: Vec<u8>,
-    pub sync_status: String, // synced | pending | pending_delete | pending_incoming_delete | pending_failed | conflict | disappeared | blocked_remote_quota | in_use
+    pub sync_status: SyncStatus,
     pub server_hash: Option<Vec<u8>>,
     /// Last server_version acknowledged after a successful upload.
     /// -1 means we have never successfully uploaded this file.

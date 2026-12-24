@@ -136,6 +136,7 @@ fn rescue_unsynced_descendants(
 
 #[cfg(test)]
 mod tests {
+    use crate::db::SyncStatus;
     use super::*;
     use crate::test_support::temp_dir;
     use crate::sync::is_server_initiated_remove;
@@ -176,7 +177,7 @@ mod tests {
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
         let file_abs = tmp.path().join("a.txt");
         std::fs::write(&file_abs, b"bytes").unwrap();
-        db.upsert_file("r1", "/a.txt", 5, 1, b"h", "pending_incoming_delete", None).unwrap();
+        db.upsert_file("r1", "/a.txt", 5, 1, b"h", SyncStatus::PendingIncomingDelete, None).unwrap();
 
         let removes: ServerRemoves = std::sync::Mutex::new(std::collections::HashMap::new());
         assert!(!is_server_initiated_remove(&removes, "r1", "/a.txt"), "nothing suppressed before flush");
@@ -199,8 +200,8 @@ mod tests {
         let root = tmp.path().join("root");
         std::fs::create_dir_all(root.join("docs")).unwrap();
         std::fs::write(root.join("docs/a.txt"), b"a").unwrap();
-        db.upsert_dir("r1", "/", "pending_incoming_delete").unwrap();
-        db.upsert_dir("r1", "//docs/", "pending_incoming_delete").unwrap();
+        db.upsert_dir("r1", "/", SyncStatus::PendingIncomingDelete).unwrap();
+        db.upsert_dir("r1", "//docs/", SyncStatus::PendingIncomingDelete).unwrap();
 
         let removes: ServerRemoves = std::sync::Mutex::new(std::collections::HashMap::new());
         let outcome = flush_incoming_deletes(&db, &removes, "r1", &root).unwrap();
@@ -223,8 +224,8 @@ mod tests {
         std::fs::create_dir_all(&dir_abs).unwrap();
         std::fs::write(dir_abs.join("never-uploaded.txt"), b"local only").unwrap();
 
-        db.upsert_dir("r1", "/docs", "pending_incoming_delete").unwrap();
-        db.upsert_file("r1", "/docs/never-uploaded.txt", 10, 1, b"h", "pending", None).unwrap();
+        db.upsert_dir("r1", "/docs", SyncStatus::PendingIncomingDelete).unwrap();
+        db.upsert_file("r1", "/docs/never-uploaded.txt", 10, 1, b"h", SyncStatus::Pending, None).unwrap();
 
         let removes: ServerRemoves = std::sync::Mutex::new(std::collections::HashMap::new());
         let outcome = flush_incoming_deletes(&db, &removes, "r1", tmp.path()).unwrap();
