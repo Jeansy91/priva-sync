@@ -111,8 +111,10 @@ impl World {
         let needs_walk = resolve_disappeared_for_root(&self.db, &(self.fs.clone() as Arc<dyn LocalFs>), &self.api, &self.root)
             .await
             .unwrap();
+        let mut batch = self.db.list_pending_batch("root-1", 1000).unwrap();
+        moves::join_before_upload(&self.db, &*self.fs, &self.root, &mut batch);
         let held = moves::held_paths(&self.db, "root-1").unwrap();
-        for row in self.db.list_pending_batch("root-1", 1000).unwrap() {
+        for row in batch {
             let vanished = row.sync_status == SyncStatus::PendingDelete || !self.abs(&row.path).exists();
             if vanished && !moves::is_held(&held, &row.path) && moves::may_delete(&self.db, &*self.fs, &self.root, &row) {
                 let p = &row.path;
@@ -1382,4 +1384,220 @@ async fn a_refused_repointing_keeps_the_entry_and_blocks_nothing() {
     w.fs.refuse.store(false, std::sync::atomic::Ordering::Relaxed);
     w.cycle().await;
     w.assert_moved("/a.bin", "/b.bin");
+}
+
+// ── a folder taking the place of a deleted one ───────────────────────────────
+
+/// What the server lists directly in `dir`.
+async fn list_mock(w: &mut World, dir: &str, files: &[&str]) -> Mock {
+    let entries: Vec<_> = files.iter().map(|f| serde_json::json!({"path": f, "is_dir": false})).collect();
+    w.server
+        .mock("GET", FILES)
+        .match_query(Matcher::UrlEncoded("path".into(), dir.into()))
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::json!({"entries": entries, "next_cursor": ""}).to_string())
+        .create_async()
+        .await
+}
+
+/// `/altord` goes to the recycle bin and `/neuord` takes its name.
+fn replace_folder(w: &World) {
+    w.folder("/altord", true);
+    w.file_with("/altord/x2.bin", "old x2", true, true);
+    w.file_with("/altord/y1.bin", "old y1", false, true);
+    w.file_with("/altord/y2.bin", "old y2", false, true);
+    w.folder("/neuord", true);
+    w.folder("/neuord/sub", true);
+    w.file_with("/neuord/x2.bin", "new x2", true, true);
+    w.file_with("/neuord/y2.bin", "new y2", false, true);
+
+    std::fs::rename(w.abs("/altord"), w.tmp.path().join("bin")).unwrap();
+    w.gone("/altord");
+    w.mv("/neuord", "/altord");
+    w.gone("/neuord");
+    w.came("/altord");
+}
+
+/// Cycles until the upload of `y2` over the old one is all that is left, stands
+/// in for it, and goes on until nothing is owed.
+async fn settle_folder(w: &World) {
+    for _ in 0..3 {
+        w.cycle().await;
+    }
+    let hash = blake3::hash(b"new y2");
+    w.db.upsert_synced_with_version("root-1", "/altord/y2.bin", 6, 0, hash.as_bytes(), 4).unwrap();
+    w.db.set_file_identity("root-1", "/altord/y2.bin", &w.fs.identity(&w.abs("/altord/y2.bin")).unwrap()).unwrap();
+    for _ in 0..5 {
+        w.cycle().await;
+    }
+    assert!(w.db.list_moves("root-1").unwrap().is_empty());
+    let mut rows: Vec<(String, SyncStatus)> = w.db
+        .list_all_files("root-1")
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.path, r.sync_status))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let want = ["/altord", "/altord/sub", "/altord/x2.bin", "/altord/y2.bin"];
+    assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), want, "{rows:?}");
+    assert!(rows.iter().all(|r| r.1 == SyncStatus::Synced), "{rows:?}");
+}
+
+#[tokio::test]
+async fn a_folder_renamed_onto_a_deleted_one_settles_completely() {
+    let mut w = World::new().await;
+    let file = w.move_mock("/neuord/x2.bin", "/altord/x2.bin", 200).await;
+    let sub = w.move_mock("/neuord/sub", "/altord/sub", 200).await;
+    let replaced = w.delete_mock("/altord/x2.bin").await;
+    let dropped = w.delete_mock("/altord/y1.bin").await;
+    let arrived = w.delete_mock("/neuord/y2.bin").await;
+    let listing = list_mock(&mut w, "/neuord", &[]).await;
+    let folder = w.delete_mock("/neuord").await;
+    let kept = w.server
+        .mock("DELETE", FILES)
+        .match_query(Matcher::UrlEncoded("path".into(), "/altord".into()))
+        .expect(0)
+        .create_async()
+        .await;
+    replace_folder(&w);
+    settle_folder(&w).await;
+    for mock in [file, sub, replaced, dropped, arrived, listing, folder, kept] {
+        mock.assert_async().await;
+    }
+}
+
+#[tokio::test]
+async fn an_emptied_folder_stays_on_a_server_that_has_more_in_it() {
+    let mut w = World::new().await;
+    for (from, to) in [("/neuord/x2.bin", "/altord/x2.bin"), ("/neuord/sub", "/altord/sub")] {
+        w.move_mock(from, to, 200).await;
+    }
+    for rel in ["/altord/x2.bin", "/altord/y1.bin", "/neuord/y2.bin"] {
+        w.delete_mock(rel).await;
+    }
+    let listing = list_mock(&mut w, "/neuord", &["/neuord/from-elsewhere.bin"]).await;
+    let folder = w.server
+        .mock("DELETE", FILES)
+        .match_query(Matcher::UrlEncoded("path".into(), "/neuord".into()))
+        .expect(0)
+        .create_async()
+        .await;
+    replace_folder(&w);
+    settle_folder(&w).await;
+    listing.assert_async().await;
+    folder.assert_async().await;
+}
+
+// ── a swap caught half way ───────────────────────────────────────────────────
+
+const PARKED: &str = "/s2.txt.privasync-swap-1";
+
+/// The names of an online `s1` and a local `s2` swapped, the client caught
+/// between parking `s2` and moving `s1` onto it: the watcher's `To` for the new
+/// `s1` then finds the old row, moves it on and stages a new file.
+fn swap_caught_half_way(w: &World) {
+    w.online("/s1.txt");
+    w.hydrated("/s2.txt");
+    w.mv("/s1.txt", "/tmp-name");
+    w.mv("/s2.txt", "/s1.txt");
+    w.mv("/tmp-name", "/s2.txt");
+    w.gone("/s1.txt");
+    w.gone("/s2.txt");
+    assert!(w.db.record_move("root-1", "/s2.txt", PARKED, false, true).unwrap());
+    w.db.set_status("root-1", PARKED, SyncStatus::Disappeared).unwrap();
+    w.came("/s1.txt");
+    let staged = w.db.get_file("root-1", "/s1.txt").unwrap().unwrap();
+    assert_eq!((staged.sync_status, staged.server_version), (SyncStatus::Pending, -1));
+}
+
+async fn assert_swapped(w: &mut World, mocks: [Mock; 3]) {
+    for _ in 0..3 {
+        w.cycle().await;
+    }
+    for mock in mocks {
+        mock.assert_async().await;
+    }
+    assert!(w.db.get_file("root-1", PARKED).unwrap().is_none());
+    assert!(w.db.list_moves("root-1").unwrap().is_empty());
+    for (rel, was) in [("/s1.txt", "/s2.txt"), ("/s2.txt", "/s1.txt")] {
+        let row = w.db.get_file("root-1", rel).unwrap().unwrap();
+        assert_eq!(row.content_hash, blake3::hash(format!("content of {was}").as_bytes()).as_bytes());
+        assert_eq!(row.sync_status, SyncStatus::Synced, "{rel}");
+    }
+}
+
+async fn swap_mocks(w: &mut World) -> [Mock; 3] {
+    [
+        w.move_mock("/s2.txt", PARKED, 200).await,
+        w.move_mock("/s1.txt", "/s2.txt", 200).await,
+        w.move_mock(PARKED, "/s1.txt", 200).await,
+    ]
+}
+
+#[tokio::test]
+async fn a_parked_row_takes_over_the_file_staged_as_new() {
+    let mut w = World::new().await;
+    let mocks = swap_mocks(&mut w).await;
+    let no_delete = w.no_delete().await;
+    swap_caught_half_way(&w);
+    // Before the batch goes out.
+    let mut batch = w.db.list_pending_batch("root-1", 10).unwrap();
+    moves::join_before_upload(&w.db, &*w.fs, &w.root, &mut batch);
+    assert!(batch.is_empty(), "{batch:?}");
+    assert_eq!(w.db.get_file("root-1", "/s1.txt").unwrap().unwrap().server_version, 3);
+
+    assert_swapped(&mut w, mocks).await;
+    no_delete.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_parked_row_whose_file_is_gone_is_deleted() {
+    let mut w = World::new().await;
+    let parked = w.move_mock("/s2.txt", PARKED, 200).await;
+    let delete = w.delete_mock(PARKED).await;
+    w.hydrated("/s2.txt");
+    w.db.record_move("root-1", "/s2.txt", PARKED, false, true).unwrap();
+    w.db.set_status("root-1", PARKED, SyncStatus::Disappeared).unwrap();
+    std::fs::remove_file(w.abs("/s2.txt")).unwrap();
+    for _ in 0..3 {
+        w.cycle().await;
+    }
+    parked.assert_async().await;
+    delete.assert_async().await;
+    assert!(w.db.get_file("root-1", PARKED).unwrap().is_none());
+}
+
+// ── edited and renamed ───────────────────────────────────────────────────────
+
+/// An editor that drops the placeholder leaves only the identity to go by.
+#[tokio::test]
+async fn an_edited_and_renamed_file_stays_the_same_file_on_the_server() {
+    for (edit_first, to_event) in [(true, true), (false, true), (true, false), (false, false)] {
+        let mut w = World::new().await;
+        w.hydrated("/a.bin");
+        let mv = w.move_mock("/a.bin", "/b.bin", 200).await;
+        let no_delete = w.no_delete().await;
+        let id = w.fs.identity(&w.abs("/a.bin")).unwrap();
+
+        if edit_first {
+            std::fs::write(w.abs("/a.bin"), "edited, and longer").unwrap();
+        }
+        w.mv("/a.bin", "/b.bin");
+        if !edit_first {
+            std::fs::write(w.abs("/b.bin"), "edited, and longer").unwrap();
+        }
+        w.fs.blobs.lock().unwrap().remove(&id);
+        w.gone("/a.bin");
+        if to_event {
+            w.came("/b.bin");
+        }
+        w.cycle().await;
+        w.cycle().await;
+
+        mv.assert_async().await;
+        no_delete.assert_async().await;
+        let row = w.db.get_file("root-1", "/b.bin").unwrap().unwrap();
+        assert_eq!((row.sync_status, row.server_version), (SyncStatus::Pending, 4), "{edit_first} {to_event}");
+        assert!(w.db.get_file("root-1", "/a.bin").unwrap().is_none());
+    }
 }

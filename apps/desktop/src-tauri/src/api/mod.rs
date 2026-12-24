@@ -246,6 +246,21 @@ pub struct PrefixMoveEvent {
     pub seq:        i64,
 }
 
+/// One page of a folder listing.
+#[derive(Debug, Deserialize)]
+pub struct DirPage {
+    pub entries:     Vec<DirEntry>,
+    #[serde(default)]
+    pub next_cursor: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DirEntry {
+    pub path:   String,
+    #[serde(default)]
+    pub is_dir: bool,
+}
+
 /// One page of the changes-feed (ADR-0036), owned sync-root and Shared Mount
 /// alike. `next_cursor` is present only when there is more past this page --
 /// absent means the caller has caught up. `moves` (ADR-0065) carries any

@@ -28,7 +28,7 @@ use super::download::{stage_download, ExpectedContent};
 use super::reconcile_decide::{decide_server_change, is_own_echo, LocalState, ServerChangeAction};
 use super::transfer_decide::{probe_local, LocalPresence};
 use super::reconcile_incoming_delete::{
-    decide_incoming_bulk_delete, settle_incoming_deletes, incoming_wave_looks_suspicious, IncomingBulkDeleteDecision,
+    decide_incoming_bulk_delete, settle_incoming_deletes, incoming_wave_looks_suspicious, IncomingBulkDeleteDecision, Taken,
 };
 use super::retry_decide::{decide_retry_outcome, RetryOutcome};
 
@@ -145,6 +145,7 @@ impl SyncEngine {
         // shrink its own ratio as it goes — same reasoning as the outbound
         // guard's `total_tracked` (ADR-0064).
         let total_tracked = self.db.count_tracked_files(&root.id).unwrap_or(0);
+        let mut taken = Taken::default();
 
         loop {
             let page = self.api
@@ -160,7 +161,7 @@ impl SyncEngine {
             // seq), so "caught up" must check both sources.
             let caught_up = page.changes.is_empty() && page.moves.is_empty();
             if !caught_up {
-                self.apply_changes_batch(root, &page.changes, &page.moves).await?;
+                self.apply_changes_batch(root, &page.changes, &page.moves, &mut taken).await?;
             }
             let (next_cursor, should_continue) = next_pagination_step(cursor, &page);
             cursor = next_cursor;
@@ -233,7 +234,7 @@ impl SyncEngine {
         )
         .await?;
         for entry in &still_there {
-            self.apply_one_change(root, entry).await;
+            self.apply_one_change(root, entry, &taken).await;
         }
         for (rel, conflict_copy) in &outcome.rescued {
             self.app.emit("sync_conflict", serde_json::json!({
@@ -260,6 +261,7 @@ impl SyncEngine {
         root:     &SyncRootEntry,
         changes:  &[crate::api::ServerFileEntry],
         moves:    &[crate::api::PrefixMoveEvent],
+        taken:    &mut Taken,
     ) -> Result<()> {
         let total = changes.len();
         info!("processing {} server change(s) for '{}'", total, root.name);
@@ -284,6 +286,8 @@ impl SyncEngine {
         };
         let plan = merge_prefix_moves(plan, moves);
         self.apply_renames(root, &plan, moves).await;
+        // After the renames: a folder move brings the rows to where they are meant.
+        taken.note(&self.db, &root.id, changes, moves)?;
 
         for (i, entry) in changes.iter().enumerate() {
             if settled_by_rename(&self.db, &root.id, &plan, entry) {
@@ -292,7 +296,7 @@ impl SyncEngine {
 
             let action = if entry.is_deleted { "delete" } else { "download" };
             self.emit_progress(&root.id, i + 1, total, &entry.path, action);
-            self.apply_one_change(root, entry).await;
+            self.apply_one_change(root, entry, taken).await;
             // Per-file Done — UI raeumt den aktiven Slot auf.
             self.emit_progress(&root.id, i + 1, total, &entry.path, "file_done");
         }
@@ -304,14 +308,14 @@ impl SyncEngine {
     /// Apply a single feed entry, recording a retryable failure instead of
     /// propagating one: the cursor moves on regardless, so a lost entry would
     /// never come back on its own.
-    async fn apply_one_change(&self, root: &SyncRootEntry, entry: &crate::api::ServerFileEntry) {
+    async fn apply_one_change(&self, root: &SyncRootEntry, entry: &crate::api::ServerFileEntry, taken: &Taken) {
         // Every server change touches the entry's parent chain on disk —
         // creating, replacing or removing something inside it — which is
         // exactly what clears those directories' Explorer status. Recorded up
         // front so a partially-applied change still gets its folders settled.
         self.mark_dirs_dirty(&root.id, &entry.path, entry.is_dir && !entry.is_deleted);
 
-        if let Err(e) = self.apply_server_change(root, entry).await {
+        if let Err(e) = self.apply_server_change(root, entry, Some(taken)).await {
             record_failure(
                 "apply change", "server_change", &entry.path, &e, 1,
                 |next_retry| {
@@ -431,7 +435,7 @@ impl SyncEngine {
                         info!("retry dropped for '{}' — server has no record of it", row.server_path);
                         let _ = self.db.delete_failed_server_change(row.id);
                     }
-                    RetryOutcome::Apply(entry) => match self.apply_server_change(root, &entry).await {
+                    RetryOutcome::Apply(entry) => match self.apply_server_change(root, &entry, None).await {
                         Ok(()) => {
                             info!("retry succeeded for '{}'", entry.path);
                             let _ = self.db.delete_failed_server_change(row.id);
@@ -459,6 +463,8 @@ impl SyncEngine {
         &self,
         root: &SyncRootEntry,
         entry: &crate::api::ServerFileEntry,
+        // `None` for an answer of the stat endpoint rather than the feed.
+        taken: Option<&Taken>,
     ) -> Result<()> {
         let base = Path::new(&root.local_path);
 
@@ -510,6 +516,15 @@ impl SyncEngine {
             }
         }
 
+        // A name a swap parks a file under for a moment (ADR-0100). Whoever
+        // swapped moves it on; it never becomes a local file.
+        if !entry.is_deleted && moves::is_parked(&entry.path) {
+            return Ok(());
+        }
+        if !entry.is_deleted {
+            self.db.unstage_incoming_delete(&root.id, &entry.path, false)?;
+        }
+
         if takes_over_nfc_file(&self.db, &root.id, base, &entry.path)? {
             warn!(
                 "server path '{}' skipped: it differs only in Unicode normalisation from a \
@@ -531,7 +546,7 @@ impl SyncEngine {
                 }
             }
         } else {
-            return apply_tombstone(&self.db, &root.id, entry);
+            return apply_tombstone(&self.db, &root.id, entry, taken);
         }
 
         // Gather the facts the pure decision needs. `hash_file` only runs
@@ -884,8 +899,17 @@ fn stage_tombstone(db: &crate::db::LocalDb, root_id: &str, path: &str) -> Result
 /// flush every staged path is checked against the server again.
 pub(super) fn apply_tombstone(
     db: &crate::db::LocalDb, root_id: &str, entry: &crate::api::ServerFileEntry,
+    taken: Option<&Taken>,
 ) -> Result<()> {
     let Some(row) = db.get_file(root_id, &entry.path)? else { return Ok(()) };
+    let own = db.server_file_id(root_id, &entry.path)?.as_deref() == Some(entry.id.as_str());
+    match taken {
+        Some(taken) if taken.after(&entry.path, entry.seq) => return Ok(()),
+        // A stat answer is no evidence that the path is empty: an older server
+        // may pick a tombstone beside the live row. Only the row's own file.
+        None if !own => return Ok(()),
+        _ => {}
+    }
     // Our own move onto this path, not yet sent: the tombstone is older.
     if moves::is_held(&moves::held_paths(db, root_id)?, &entry.path) {
         return Ok(());
@@ -893,7 +917,7 @@ pub(super) fn apply_tombstone(
     // Local changes (a new file under a vacated name, an edit, a move or
     // deletion still being judged) only give way to their own file's deletion.
     let settled = matches!(row.sync_status, SyncStatus::Synced | SyncStatus::PendingIncomingDelete);
-    if !settled && db.server_file_id(root_id, &entry.path)?.as_deref() != Some(entry.id.as_str()) {
+    if !settled && !own {
         return Ok(());
     }
     if row.sync_status == SyncStatus::PendingDelete {

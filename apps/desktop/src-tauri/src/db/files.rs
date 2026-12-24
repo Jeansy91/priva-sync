@@ -823,6 +823,21 @@ impl LocalDb {
         Ok(())
     }
 
+    /// The server has something at `path` again (or, with `below`, moved a
+    /// folder there): a delete staged for it, or for a folder above it, is off.
+    pub fn unstage_incoming_delete(&self, sync_root_id: &str, path: &str, below: bool) -> Result<()> {
+        let subtree = format!("{}/%", escape_like(path));
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE local_files SET sync_status = 'synced'
+             WHERE sync_root_id = ?1 AND sync_status = 'pending_incoming_delete'
+               AND (path = ?2 OR substr(?2, 1, length(path) + 1) = path || '/'
+                    OR (?3 AND path LIKE ?4 ESCAPE '\\'))",
+            params![sync_root_id, path, below, subtree],
+        )?;
+        Ok(())
+    }
+
     /// Every row staged as `pending_incoming_delete` for a root --
     /// what the flush step actually removes from disk + DB once a pull
     /// cycle clears the guard without tripping it.

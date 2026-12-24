@@ -75,11 +75,32 @@ solange die Datei unter einem anderen Namen im selben Sync Root liegt.
   sich und übergeht ihn, sonst träfe er einen neuen Ordner unter dem alten Namen.
 - **Tombstones sind nur ein Hinweis.** Ein Move hinterlässt im Feed am
   verlassenen Pfad einen Tombstone mit neuer Id; steht dort inzwischen eine
-  andere Datei, träfe er sie. Deshalb fragt der Client unmittelbar vor dem
-  Löschen alle vorgemerkten Pfade gebündelt beim Server ab: Was dort noch
-  lebt, bleibt, und ohne Antwort bleibt alles vorgemerkt. Eine Zeile mit
-  eigenen Änderungen wird zudem nur vorgemerkt, wenn die Id des Tombstones zu
-  ihr passt, und Pfade mit offenem Auftrag werden nicht geleert.
+  andere Datei, träfe er sie. Maßgeblich ist die Reihenfolge des Feeds: Ein
+  lebender Eintrag oder ein Ordner-Move mit höherer `seq` am selben Pfad (oder
+  darunter) hebt die Vormerkung auf, egal auf welcher Seite er kommt und was
+  beim Anwenden aus ihm wird. Gelöscht wird erst nach der letzten Seite, und
+  vorher fragt der Client alle vorgemerkten Pfade gebündelt ab: Was lebt,
+  bleibt, ohne Antwort bleibt alles vorgemerkt.
+- **Eine Stat-Antwort „gelöscht“ belegt nichts.** Ein Pfad trägt neben der
+  lebenden Zeile Tombstones früherer Dateien, und ältere Server antworten mit
+  irgendeiner davon. Der Server liefert jetzt die lebende, sonst die neueste
+  Zeile. Der Client bleibt auch ohne das sicher: Der Retry-Lauf merkt eine
+  Löschung nur vor, wenn die Id die der Zeile ist, ein Move gilt erst bei
+  unbekanntem Pfad als ohne Quelle, und ein freier Name muss ganz ohne
+  Geschichte sein. Der Fall „aus dem Mount hinausverschoben“ (fremde Id, kein
+  lebender Eintrag) wird über den Feed weiterhin gelöscht.
+- **Ordner, die in einem vorhandenen aufgehen** (Ordner gelöscht, ein anderer
+  bekommt seinen Namen), werden Eintrag für Eintrag verschoben. Fehlende
+  Dateien darunter werden wie jede andere verschwundene beurteilt. Den leeren
+  Quellordner löscht der Client erst, wenn die Auflistung des Servers darunter
+  nur noch Ordner zeigt, denn ein Ordner-DELETE nimmt alles mit.
+- **Geparkte Namen** (`.privasync-swap-`, beim Tausch zweier Namen) legt der
+  Pull nie lokal an. Wird die Datei einer verschwundenen Zeile inzwischen als
+  neue vorgemerkt (gleiche Identität, nie hochgeladen), übernimmt unmittelbar
+  vor dem Upload die Zeile sie, statt eine zweite Datei anzulegen.
+- **Identität genügt, wenn der alte Pfad leer ist.** Eine bearbeitete und
+  umbenannte Datei bestätigt weder Inhalt noch sicher ihr Blob; die
+  NTFS-Datei-Id trägt eine Sequenznummer und benennt nur diese eine Datei.
 - **Versionen beim Empfänger.** Der Server erhöht `server_version` jeder
   verschobenen Zeile, die Nachfahren erscheinen aber nicht im Feed. Der Client
   erhöht sie beim Anwenden eines Präfix-Ereignisses selbst, einmal je Ereignis;

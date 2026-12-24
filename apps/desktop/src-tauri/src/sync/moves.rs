@@ -47,6 +47,13 @@ pub(super) enum Verdict {
     NeedsWalk,
 }
 
+const PARKED: &str = ".privasync-swap-";
+
+/// Whether `path` is, or is inside, a name a swap parks an entry under.
+pub(super) fn is_parked(path: &str) -> bool {
+    path.contains(PARKED)
+}
+
 fn under(path: &str, dir: &str) -> bool {
     path == dir || path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
 }
@@ -144,7 +151,9 @@ pub(super) fn verdict(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row:
                     }
                 } else if row.is_dir {
                     return Ok(Verdict::Moved(to));
-                } else if confirms(fs, row, found) {
+                // An identity names one file, edited or not: with nothing
+                // left at the old path that is enough.
+                } else if !occupied || confirms(fs, row, found) {
                     // A new file at the old path and the old one kept under
                     // another name is how editors save: an overwrite, unless
                     // the old content only exists on the server.
@@ -216,7 +225,7 @@ pub(super) fn verdict(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row:
                         if fs.is_dehydrated(&found) {
                             return Ok(Verdict::Hold);
                         }
-                    } else if confirms(fs, child, &found) {
+                    } else if !row_abs(db, root, &child.path)?.try_exists()? || confirms(fs, child, &found) {
                         moves.push((child.path.clone(), to));
                     }
                 }
@@ -383,7 +392,10 @@ pub(super) fn adopt(
                 continue;
             }
         }
-        if !is_dir && !confirms(fs, &row, path) {
+        // Found by identity and gone from its old path: the same file, even
+        // if edited since.
+        let same_file = identity.is_some() && row.file_identity == identity && !old.try_exists()?;
+        if !is_dir && !same_file && !confirms(fs, &row, path) {
             continue;
         }
         let (from, to) = lift(db, root, &row.path, rel)?;
@@ -446,15 +458,7 @@ fn move_row(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFil
         if !server_has(db, &root.id, to)? {
             return apply_move(db, fs, root, from, to);
         }
-        // The folder was merged into one the server has: file by file.
-        let mut all = true;
-        for child in db.list_rows_under(&root.id, from)?.iter().filter(|c| !c.is_dir) {
-            let target = format!("{to}{}", &child.path[from.len()..]);
-            if row_abs(db, root, &target)?.try_exists()? {
-                all &= move_row(db, fs, root, child, &target)?;
-            }
-        }
-        return Ok(all);
+        return merge_folder(db, fs, root, from, to);
     }
 
     let Some(occupant) = db.get_file(&root.id, to)?.filter(server_known) else {
@@ -467,7 +471,7 @@ fn move_row(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFil
     match location {
         // Two files swapped names: park the occupant, it moves on next.
         Location::At(found) if found != abs && relative_path(base, &found).is_ok() => {
-            let parked = format!("{to}.privasync-swap-{}", uuid::Uuid::new_v4().simple());
+            let parked = format!("{to}{PARKED}{}", uuid::Uuid::new_v4().simple());
             db.record_move(&root.id, to, &parked, occupant.is_dir, true)?;
             db.set_status(&root.id, &parked, SyncStatus::Disappeared)?;
             apply_move(db, fs, root, from, to)
@@ -488,6 +492,90 @@ fn move_row(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFil
             Ok(false)
         }
     }
+}
+
+/// A row the server has whose file should be at its path but is not judged yet.
+fn judge_if_missing(db: &LocalDb, root: &SyncRootEntry, row: &LocalFile) -> Result<bool> {
+    let open = matches!(row.sync_status, SyncStatus::Synced | SyncStatus::Pending)
+        && server_known(row)
+        && !row_abs(db, root, &row.path)?.try_exists()?;
+    if open {
+        db.mark_disappeared(&root.id, &row.path)?;
+    }
+    Ok(open)
+}
+
+/// The folder at `from` is now one with the folder at `to`, which the server
+/// has too: move entry by entry, and remove the emptied one. `false` while
+/// something is still to be decided.
+fn merge_folder(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, from: &str, to: &str) -> Result<bool> {
+    // What the replaced folder had and the merged one has not.
+    for row in db.list_rows_under(&root.id, to)? {
+        judge_if_missing(db, root, &row)?;
+    }
+    let mut rows = db.list_rows_under(&root.id, from)?;
+    // Files first, then the folders from the inside out.
+    rows.sort_by_key(|r| (r.is_dir, std::cmp::Reverse(r.path.matches('/').count())));
+    for listed in rows {
+        let Some(row) = db.get_file(&root.id, &listed.path)? else { continue };
+        let target = format!("{to}{}", &row.path[from.len()..]);
+        if row.is_dir && !db.list_rows_under(&root.id, &row.path)?.is_empty() {
+            continue;
+        }
+        if !row_abs(db, root, &target)?.try_exists()? {
+            // Moved elsewhere or deleted: judged like any other missing file.
+            judge_if_missing(db, root, &row)?;
+        } else if !row.is_dir {
+            // One that has to wait, e.g. for the upload over the occupant,
+            // is judged like a missing file meanwhile.
+            if content_arrived(db, &root.id, &row, &target)? || !move_row(db, fs, root, &row, &target)? {
+                judge_if_missing(db, root, &row)?;
+            }
+        } else if server_has(db, &root.id, &target)? {
+            db.record_folder_removal(&root.id, &row.path)?;
+        } else {
+            apply_move(db, fs, root, &row.path, &target)?;
+        }
+    }
+    if !db.list_rows_under(&root.id, from)?.is_empty() {
+        return Ok(false);
+    }
+    db.record_folder_removal(&root.id, from)?;
+    Ok(true)
+}
+
+/// A staged file the server never had which is, by identity, the file of a row
+/// missing from its path, such as one parked during a swap: it was not created,
+/// that row moved here. `true` when the row took over.
+fn join_staged(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, staged: &LocalFile) -> Result<bool> {
+    let never_sent = |r: &LocalFile| !r.is_dir && r.server_version < 0 && r.server_hash.is_none();
+    if !never_sent(staged) || !db.get_file(&root.id, &staged.path)?.as_ref().is_some_and(never_sent) {
+        return Ok(false);
+    }
+    let Ok(identity) = fs.identity(&row_abs(db, root, &staged.path)?) else { return Ok(false) };
+    for old in db.list_rows_by_identity(&root.id, &identity)? {
+        if old.path != staged.path
+            && !old.is_dir
+            && server_known(&old)
+            && !row_abs(db, root, &old.path)?.try_exists()?
+        {
+            return apply_move(db, fs, root, &old.path, &staged.path);
+        }
+    }
+    Ok(false)
+}
+
+/// Last look at an upload batch: drop what turns out to be a move.
+pub(super) fn join_before_upload(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, batch: &mut Vec<LocalFile>) {
+    if !fs.can_locate() {
+        return;
+    }
+    batch.retain(|row| {
+        !join_staged(db, fs, root, row).unwrap_or_else(|e| {
+            warn!("cannot check where '{}' came from: {e:#}", row.path);
+            false
+        })
+    });
 }
 
 /// Whether the server already holds `row`'s content at the path its file went
@@ -805,11 +893,43 @@ fn live<'a>(stats: &'a [FileStatEntry], path: &str) -> Option<&'a FileStatEntry>
     stats.iter().find(|s| s.path == path && s.found && !s.is_deleted)
 }
 
+/// Whether the server has nothing but folders below `dir`.
+async fn server_folder_is_empty(api: &AuthedApi, root: &SyncRootEntry, dir: &str) -> Result<bool> {
+    let mut folders = vec![dir.to_string()];
+    while let Some(folder) = folders.pop() {
+        let mut cursor = String::new();
+        loop {
+            let page = api
+                .call(|snap| {
+                    let (folder, cursor) = (&folder, &cursor);
+                    async move { snap.list_dir(&root.server_root_id, folder, cursor, root.is_mount()).await }
+                })
+                .await?;
+            for entry in page.entries {
+                if !entry.is_dir {
+                    return Ok(false);
+                }
+                folders.push(entry.path);
+            }
+            if page.next_cursor.is_empty() {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+    }
+    Ok(true)
+}
+
 /// One journal entry. `Err` keeps it for the next cycle.
 async fn execute_one(
     db: &Arc<LocalDb>, api: &AuthedApi, root: &SyncRootEntry, op: &MoveOp, later: &[MoveOp],
 ) -> Result<()> {
     if op.is_delete {
+        // The delete of a folder takes everything in it along.
+        if op.is_dir && !server_folder_is_empty(api, root, &op.from_path).await? {
+            info!("'{}' still holds files on the server, left as it is", op.from_path);
+            return db.finish_move(op.id);
+        }
         // A refused delete keeps the server's newer file; the move that
         // follows then finds the destination occupied.
         api.call(|snap| async move {
@@ -829,7 +949,10 @@ async fn execute_one(
         let stats = stat(api, root, std::slice::from_ref(&op.from_path)).await?;
         match live(&stats, &op.from_path) {
             Some(source) => version = source.server_version,
-            None => source_gone = true,
+            // Only a path with no record is certainly gone: an older server
+            // may answer with a tombstone lying beside the live file. The move
+            // itself tells.
+            None => source_gone = !stats.iter().any(|s| s.found),
         }
     }
     let outcome = if source_gone {
@@ -874,6 +997,9 @@ async fn execute_one(
                 db.bump_versions(&root.id, &current)?;
                 return db.finish_move(op.id);
             }
+            // A deleted answer for the destination may hide a live file.
+            let hidden = stats.iter().any(|s| s.path == op.to_path && s.found && s.is_deleted);
+            let refused = |o: &MoveOutcome| hidden && matches!(o, MoveOutcome::Conflict { .. });
             match (source, there) {
                 (_, Some(_)) => set_aside(db, api, root, op, later).await,
                 // Edited by someone else: a rename keeps their edit.
@@ -881,9 +1007,11 @@ async fn execute_one(
                     match send_move(api, root, &op.from_path, &op.to_path, source.server_version).await? {
                         // The pull brings the newer content to the new path.
                         MoveOutcome::Moved => db.finish_move(op.id),
+                        other if refused(&other) => set_aside(db, api, root, op, later).await,
                         other => anyhow::bail!("retry answered {other:?}"),
                     }
                 }
+                (None, None) if refused(&outcome) => set_aside(db, api, root, op, later).await,
                 (None, None) => anyhow::bail!("conflict, but neither path is taken"),
             }
         }
@@ -1037,7 +1165,8 @@ async fn set_aside(
                 continue;
             }
         }
-        if live(&stat(api, root, std::slice::from_ref(&free)).await?, &free).is_some() {
+        // A name without any history: a deleted answer may hide a live file.
+        if stat(api, root, std::slice::from_ref(&free)).await?.iter().any(|s| s.found) {
             continue;
         }
         warn!("'{}' is taken on the server — keeping ours as '{free}'", op.to_path);

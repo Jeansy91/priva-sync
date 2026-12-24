@@ -102,6 +102,24 @@ impl LocalDb {
         Ok(())
     }
 
+    /// Owe the server the removal of a folder whose content was merged into
+    /// another one, and drop its row.
+    pub fn record_folder_removal(&self, root_id: &str, path: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO local_moves (sync_root_id, from_path, to_path, is_delete, is_dir)
+             VALUES (?1, ?2, '', 1, 1)",
+            params![root_id, path],
+        )?;
+        tx.execute(
+            "DELETE FROM local_files WHERE sync_root_id = ?1 AND path = ?2",
+            params![root_id, path],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// The journal of a root, oldest first.
     pub fn list_moves(&self, root_id: &str) -> Result<Vec<MoveOp>> {
         let conn = self.conn.lock().unwrap();

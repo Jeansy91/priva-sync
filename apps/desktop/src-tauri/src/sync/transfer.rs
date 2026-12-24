@@ -60,11 +60,19 @@ impl SyncEngine {
         // sync the detached walk keeps staging rows while these upload, and
         // reading the full pending set each cycle would grow with the root.
         let mut pending = self.db.list_pending_batch(&root.id, UPLOAD_BATCH_LIMIT)?;
+        // A staged "new" file may be a moved one the resolve step came too
+        // early for; its row takes over and the move goes first.
+        let listed = pending.len();
+        let (db, root_blk) = (self.db.clone(), root.clone());
+        let mut pending = moves::blocking(move || {
+            moves::join_before_upload(&db, &SystemFs, &root_blk, &mut pending);
+            Ok(pending)
+        })
+        .await?;
         // Nothing under a path whose server move is still outstanding goes out
         // (ADR-0100): an upload would occupy the destination, a delete could
         // hit the file under its old name.
         let held = moves::held_paths(&self.db, &root.id)?;
-        let listed = pending.len();
         pending.retain(|f| !moves::is_held(&held, &f.path));
         if pending.is_empty() && listed > 0 {
             return Ok(());

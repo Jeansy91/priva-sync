@@ -164,6 +164,18 @@ impl ApiSnapshot {
         Ok(MoveOutcome::Moved)
     }
 
+    /// One page of what a server folder holds directly.
+    pub async fn list_dir(&self, root_id: &str, dir: &str, cursor: &str, is_mount: bool) -> Result<super::DirPage> {
+        let url = format!(
+            "{}/files?path={}&cursor={}",
+            resource_base(&self.base_url, is_mount, root_id),
+            urlencoding::encode(dir), urlencoding::encode(cursor),
+        );
+        let res = self.http.get(&url).header("Authorization", &self.bearer).send().await?;
+        check_status(res.status(), "list folder")?;
+        Ok(res.json().await?)
+    }
+
     /// Delete a file server-side. `known_server_version` is sent as `If-Match`
     /// so a parallel edit is not silently discarded; use -1 to delete
     /// unconditionally (nothing known to state).

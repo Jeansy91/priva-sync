@@ -6,10 +6,11 @@
 //! `reconcile_decide.rs` (ADR-0024), one boundary further out: everything here
 //! that can be pure is pure and unit-tested without a `SyncEngine`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use anyhow::Result;
 use tracing::warn;
-use crate::api::{AuthedApi, ServerFileEntry};
+use crate::api::{AuthedApi, PrefixMoveEvent, ServerFileEntry};
 use crate::db::{LocalDb, SyncRootEntry, SyncStatus};
 use super::moves;
 use super::retry_decide::{decide_retry_outcome, RetryOutcome};
@@ -61,6 +62,57 @@ pub(super) fn decide_incoming_bulk_delete(
 pub(super) struct FlushOutcome {
     pub applied_paths: Vec<String>,
     pub rescued:        Vec<(String, PathBuf)>,
+}
+
+/// What the feed of one pull cycle says the server has put somewhere, and at
+/// which seq. A tombstone older than that is about something gone since.
+///
+/// This, not the check at the end of the cycle, is what keeps a moved file: an
+/// older server answers that check with any row of the path, a tombstone
+/// included.
+#[derive(Default)]
+pub(super) struct Taken {
+    /// Paths with a live entry, and the folders above them.
+    paths: HashMap<String, i64>,
+    /// Destinations of folder moves; their content gets no entry of its own.
+    moved: Vec<(String, i64)>,
+}
+
+impl Taken {
+    /// Record a page and call off the deletes it makes obsolete, whatever
+    /// happens to the entries afterwards.
+    pub(super) fn note(
+        &mut self,
+        db:      &LocalDb,
+        root_id: &str,
+        changes: &[ServerFileEntry],
+        moves:   &[PrefixMoveEvent],
+    ) -> Result<()> {
+        for entry in changes.iter().filter(|e| !e.is_deleted) {
+            let Some(path) = canonicalize_server_path(&entry.path) else { continue };
+            db.unstage_incoming_delete(root_id, &path, false)?;
+            let mut at = path.as_str();
+            while !at.is_empty() {
+                let seq = self.paths.entry(at.to_string()).or_insert(entry.seq);
+                *seq = entry.seq.max(*seq);
+                at = at.rsplit_once('/').map_or("", |(parent, _)| parent);
+            }
+        }
+        for event in moves {
+            let Some(path) = canonicalize_server_path(&event.new_prefix) else { continue };
+            db.unstage_incoming_delete(root_id, &path, true)?;
+            self.moved.push((path, event.seq));
+        }
+        Ok(())
+    }
+
+    /// Whether something came to `path` after `seq`.
+    pub(super) fn after(&self, path: &str, seq: i64) -> bool {
+        self.paths.get(path).is_some_and(|s| *s > seq)
+            || self.moved.iter().any(|(prefix, s)| {
+                *s > seq && path.strip_prefix(prefix.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/'))
+            })
+    }
 }
 
 /// The end of a pull cycle: ask the server once more about every staged path,
