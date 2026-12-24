@@ -74,10 +74,7 @@ fn main() {
             if deeplink::has_reveal_url(&argv) {
                 return;
             }
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.set_focus();
-            }
+            tray::show_main_window(app, false);
         }))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_notification::init())
@@ -266,10 +263,7 @@ fn main() {
             // exists to hand over a reveal URL (see single-instance handler
             // above — that case must stay silent).
             if !is_logged_in && !cold_start_is_reveal {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
+                tray::show_main_window(app.handle(), false);
             }
 
             // --- Explorer context-menu pipe server (ADR-0021) -----------------

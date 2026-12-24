@@ -250,18 +250,24 @@ pub(crate) fn rebuild_menu(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Shows and focuses the main window. `unminimize` additionally restores a
+/// minimized window; only the tray menu entries ask for that.
+pub(crate) fn show_main_window(app: &AppHandle, unminimize: bool) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.set_focus();
+        if unminimize {
+            let _ = win.unminimize();
+        }
+    }
+}
+
 /// Runs the action behind a tray menu entry.
 pub(crate) fn on_menu_event(app: &AppHandle, event: MenuEvent) {
     let id = event.id.as_ref();
     match id {
         "quit" => app.exit(0),
-        "show" => {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.set_focus();
-                let _ = win.unminimize();
-            }
-        }
+        "show" => show_main_window(app, true),
         "sync_now" => {
             if let Some(force_walk) = app.try_state::<Arc<std::sync::atomic::AtomicBool>>() {
                 force_walk.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -271,27 +277,15 @@ pub(crate) fn on_menu_event(app: &AppHandle, event: MenuEvent) {
             }
         }
         "conflicts" => {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.set_focus();
-                let _ = win.unminimize();
-            }
+            show_main_window(app, true);
             let _ = app.emit("tray_navigate", "conflicts");
         }
         "settings" => {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.set_focus();
-                let _ = win.unminimize();
-            }
+            show_main_window(app, true);
             let _ = app.emit("tray_navigate", "settings");
         }
         "update_available" => {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.set_focus();
-                let _ = win.unminimize();
-            }
+            show_main_window(app, true);
             // Re-emit so the banner reappears even if it was
             // dismissed earlier — the tracker outlives that.
             if let Some(tracker) = app.try_state::<Arc<updater::UpdateTracker>>() {
@@ -326,11 +320,7 @@ pub(crate) fn on_icon_event(tray: &TrayIcon, event: TrayIconEvent) {
         ..
     } = event
     {
-        let app = tray.app_handle();
-        if let Some(win) = app.get_webview_window("main") {
-            let _ = win.show();
-            let _ = win.set_focus();
-        }
+        show_main_window(tray.app_handle(), false);
     }
 }
 
