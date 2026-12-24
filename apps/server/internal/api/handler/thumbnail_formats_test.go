@@ -129,7 +129,8 @@ func TestThumbnail_SizeCapAndRenderFailurePerFormat(t *testing.T) {
 		setSize(c.limit + 1)
 		wantThumbError(t, ext+" over cap", f.do("/a"+ext, ""), http.StatusUnsupportedMediaType,
 			"UNSUPPORTED_THUMB_FORMAT", "source too large for a thumbnail")
-		// An empty OBJ is not a decode error, so only its cap is pinned.
+		// An OBJ without faces renders as a blank image instead of failing (and
+		// would be cached for every file with the same bytes): only pin its cap.
 		if c.msg == "" {
 			continue
 		}
