@@ -14,7 +14,7 @@ use tauri::Emitter;
 use crate::cloud_files::{self, PlaceholderInfo};
 use crate::db::SyncRootEntry;
 use super::local_fs::{LocalFs, SystemFs};
-use super::{moves, refresh_identity, LocalChange, SyncEngine, adopt_server_files, apply_server_dir_entry, hash_file, TransferOp, CHANGES_PAGE_LIMIT, RETRY_STAT_BATCH_SIZE};
+use super::{mark_server_initiated_remove, moves, refresh_identity, LocalChange, SyncEngine, adopt_server_files, apply_server_dir_entry, hash_file, TransferOp, CHANGES_PAGE_LIMIT, RETRY_STAT_BATCH_SIZE};
 use super::engine_placeholders::record_dirty_dirs;
 use super::predicates::{detect_renames, merge_prefix_moves, RenamePlan};
 use super::retry::{compute_next_retry, with_retry};
@@ -278,7 +278,7 @@ impl SyncEngine {
             }
         };
         let plan = merge_prefix_moves(plan, moves);
-        self.apply_renames(root, &plan, moves);
+        self.apply_renames(root, &plan, moves).await;
 
         for (i, entry) in changes.iter().enumerate() {
             // Skip the two sides of an already-applied rename: the tombstone at
@@ -342,7 +342,7 @@ impl SyncEngine {
     /// created side is suppressed by the server_hash check in stage_upload,
     /// since the DB row already carries the path + hash). Failures are logged
     /// and left for the normal download+tombstone path on the next cycle.
-    fn apply_renames(
+    async fn apply_renames(
         &self,
         root:  &SyncRootEntry,
         plan:  &RenamePlan,
@@ -352,11 +352,22 @@ impl SyncEngine {
         let long_paths = crate::long_paths::enabled();
         for (old, new) in &plan.renames {
             let prefix_move = moves.iter().any(|m| m.old_prefix == *old && m.new_prefix == *new);
-            let applied = mirror_server_rename(
-                &self.db, &SystemFs, root, &matcher, (old, new), prefix_move, long_paths,
-                // Suppress the watcher delete for the path we are vacating.
-                |old| self.note_server_initiated_remove(&root.id, old),
-            );
+            let (db, root_blk, matcher) = (self.db.clone(), root.clone(), matcher.clone());
+            let removes = self.server_initiated_removes.clone();
+            let (old, new) = (old.clone(), new.clone());
+            // Off the workers: re-pointing placeholders calls into Cloud Files.
+            let applied = moves::blocking(move || {
+                Ok(mirror_server_rename(
+                    &db, &SystemFs, &root_blk, &matcher, (&old, &new), prefix_move, long_paths,
+                    // Suppress the watcher delete for the path we are vacating.
+                    |old| mark_server_initiated_remove(&removes, &root_blk.id, old),
+                ))
+            })
+            .await
+            .unwrap_or_else(|e| {
+                warn!("rename failed: {e:#}");
+                None
+            });
             let Some((old, new)) = applied else { continue };
             self.record_transfer(TransferOp::Renamed, &new, &root.name);
             // Both ends of the move lost a child resp. gained one.
@@ -942,10 +953,13 @@ fn mirror_server_rename(
         }
     }
 
-    if let Err(e) = db.rename_file(&root.id, &old, &new) {
-        warn!("rename '{old}'->'{new}': db update failed: {e:#}");
-        return None;
-    }
+    let entry = match db.record_pulled_move(&root.id, &old, &new) {
+        Ok(entry) => entry,
+        Err(e) => {
+            warn!("rename '{old}'->'{new}': db update failed: {e:#}");
+            return None;
+        }
+    };
     if prefix_move {
         if let Err(e) = db.bump_versions(&root.id, &new) {
             warn!("rename '{old}'->'{new}': versions not updated: {e:#}");
@@ -954,14 +968,25 @@ fn mirror_server_rename(
     // The placeholders moved along still store their old paths.
     let mut rows = db.list_rows_under(&root.id, &new).unwrap_or_default();
     rows.extend(db.get_file(&root.id, &new).ok().flatten());
+    let mut complete = true;
     for row in rows {
-        if let Ok(abs) = resolve_row_path(db, &root.id, base, &row.path) {
-            if abs.exists() {
-                let in_sync = moves::may_mark_in_sync(fs, &row, &abs);
-                if let Err(e) = fs.retarget_placeholder(&abs, &row.path, in_sync) {
-                    warn!("cannot update the placeholder identity of '{}': {e:#}", row.path);
+        let repointed = resolve_row_path(db, &root.id, base, &row.path)
+            .map_err(anyhow::Error::from)
+            .and_then(|abs| {
+                if !abs.try_exists()? {
+                    return Ok(());
                 }
-            }
+                let in_sync = moves::may_mark_in_sync(fs, &row, &abs);
+                fs.retarget_placeholder(&abs, &row.path, in_sync)
+            });
+        if let Err(e) = repointed {
+            warn!("cannot update the placeholder identity of '{}': {e:#}", row.path);
+            complete = false;
+        }
+    }
+    if complete {
+        if let Err(e) = db.delete_move(entry) {
+            warn!("rename '{old}'->'{new}': cannot close the journal entry: {e:#}");
         }
     }
     Some((old, new))
@@ -1108,6 +1133,44 @@ mod tests {
         db.finish_move(db.list_moves("r1").unwrap()[0].id).unwrap();
         assert!(apply("/new", "/mine").is_none());
         assert_eq!(version("/mine/a.bin"), 5);
+    }
+
+    #[test]
+    fn a_refused_repointing_of_a_server_rename_stays_in_the_journal() {
+        let (tmp, db, root) = rename_fixture();
+        let fs = crate::sync::local_fs::FakeFs::new(tmp.path());
+        let base = Path::new(&root.local_path);
+        db.upsert_sync_root(
+            &root.id, &root.name, &root.local_path,
+            &root.server_root_id, &root.download_mode, root.read_only, &root.kind,
+        ).unwrap();
+        std::fs::create_dir_all(base).unwrap();
+        std::fs::write(base.join("a.bin"), "a").unwrap();
+        db.upsert_synced_with_version("r1", "/a.bin", 1, 0, b"h", 3).unwrap();
+        fs.placeholder(&base.join("a.bin"), "/a.bin", true);
+        fs.refuse.store(true, std::sync::atomic::Ordering::Relaxed);
+        let matcher = IgnoreMatcher::from_patterns("");
+
+        let pair = ("/a.bin", "/b.bin");
+        assert!(mirror_server_rename(&db, &fs, &root, &matcher, pair, false, false, |_| {}).is_some());
+
+        let ops = db.list_moves("r1").unwrap();
+        assert_eq!(ops.len(), 1);
+        assert!(ops[0].remote_done, "nothing is owed to the server");
+        assert!(!moves::has_remote_work(&db, "r1"));
+        assert!(!db.take_move_echo("r1", "/a.bin", "/b.bin").unwrap(), "not our own move");
+        let target = moves::hydration_target(&db, &root.server_root_id, "/a.bin", "", 0);
+        assert_eq!(target.map(|t| t.0).as_deref(), Some("/b.bin"));
+
+        fs.refuse.store(false, std::sync::atomic::Ordering::Relaxed);
+        moves::retarget_finished(&db, &fs, &root).unwrap();
+        assert_eq!(fs.placeholder_path(&base.join("b.bin")).as_deref(), Some("/b.bin"));
+        assert!(db.list_moves("r1").unwrap().is_empty());
+
+        // Through at once: nothing stays behind.
+        let pair = ("/b.bin", "/c.bin");
+        assert!(mirror_server_rename(&db, &fs, &root, &matcher, pair, false, false, |_| {}).is_some());
+        assert!(db.list_moves("r1").unwrap().is_empty());
     }
 
     #[test]

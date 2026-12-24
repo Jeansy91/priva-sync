@@ -78,7 +78,7 @@ impl SyncEngine {
                         let target_free = matches!(self.db.get_file(&root_from.id, &to_rel), Ok(None));
                         if source_known && target_free {
                             // Journalled and sent by the next cycle (ADR-0100).
-                            match moves::apply_move(&self.db, &SystemFs, root_from, &from_rel, &to_rel) {
+                            match off_worker(|| moves::apply_move(&self.db, &SystemFs, root_from, &from_rel, &to_rel)) {
                                 Ok(true) => {
                                     self.sync_now.notify_one();
                                     return;
@@ -142,13 +142,13 @@ impl SyncEngine {
     /// line of code rather than an invariant spread over four match arms.
     fn stage_one(&self, roots: &[SyncRootEntry], path: &Path, kind: StageKind) {
         let Some(root) = find_root(roots, path) else { return };
-        let staged = match kind {
+        let staged = off_worker(|| match kind {
             StageKind::Upload     => stage_upload(&self.db, root, path),
             StageKind::Delete     => stage_delete(
                 &self.db, &SystemFs, &self.server_initiated_removes, root, path,
             ),
             StageKind::DirCreated => stage_dir_created(&self.db, root, path),
-        };
+        });
         match staged {
             Ok(Some(rel)) => self.enter_lane(&root.id, &rel),
             // Staging declined to write a row — an ignored path, a dehydrated
@@ -171,6 +171,17 @@ impl SyncEngine {
             Ok(false) => {}
             Err(e)    => warn!("priority lane update failed for '{rel}': {e}"),
         }
+    }
+}
+
+/// Staging reads the filesystem and may hash; let the runtime move other work
+/// off this worker meanwhile.
+fn off_worker<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    if Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
     }
 }
 

@@ -85,7 +85,7 @@ unsafe extern "system" fn fetch_data_callback(
 
     // File identity bytes hold the server-relative path we stored at
     // placeholder creation time.
-    let server_path = if info.FileIdentityLength > 0 {
+    let blob = if info.FileIdentityLength > 0 {
         std::str::from_utf8(std::slice::from_raw_parts(
             info.FileIdentity as *const u8,
             info.FileIdentityLength as usize,
@@ -107,12 +107,20 @@ unsafe extern "system" fn fetch_data_callback(
 
     // Read the placeholder's row before the transfer, not after: this takes
     // the SQLite mutex, and doing it afterwards would queue it behind whatever
-    // else the process is transferring.
-    let placeholder_version = ctx.db
-        .get_file_by_server_path(&ctx.server_root_id, &server_path)
-        .ok()
-        .flatten()
-        .and_then(|rec| cloud_files::pinnable_version(rec.server_version));
+    // else the process is transferring. A renamed placeholder may still store
+    // its old path (ADR-0100).
+    let on_disk = info.NormalizedPath.to_string().unwrap_or_default();
+    let target = crate::sync::hydration_target(
+        &ctx.db, &ctx.server_root_id, &blob, &on_disk, info.FileId,
+    );
+    let Some((server_path, placeholder_version)) = target else {
+        warn!("hydration of '{blob}' refused: a moved and a new file both claim the path");
+        // STATUS_CLOUD_FILE_NOT_IN_SYNC, as below; a later read succeeds.
+        do_transfer(connection_key, transfer_key, request_key,
+                    required_offset, &[],
+                    NTSTATUS(0xC000_0392_u32 as i32));
+        return;
+    };
 
     // Ask for the window Explorer touched, not the whole file. Downloading the
     // whole file per FETCH_DATA meant a sequential read of a large file pulled

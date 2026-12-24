@@ -18,6 +18,7 @@ use windows::Win32::Storage::CloudFilters::{
     CfHydratePlaceholder, CfOpenFileWithOplock,
     CfUpdatePlaceholder,
     CF_PLACEHOLDER_BASIC_INFO, CF_PLACEHOLDER_INFO_BASIC,
+    CF_PLACEHOLDER_INFO_STANDARD, CF_PLACEHOLDER_STANDARD_INFO,
     CF_DEHYDRATE_FLAG_NONE,
     CF_FS_METADATA,
     CF_HYDRATE_FLAG_NONE,
@@ -34,6 +35,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES,
     OPEN_EXISTING, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, DELETE,
+    WRITE_DAC,
 };
 use windows::core::HSTRING;
 
@@ -179,9 +181,16 @@ fn classify_create(outer: HRESULT, entry: HRESULT) -> CreateVerdict {
 //). Hydrate and dehydrate take the plain handle; update does not.
 fn update_placeholder(path: &Path, identity: &str, metadata: &CF_FS_METADATA) -> Result<()> {
     let path_w = to_hstring(path)?;
-    let handle = unsafe {
-        CfOpenFileWithOplock(PCWSTR(path_w.as_ptr()), CF_OPEN_FILE_FLAG_EXCLUSIVE)
-            .context("CfOpenFileWithOplock for update")?
+    // Opening an online-only file through `CfOpenFileWithOplock` downloads it
+    // first, with the old identity and for content about to be dropped.
+    let dehydrated = super::status::is_dehydrated(path);
+    let handle = if dehydrated {
+        open_for_update(&path_w)?
+    } else {
+        unsafe {
+            CfOpenFileWithOplock(PCWSTR(path_w.as_ptr()), CF_OPEN_FILE_FLAG_EXCLUSIVE)
+                .context("CfOpenFileWithOplock for update")?
+        }
     };
     let identity = identity.as_bytes();
     let result = unsafe {
@@ -197,8 +206,30 @@ fn update_placeholder(path: &Path, identity: &str, metadata: &CF_FS_METADATA) ->
         )
         .context("CfUpdatePlaceholder")
     };
-    unsafe { CfCloseHandle(handle); }
+    if dehydrated {
+        unsafe { let _ = CloseHandle(handle); }
+    } else {
+        unsafe { CfCloseHandle(handle); }
+    }
     result
+}
+
+/// A handle `CfUpdatePlaceholder` accepts (`WRITE_DAC` or `FILE_WRITE_DATA`)
+/// that does not recall the content of an online-only file. Close it with
+/// `CloseHandle`.
+fn open_for_update(path_w: &HSTRING) -> Result<HANDLE> {
+    unsafe {
+        CreateFileW(
+            PCWSTR(path_w.as_ptr()),
+            WRITE_DAC.0 | FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .context("CreateFileW for placeholder update")
 }
 
 /// True for the refusals after which the caller has to write the bytes itself
@@ -511,10 +542,9 @@ pub fn set_placeholder_identity(path: &Path, server_path: &str, mark_in_sync: bo
     {
         return Ok(());
     }
-    let handle = unsafe {
-        CfOpenFileWithOplock(PCWSTR(path_w.as_ptr()), CF_OPEN_FILE_FLAG_EXCLUSIVE)
-            .context("CfOpenFileWithOplock for identity update")?
-    };
+    // Never through `CfOpenFileWithOplock`: that alone downloads an online-only
+    // file, and there is no falling back to it.
+    let handle = open_for_update(&path_w)?;
     let identity = server_path.as_bytes();
     let result = unsafe {
         CfUpdatePlaceholder(
@@ -529,7 +559,7 @@ pub fn set_placeholder_identity(path: &Path, server_path: &str, mark_in_sync: bo
         )
         .context("CfUpdatePlaceholder(identity)")
     };
-    unsafe { CfCloseHandle(handle); }
+    unsafe { let _ = CloseHandle(handle); }
     result
 }
 
@@ -579,10 +609,52 @@ pub fn hydrate_file(path: &Path) -> Result<()> {
     result
 }
 
+/// True for an online-only file with nothing on disk. A partially hydrated one
+/// carries the same recall attribute, so the platform is asked how much is
+/// there; without an answer this is `false`.
+fn holds_no_data(path: &Path) -> bool {
+    if !super::status::is_dehydrated(path) {
+        return false;
+    }
+    let Ok(path_w) = to_hstring(path) else { return false };
+    let Ok(handle) = (unsafe {
+        CreateFileW(
+            PCWSTR(path_w.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }) else {
+        return false;
+    };
+    // u64 for the struct's alignment; room for the longest identity.
+    let mut buf = vec![0u64; 1024];
+    let queried = unsafe {
+        CfGetPlaceholderInfo(
+            handle,
+            CF_PLACEHOLDER_INFO_STANDARD,
+            buf.as_mut_ptr() as *mut c_void,
+            (buf.len() * 8) as u32,
+            None,
+        )
+    };
+    unsafe { let _ = CloseHandle(handle); }
+    // SAFETY: on success the buffer starts with the filled struct.
+    queried.is_ok()
+        && unsafe { (*(buf.as_ptr() as *const CF_PLACEHOLDER_STANDARD_INFO)).OnDiskDataSize } == 0
+}
+
 /// Dehydrate a placeholder, freeing its local bytes while keeping the file
 /// visible in Explorer (the inverse of [`hydrate_file`]). Backs the "free up
 /// space" context-menu verb. Like hydration this must run on a blocking thread.
 pub fn dehydrate_file(path: &Path) -> Result<()> {
+    // Nothing to free, and the open below would download the file first.
+    if holds_no_data(path) {
+        return Ok(());
+    }
     let path_w = to_hstring(path)?;
     let handle = unsafe {
         CfOpenFileWithOplock(PCWSTR(path_w.as_ptr()), CF_OPEN_FILE_FLAG_NONE)
@@ -798,6 +870,64 @@ mod tests {
         std::fs::write(root.join("plain.txt"), b"x").unwrap();
         set_placeholder_identity(&root.join("plain.txt"), "/plain.txt", true).unwrap();
         assert_eq!(placeholder_identity(&root.join("plain.txt")), None);
+    }
+
+    /// `CfOpenFileWithOplock` alone downloads an online-only file, which only
+    /// shows with a connected provider. Re-pointing and updating must not ask
+    /// for content; reading it afterwards must, or this test proves nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repointing_and_updating_an_online_only_file_fetches_nothing() {
+        use std::sync::Arc;
+        use crate::api::{ApiClient, AuthedApi, TransferStats};
+
+        let dir  = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        crate::cloud_files::register(&root, "privasync-nofetch-test").await.unwrap();
+        let _guard = Unregister(root.clone());
+
+        let mut server = mockito::Server::new_async().await;
+        let none = server.mock("GET", mockito::Matcher::Any).expect(0).create_async().await;
+        let db = Arc::new(crate::db::LocalDb::open(dir.path().join("db.sqlite")).unwrap());
+        let client = ApiClient::new(server.url(), Arc::new(TransferStats::default()));
+        let ctx = Arc::new(crate::cloud_files::HydrationCtx {
+            api: AuthedApi::new(Arc::new(tokio::sync::RwLock::new(client)), db.clone(), || {}),
+            db,
+            rt: tokio::runtime::Handle::current(),
+            server_root_id: "test".into(),
+            is_mount: false,
+        });
+        let mut lease = crate::cloud_files::connection_lease();
+        lease.hold(&root, crate::cloud_files::connect(&root, ctx).unwrap());
+
+        let file = root.join("online.3mf");
+        let (target, local) = (file.clone(), root.join("local.3mf"));
+        tokio::task::spawn_blocking(move || {
+            let first = PlaceholderInfo { relative_path: "/online.3mf", size: 10, mtime: 1_700_000_000 };
+            ensure_placeholder(&target, &first).unwrap();
+            set_placeholder_identity(&target, "/renamed.3mf", true).unwrap();
+            assert_eq!(placeholder_identity(&target).as_deref(), Some("/renamed.3mf"));
+            let newer = PlaceholderInfo { relative_path: "/renamed.3mf", size: 20, mtime: 1_700_000_100 };
+            assert_eq!(ensure_placeholder(&target, &newer).unwrap(), PlaceholderOutcome::Updated);
+            assert!(super::super::status::is_dehydrated(&target));
+            assert!(holds_no_data(&target));
+            dehydrate_file(&target).unwrap();
+
+            // The same handle has to work for a file with local content.
+            std::fs::write(&local, b"hello").unwrap();
+            assert_eq!(kind(&convert_to_placeholder(&local, "/local.3mf", true)), "succeeded");
+            set_placeholder_identity(&local, "/moved.3mf", false).unwrap();
+            assert_eq!(placeholder_identity(&local).as_deref(), Some("/moved.3mf"));
+        })
+        .await
+        .unwrap();
+        none.assert_async().await;
+        none.remove_async().await;
+
+        let read = server.mock("GET", mockito::Matcher::Any).with_status(500)
+            .expect_at_least(1).create_async().await;
+        let _ = tokio::task::spawn_blocking(move || std::fs::read(&file)).await.unwrap();
+        read.assert_async().await;
     }
 
     /// Unregistering a connected root used to fail with 0x8007017C and leave

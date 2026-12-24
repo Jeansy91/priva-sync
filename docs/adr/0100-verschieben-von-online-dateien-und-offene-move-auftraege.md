@@ -41,6 +41,23 @@ solange die Datei unter einem anderen Namen im selben Sync Root liegt.
   nur die Identität, ohne Hydration). Als synchron wird er dabei nur markiert,
   wenn der Server den Inhalt hat: Sonst könnte Windows eine noch nicht
   hochgeladene Änderung dehydrieren.
+- **Ohne Download.** Schon das Öffnen mit `CfOpenFileWithOplock` lädt eine
+  Online-Datei herunter (auf einem Gerät gemessen). Die Identität wird deshalb
+  über ein `CreateFileW`-Handle mit `WRITE_DAC` geschrieben, ohne Rückfall.
+  Lehnt Windows ab, bleibt der erledigte Auftrag stehen: Er hält weder Pull noch
+  Uploads auf und wird je Zyklus einmal erneut versucht. Dasselbe gilt für
+  Umbenennungen vom Server: Der Eintrag entsteht mit den Zeilen in einer
+  Transaktion, ohne Server-Aufruf und ohne Echo, und verschwindet, sobald alle
+  Platzhalter umgestellt sind. „Speicherplatz freigeben“ öffnet eine Datei ohne
+  lokale Daten gar nicht erst.
+- **Hydration mit altem Pfad.** Bis der Platzhalter umgestellt ist, verfolgt der
+  Callback dessen Pfad durch das Journal: angefragt wird, wo die erledigten
+  Aufträge die Datei hingebracht haben, geprüft wird gegen die Zeile nach allen
+  Aufträgen. Trägt inzwischen eine neue Datei den alten Namen, entscheidet die
+  Datei-Id, sonst der Ort; bleibt es offen, scheitert das Lesen, statt fremden
+  Inhalt zu liefern.
+- **Nicht auf den Async-Threads.** Suchen, Hashen und Cloud-Files-Aufrufe laufen
+  in `spawn_blocking`; der Hydrations-Callback braucht dieselbe Runtime.
 - **Letzte Prüfung vor jedem DELETE**: derselbe Entscheid noch einmal,
   unmittelbar vor dem Senden.
 - **Wenn der Server nicht kann:** 5xx und offline werden wiederholt. Eine Datei

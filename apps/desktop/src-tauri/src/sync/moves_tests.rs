@@ -3,11 +3,12 @@
 //! standing in for what only Windows has.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mockito::{Matcher, Mock, ServerGuard};
 
 use super::events::{stage_delete, stage_dir_created_with, stage_upload_with};
-use super::local_fs::{FakeFs, LocalFs as _};
+use super::local_fs::{FakeFs, LocalFs};
 use super::moves;
 use super::resolve_disappeared::resolve_disappeared_for_root;
 use super::walk::reconcile_local_with;
@@ -20,8 +21,8 @@ const FILES: &str = "/api/v1/sync-roots/srv-1/files";
 
 struct World {
     tmp:     tempfile::TempDir,
-    db:      LocalDb,
-    fs:      FakeFs,
+    db:      Arc<LocalDb>,
+    fs:      Arc<FakeFs>,
     root:    SyncRootEntry,
     api:     AuthedApi,
     server:  ServerGuard,
@@ -34,12 +35,12 @@ impl World {
         let tmp = temp_dir();
         std::fs::create_dir(tmp.path().join("root")).unwrap();
         // Outside `area` for the fake: the database must not be searched.
-        let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let db = Arc::new(LocalDb::open(tmp.path().join("db.sqlite")).unwrap());
         let root = sync_root("root-1", tmp.path().join("root"));
         db.upsert_sync_root("root-1", "R", &root.local_path, "srv-1", "on_demand", false, "owned").unwrap();
         let server = mockito::Server::new_async().await;
         let (api, _api_db) = crate::api::authed_for(server.url(), "token");
-        let fs = FakeFs::new(tmp.path());
+        let fs = Arc::new(FakeFs::new(tmp.path()));
         Self { tmp, db, fs, root, api, server, removes: ServerRemoves::default(), _api_db }
     }
 
@@ -87,33 +88,33 @@ impl World {
 
     /// The watcher's `From` / `Remove`.
     fn gone(&self, rel: &str) {
-        stage_delete(&self.db, &self.fs, &self.removes, &self.root, &self.abs(rel)).unwrap();
+        stage_delete(&self.db, &*self.fs, &self.removes, &self.root, &self.abs(rel)).unwrap();
     }
 
     /// The watcher's `To` / `Create`.
     fn came(&self, rel: &str) {
         let path = self.abs(rel);
         if path.is_dir() {
-            stage_dir_created_with(&self.db, &self.fs, &self.root, &path).unwrap();
+            stage_dir_created_with(&self.db, &*self.fs, &self.root, &path).unwrap();
         } else {
-            stage_upload_with(&self.db, &self.fs, &self.root, &path).unwrap();
+            stage_upload_with(&self.db, &*self.fs, &self.root, &path).unwrap();
         }
     }
 
     fn walk(&self) {
-        reconcile_local_with(&self.db, &self.fs, &self.root).unwrap();
+        reconcile_local_with(&self.db, &*self.fs, &self.root).unwrap();
     }
 
     /// One sync cycle's resolve step and delete pass, as `process_uploads`
     /// runs them. Returns whether a walk was asked for.
     async fn cycle(&self) -> bool {
-        let needs_walk = resolve_disappeared_for_root(&self.db, &self.fs, &self.api, &self.root)
+        let needs_walk = resolve_disappeared_for_root(&self.db, &(self.fs.clone() as Arc<dyn LocalFs>), &self.api, &self.root)
             .await
             .unwrap();
         let held = moves::held_paths(&self.db, "root-1").unwrap();
         for row in self.db.list_pending_batch("root-1", 1000).unwrap() {
             let vanished = row.sync_status == SyncStatus::PendingDelete || !self.abs(&row.path).exists();
-            if vanished && !moves::is_held(&held, &row.path) && moves::may_delete(&self.db, &self.fs, &self.root, &row) {
+            if vanished && !moves::is_held(&held, &row.path) && moves::may_delete(&self.db, &*self.fs, &self.root, &row) {
                 let p = &row.path;
                 self.api
                     .call(|snap| async move { snap.delete_file("srv-1", p, row.server_version, false).await })
@@ -290,7 +291,7 @@ async fn the_journal_survives_a_restart_and_a_failing_server() {
     failing.remove_async().await;
 
     // Restart: everything comes from the database file.
-    w.db = LocalDb::open(w.tmp.path().join("db.sqlite")).unwrap();
+    w.db = Arc::new(LocalDb::open(w.tmp.path().join("db.sqlite")).unwrap());
     let mv = w.move_mock("/a.bin", "/b.bin", 200).await;
     w.cycle().await;
     w.cycle().await;
@@ -864,8 +865,8 @@ async fn renames_do_not_count_toward_the_bulk_delete_guard() {
         std::fs::remove_file(w.abs(&format!("/g{i}.bin"))).unwrap();
         w.gone(&format!("/g{i}.bin"));
     }
-    moves::resolve_vacated(&w.db, &w.fs, &w.root).unwrap();
-    moves::resolve_vacated(&w.db, &w.fs, &w.root).unwrap();
+    moves::resolve_vacated(&w.db, &*w.fs, &w.root).unwrap();
+    moves::resolve_vacated(&w.db, &*w.fs, &w.root).unwrap();
     assert_eq!(w.db.count_pending_deletes("root-1").unwrap(), 20);
 }
 
@@ -1035,7 +1036,7 @@ async fn a_nested_deletion_found_by_the_walk_is_judged_before_it_is_a_delete() {
 
     // At most the second look (ADR-0063).
     for _ in 0..2 {
-        moves::resolve_vacated(&w.db, &w.fs, &w.root).unwrap();
+        moves::resolve_vacated(&w.db, &*w.fs, &w.root).unwrap();
     }
     assert_eq!(status("/a/b/gone.txt"), SyncStatus::PendingDelete);
     assert_eq!(status("/a/b/keep.txt"), SyncStatus::Synced);
@@ -1257,4 +1258,101 @@ async fn a_move_of_a_file_without_a_version_and_without_source_is_not_sent() {
     no_delete.assert_async().await;
     assert!(w.db.list_moves("root-1").unwrap().is_empty());
     assert!(w.abs("/b.bin").exists());
+}
+
+// ── hydration while a placeholder still stores its old path ──────────────────
+
+impl World {
+    /// What the callback asks for when Windows reads the file at `at`.
+    fn hydrate(&self, blob: &str, at: &str) -> Option<(String, Option<i64>)> {
+        let id = self.fs.identity(&self.abs(at)).unwrap();
+        let file_id = i64::from_le_bytes(id[8..16].try_into().unwrap());
+        let on_disk = self.abs(at).to_string_lossy().into_owned();
+        moves::hydration_target(&self.db, "srv-1", blob, &on_disk, file_id)
+    }
+
+    /// Journal a local move of a file that exists, finished on the server or not.
+    fn journal(&self, from: &str, to: &str, done: bool) {
+        self.mv(from, to);
+        assert!(self.db.record_move("root-1", from, to, self.abs(to).is_dir(), true).unwrap());
+        if done {
+            let op = self.db.list_moves("root-1").unwrap().pop().unwrap();
+            self.db.finish_move(op.id).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn hydration_without_a_journal_asks_for_the_stored_path() {
+    let w = World::new().await;
+    w.online("/a.bin");
+    assert_eq!(w.hydrate("/a.bin", "/a.bin"), Some(("/a.bin".into(), Some(3))));
+}
+
+#[tokio::test]
+async fn hydration_follows_finished_moves_only() {
+    let w = World::new().await;
+    w.online("/a.bin");
+    w.journal("/a.bin", "/b.bin", false);
+    // The server still has it at the old path; the row is at the new one.
+    assert_eq!(w.hydrate("/a.bin", "/b.bin"), Some(("/a.bin".into(), Some(3))));
+    let op = w.db.list_moves("root-1").unwrap().pop().unwrap();
+    w.db.finish_move(op.id).unwrap();
+    assert_eq!(w.hydrate("/a.bin", "/b.bin"), Some(("/b.bin".into(), Some(3))));
+    // A chain with the second step still owed.
+    w.journal("/b.bin", "/c.bin", false);
+    assert_eq!(w.hydrate("/a.bin", "/c.bin"), Some(("/b.bin".into(), Some(3))));
+}
+
+#[tokio::test]
+async fn hydration_follows_a_moved_folder() {
+    let w = World::new().await;
+    w.folder("/d", true);
+    w.online("/d/x.bin");
+    w.journal("/d", "/e", true);
+    assert_eq!(w.hydrate("/d/x.bin", "/e/x.bin"), Some(("/e/x.bin".into(), Some(3))));
+}
+
+#[tokio::test]
+async fn a_new_file_under_the_old_name_keeps_its_own_content() {
+    let w = World::new().await;
+    w.online("/a.bin");
+    w.journal("/a.bin", "/b.bin", true);
+    w.online("/a.bin");
+    w.db.upsert_synced_with_version("root-1", "/a.bin", 1, 0, b"new", 7).unwrap();
+
+    assert_eq!(w.hydrate("/a.bin", "/b.bin"), Some(("/b.bin".into(), Some(3))));
+    assert_eq!(w.hydrate("/a.bin", "/a.bin"), Some(("/a.bin".into(), Some(7))));
+    // The new one renamed again, not journaled yet: still known by identity.
+    w.mv("/a.bin", "/z.bin");
+    assert_eq!(w.hydrate("/a.bin", "/z.bin"), Some(("/a.bin".into(), Some(7))));
+    // Without identities the place decides, and elsewhere nothing does.
+    w.db.set_file_identity("root-1", "/a.bin", b"other").unwrap();
+    w.db.set_file_identity("root-1", "/b.bin", b"other").unwrap();
+    assert_eq!(w.hydrate("/a.bin", "/b.bin"), Some(("/b.bin".into(), Some(3))));
+    assert_eq!(w.hydrate("/a.bin", "/z.bin"), None);
+}
+
+#[tokio::test]
+async fn a_refused_repointing_keeps_the_entry_and_blocks_nothing() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    let mv = w.move_mock("/a.bin", "/b.bin", 200).await;
+    w.fs.refuse.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    w.came("/b.bin");
+    w.cycle().await;
+    w.cycle().await;
+
+    mv.assert_async().await;
+    assert!(!moves::has_remote_work(&w.db, "root-1"), "the pull is not held");
+    assert!(moves::held_paths(&w.db, "root-1").unwrap().is_empty(), "uploads are not held");
+    assert_eq!(w.db.list_moves("root-1").unwrap().len(), 1);
+    assert_eq!(w.hydrate("/a.bin", "/b.bin"), Some(("/b.bin".into(), Some(4))));
+
+    w.fs.refuse.store(false, std::sync::atomic::Ordering::Relaxed);
+    w.cycle().await;
+    w.assert_moved("/a.bin", "/b.bin");
 }

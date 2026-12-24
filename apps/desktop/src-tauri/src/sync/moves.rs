@@ -17,7 +17,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use tracing::{info, warn};
@@ -317,13 +317,20 @@ pub(super) fn may_mark_in_sync(fs: &dyn LocalFs, row: &LocalFile, abs: &Path) ->
 
 /// Placeholders nothing can be said about (left behind by older versions).
 fn warn_broken(path: &Path, blob: &str) {
-    static REPORTED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
-    if REPORTED.lock().is_ok_and(|mut seen| seen.get_or_insert_default().insert(path.to_path_buf())) {
+    warn_once(path, || {
         warn!(
             "online-only file '{}' belongs to '{blob}', which this client no longer tracks; \
              it is left untouched and cannot be opened (check the server's trash)",
             path.display(),
         );
+    });
+}
+
+/// Report something about `path` once per run, not on every cycle.
+fn warn_once(path: &Path, report: impl FnOnce()) {
+    static REPORTED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+    if REPORTED.lock().is_ok_and(|mut seen| seen.get_or_insert_default().insert(path.to_path_buf())) {
+        report();
     }
 }
 
@@ -604,6 +611,58 @@ fn follow(ops: &[MoveOp], path: &str) -> String {
     current
 }
 
+/// What to download when Windows asks for the content of a placeholder whose
+/// stored path is `blob`, and the version to pin it to. `None` when two files
+/// could be meant; failing then beats delivering the other one's content.
+///
+/// The server has the file where the finished journal entries put it, the row
+/// stands where all entries put it. A new file may carry the old name by now,
+/// with a row of its own: the row whose identity matches the file being read
+/// (`file_id`) decides, else where that file is (`on_disk`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn hydration_target(
+    db: &LocalDb, server_root_id: &str, blob: &str, on_disk: &str, file_id: i64,
+) -> Option<(String, Option<i64>)> {
+    let row = |path: &str| db.get_file_by_server_path(server_root_id, path).ok().flatten();
+    let pinned = |path: &str| row(path).and_then(|r| crate::cloud_files::pinnable_version(r.server_version));
+    let root = db.list_sync_roots().unwrap_or_default().into_iter()
+        .find(|r| r.server_root_id == server_root_id);
+    let ops = match &root {
+        Some(root) => db.list_moves(&root.id).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let finished: Vec<MoveOp> = ops.iter().filter(|o| o.remote_done).cloned().collect();
+    let (now, on_server) = (follow(&ops, blob), follow(&finished, blob));
+    let unmoved = || Some((blob.to_string(), pinned(blob)));
+    let Some(root) = root.filter(|_| now != blob || on_server != blob) else { return unmoved() };
+
+    // NTFS: the low half of the 128-bit id is the id the callback reports.
+    let is_read = |r: &LocalFile| {
+        r.file_identity.as_deref().and_then(|id| id.get(8..16)) == Some(&file_id.to_le_bytes())
+    };
+    let comparable = |path: &str| {
+        let path: String = path.replace('\\', "/").nfc().collect::<String>().to_lowercase();
+        match path.split_once(':') {
+            Some((drive, rest)) if drive.len() == 1 => rest.to_string(),
+            _ => path,
+        }
+    };
+    let is_at = |rel: &str| comparable(on_disk) == comparable(&format!("{}{rel}", root.local_path));
+    let moved = || Some((on_server.clone(), pinned(&now)));
+
+    if row(&now).as_ref().is_some_and(is_read) {
+        return moved();
+    }
+    let reused = if now == blob { None } else { row(blob) };
+    match reused {
+        None => moved(),
+        Some(other) if is_read(&other) => unmoved(),
+        Some(_) if is_at(&now) => moved(),
+        Some(_) if is_at(blob) => unmoved(),
+        Some(_) => None,
+    }
+}
+
 /// Paths whose uploads and deletes must wait for the journal.
 pub(super) fn held_paths(db: &LocalDb, root_id: &str) -> Result<Vec<String>> {
     let ops = db.list_moves(root_id)?;
@@ -627,10 +686,19 @@ pub(super) fn has_remote_work(db: &LocalDb, root_id: &str) -> bool {
     db.list_moves(root_id).map_or(true, |ops| ops.iter().any(|o| !o.remote_done))
 }
 
+/// Run blocking filesystem work off the async workers. The hydration callback
+/// runs on the same runtime, so a worker stuck in a Cloud Files call can starve
+/// the very download that call is waiting for.
+pub(super) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work).await?
+}
+
 /// Send the owed operations in order, stopping at the first that has to be
 /// retried, then re-point the placeholders of everything that moved.
 pub(super) async fn execute_moves(
-    db: &LocalDb, api: &AuthedApi, fs: &dyn LocalFs, root: &SyncRootEntry,
+    db: &Arc<LocalDb>, api: &AuthedApi, fs: &Arc<dyn LocalFs>, root: &SyncRootEntry,
 ) -> Result<()> {
     loop {
         let ops = db.list_moves(&root.id)?;
@@ -642,8 +710,21 @@ pub(super) async fn execute_moves(
         }
     }
 
+    let (db, fs, root) = (db.clone(), fs.clone(), root.clone());
+    blocking(move || retarget_finished(&db, &*fs, &root)).await
+}
+
+/// Point the placeholders of finished moves at their new paths.
+/// Sends nothing, so read-only roots run it too. An entry stays
+/// until all of its placeholders took it: the hydration callback resolves a
+/// stale path through it. A finished entry blocks neither pull nor uploads and
+/// is retried once per cycle.
+pub(super) fn retarget_finished(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry) -> Result<()> {
     let ops = db.list_moves(&root.id)?;
     for (i, op) in ops.iter().enumerate() {
+        if !op.remote_done {
+            continue;
+        }
         if op.is_delete {
             db.delete_move(op.id)?;
             continue;
@@ -659,7 +740,9 @@ pub(super) async fn execute_moves(
             }
             let in_sync = may_mark_in_sync(fs, &row, &abs);
             if let Err(e) = fs.retarget_placeholder(&abs, &row.path, in_sync) {
-                warn!("cannot update the placeholder identity of '{}': {e:#}", row.path);
+                warn_once(&abs, || {
+                    warn!("cannot update the placeholder identity of '{}': {e:#}", row.path)
+                });
                 complete = false;
             }
         }
@@ -692,7 +775,7 @@ fn live<'a>(stats: &'a [FileStatEntry], path: &str) -> Option<&'a FileStatEntry>
 
 /// One journal entry. `Err` keeps it for the next cycle.
 async fn execute_one(
-    db: &LocalDb, api: &AuthedApi, root: &SyncRootEntry, op: &MoveOp, later: &[MoveOp],
+    db: &Arc<LocalDb>, api: &AuthedApi, root: &SyncRootEntry, op: &MoveOp, later: &[MoveOp],
 ) -> Result<()> {
     if op.is_delete {
         // A refused delete keeps the server's newer file; the move that
@@ -730,7 +813,7 @@ async fn execute_one(
         }
         MoveOutcome::Rejected(status) => {
             warn!("server refuses the move '{}' → '{}' (HTTP {status})", op.from_path, op.to_path);
-            abandon(db, root, op, &current)
+            abandon_off_worker(db, root, op, &current).await
         }
         outcome @ (MoveOutcome::Conflict { .. } | MoveOutcome::NotFound) => {
             if let MoveOutcome::Conflict { server_version, current_path, conflict_path } = &outcome {
@@ -754,7 +837,7 @@ async fn execute_one(
                         })
                 });
                 if !done {
-                    return abandon(db, root, op, &current);
+                    return abandon_off_worker(db, root, op, &current).await;
                 }
                 db.bump_versions(&root.id, &current)?;
                 return db.finish_move(op.id);
@@ -773,6 +856,13 @@ async fn execute_one(
             }
         }
     }
+}
+
+async fn abandon_off_worker(
+    db: &Arc<LocalDb>, root: &SyncRootEntry, op: &MoveOp, current: &str,
+) -> Result<()> {
+    let (db, root, op, current) = (db.clone(), root.clone(), op.clone(), current.to_string());
+    blocking(move || abandon(&db, &root, &op, &current)).await
 }
 
 /// The server will not perform this move. Local bytes go out as new files; an
@@ -878,8 +968,11 @@ fn redirect(op: &MoveOp, later: &[MoveOp], free: &str) -> (Vec<MoveOp>, Option<(
 /// on anyway, skip the stop there; otherwise give ours a free name next to it.
 /// Theirs is fetched at the original one.
 async fn set_aside(
-    db: &LocalDb, api: &AuthedApi, root: &SyncRootEntry, op: &MoveOp, later: &[MoveOp],
+    db: &Arc<LocalDb>, api: &AuthedApi, root: &SyncRootEntry, op: &MoveOp, later: &[MoveOp],
 ) -> Result<()> {
+    // Finished entries owe nothing and are not part of the chain.
+    let later: Vec<MoveOp> = later.iter().filter(|o| !o.remote_done).cloned().collect();
+    let later = later.as_slice();
     // The pull may already be past their entry: fetch it again.
     let fetch_theirs =
         || db.record_failed_server_change(&root.id, &op.to_path, "destination of a local move", 0);
@@ -902,7 +995,13 @@ async fn set_aside(
         let (changed, local) = redirect(op, later, &free);
         let local = local.filter(|(old, new)| old != new);
         if let Some((_, new)) = &local {
-            if row_abs(db, root, new)?.try_exists()? || db.get_file(&root.id, new)?.is_some() {
+            let (db_blk, root_blk, new_blk) = (db.clone(), root.clone(), new.clone());
+            let taken = blocking(move || {
+                Ok(row_abs(&db_blk, &root_blk, &new_blk)?.try_exists()?
+                    || db_blk.get_file(&root_blk.id, &new_blk)?.is_some())
+            })
+            .await?;
+            if taken {
                 continue;
             }
         }
@@ -912,10 +1011,14 @@ async fn set_aside(
         warn!("'{}' is taken on the server — keeping ours as '{free}'", op.to_path);
         if let Some((old, new)) = &local {
             let (old, new) = (row_abs(db, root, old)?, row_abs(db, root, new)?);
-            // Deleted locally in the meantime: only the journal and rows move.
-            if old.try_exists()? {
-                std::fs::rename(&old, &new)?;
-            }
+            blocking(move || {
+                // Deleted locally in the meantime: only the journal and rows move.
+                if old.try_exists()? {
+                    std::fs::rename(&old, &new)?;
+                }
+                Ok(())
+            })
+            .await?;
         }
         db.rewrite_moves(&root.id, &changed, &[], local.as_ref().map(|(o, n)| (o.as_str(), n.as_str())))?;
         fetch_theirs()?;

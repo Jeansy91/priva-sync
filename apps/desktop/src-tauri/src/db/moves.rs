@@ -62,6 +62,27 @@ impl LocalDb {
         Ok(true)
     }
 
+    /// Let the rows follow a rename the server already made. The entry owes no
+    /// request, only the re-pointing of the placeholders: the caller removes it
+    /// once that is through, `execute_moves` retries it until then, and
+    /// hydration resolves the stale path through it. Returns its id.
+    pub fn record_pulled_move(&self, root_id: &str, from: &str, to: &str) -> Result<i64> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO local_moves (sync_root_id, from_path, to_path, is_delete, is_dir, remote_done)
+             VALUES (?1, ?2, ?3, 0,
+                     COALESCE((SELECT is_dir FROM local_files
+                               WHERE sync_root_id = ?1 AND path = ?2), 0),
+                     1)",
+            params![root_id, from, to],
+        )?;
+        let id = tx.last_insert_rowid();
+        rename_rows(&tx, root_id, from, to, false)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
     /// Owe the server the deletion of the file a move replaced, and drop its row.
     pub fn record_replaced(&self, root_id: &str, path: &str, version: i64, journal: bool) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();

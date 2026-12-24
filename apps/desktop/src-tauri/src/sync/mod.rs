@@ -26,6 +26,8 @@ pub(crate) mod ignore;
 pub mod mount_commands;
 mod local_fs;
 mod moves;
+#[cfg(windows)]
+pub(crate) use moves::hydration_target;
 #[cfg(test)]
 mod moves_tests;
 mod notify;
@@ -322,13 +324,6 @@ impl SyncEngine {
             active_walks: Arc::new(std::sync::Mutex::new(Default::default())),
             events_lost: std::sync::atomic::AtomicBool::new(false),
         }
-    }
-
-    /// Markiert `(root_id, rel)` als gerade vom Server-Pull gelöscht, damit der
-    /// nachfolgende Watcher-`Deleted`-Event nicht in `pending_delete` landet.
-    /// Räumt dabei abgelaufene Einträge auf (kein eigener Timer nötig).
-    pub(super) fn note_server_initiated_remove(&self, root_id: &str, rel: &str) {
-        mark_server_initiated_remove(&self.server_initiated_removes, root_id, rel);
     }
 
     pub(super) fn record_transfer(&self, op: TransferOp, path: &str, root_name: &str) {

@@ -38,6 +38,11 @@ impl SyncEngine {
     pub(super) async fn process_uploads(&self, root: &SyncRootEntry) -> Result<()> {
         // Read-only roots never push anything to the server.
         if root.read_only {
+            // A refused re-pointing after a server rename still wants a retry.
+            let (db, root) = (self.db.clone(), root.clone());
+            if let Err(e) = moves::blocking(move || moves::retarget_finished(&db, &SystemFs, &root)).await {
+                warn!("cannot re-point moved placeholders: {e:#}");
+            }
             return Ok(());
         }
 
@@ -511,7 +516,21 @@ impl SyncEngine {
                     }
                 };
 
-                match decide_upload_action(file.is_dir, is_delete) {
+                // The file may have turned up elsewhere since it was queued;
+                // the move detection takes the row from here. Off the worker:
+                // this locates and may hash the file.
+                let decided = decide_upload_action(file.is_dir, is_delete);
+                let skipped = matches!(decided, UploadAction::Delete) && root_is_skipped(&db, &root_id);
+                let held_back = matches!(decided, UploadAction::Delete)
+                    && !skipped
+                    && {
+                        let (db, root, row) = (db.clone(), task_root.clone(), file.clone());
+                        !moves::blocking(move || Ok(moves::may_delete(&db, &SystemFs, &root, &row)))
+                            .await
+                            .unwrap_or(false)
+                    };
+
+                match decided {
                     UploadAction::CreateDir => {
                         // Leerer Ordner: kein File-Upload, sondern POST /directories.
                         let path = file.path.clone();
@@ -556,10 +575,8 @@ impl SyncEngine {
                     // Checked here, after the row was read and the file
                     // probed: a deletion caused by removing the root can only
                     // be seen once the root is already paused. The row stays.
-                    UploadAction::Delete if root_is_skipped(&db, &root_id) => {}
-                    // The file may have turned up elsewhere since it was
-                    // queued; the move detection takes the row from here.
-                    UploadAction::Delete if !moves::may_delete(&db, &SystemFs, &task_root, &file) => {
+                    UploadAction::Delete if skipped || root_is_skipped(&db, &root_id) => {}
+                    UploadAction::Delete if held_back => {
                         if let Err(e) = db.set_status(&root_id, &file.path, SyncStatus::Disappeared) {
                             warn!("cannot hold back the delete of '{}': {e:#}", file.path);
                         }

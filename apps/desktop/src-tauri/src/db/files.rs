@@ -724,6 +724,7 @@ impl LocalDb {
 
     /// Rename a local file record after a successful server-side move.
     /// Updates `path` in-place so the DB stays consistent with the server.
+    #[cfg(test)]
     pub fn rename_file(&self, sync_root_id: &str, from_path: &str, to_path: &str) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;

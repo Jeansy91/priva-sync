@@ -104,6 +104,8 @@ pub(crate) struct FakeFs {
     pub blobs:      std::sync::Mutex<std::collections::HashMap<Vec<u8>, String>>,
     /// Whether the last re-pointing of an entry marked it in sync.
     pub marked:     std::sync::Mutex<std::collections::HashMap<Vec<u8>, bool>>,
+    /// Make re-pointing fail, as a refused Cloud Files call would.
+    pub refuse:     std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -114,6 +116,7 @@ impl FakeFs {
             dehydrated: Default::default(),
             blobs:      Default::default(),
             marked:     Default::default(),
+            refuse:     Default::default(),
         }
     }
     /// Make `path` a placeholder for `rel`, dehydrated or not.
@@ -146,6 +149,7 @@ impl LocalFs for FakeFs {
         self.blobs.lock().unwrap().get(&id).cloned()
     }
     fn retarget_placeholder(&self, path: &Path, rel: &str, mark_in_sync: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.refuse.load(std::sync::atomic::Ordering::Relaxed), "refused");
         let id = self.identity(path)?;
         self.marked.lock().unwrap().insert(id.clone(), mark_in_sync);
         if let Some(blob) = self.blobs.lock().unwrap().get_mut(&id) {
