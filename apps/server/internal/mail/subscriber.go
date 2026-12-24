@@ -67,7 +67,7 @@ func (s *Subscriber) OnQuotaThresholdCrossed(ctx context.Context, tx pgx.Tx, evt
 	if thresholdFor(e.NewState) == 0 {
 		return nil
 	}
-	u, err := s.users.FindByID(ctx, e.UserID)
+	u, err := s.users.FindByIDTx(ctx, tx, e.UserID)
 	if err != nil {
 		return fmt.Errorf("mail subscriber: user lookup: %w", err)
 	}
@@ -88,7 +88,7 @@ func (s *Subscriber) OnConflictCreated(ctx context.Context, tx pgx.Tx, evt bus.E
 	if !ok {
 		return nil
 	}
-	u, err := s.users.FindByID(ctx, e.UserID)
+	u, err := s.users.FindByIDTx(ctx, tx, e.UserID)
 	if err != nil {
 		return fmt.Errorf("mail subscriber: user lookup: %w", err)
 	}

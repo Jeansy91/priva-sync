@@ -6,7 +6,8 @@
 //! full walk. Runs rarely (`TriggerReason::triggers_full_walk`,
 //! engine_loop.rs), not on every sync cycle: the live watcher (events.rs) is
 //! the primary change-detection path, this is the backstop for whatever it
-//! might have missed while offline or from event loss.
+//! might have missed while offline or from event loss. Loss the OS announces
+//! starts a walk at once (ADR-0096).
 //!
 //! Deletion-detection is scoped per directory (`list_immediate_children`)
 //! instead of loading the whole root's file list once at the end — memory
@@ -28,10 +29,64 @@ use tracing::{info, warn};
 use crate::cloud_files;
 use crate::db::{LocalDb, SyncRootEntry};
 use super::SyncEngine;
+use super::engine_loop::root_is_skipped;
 use super::ignore;
 use super::paths::relative_path;
 use super::{is_server_initiated_remove, ServerRemoves};
 use super::hash_file;
+
+/// How long a walk waits before a further pass requested while it ran, so
+/// that steady churn does not turn into back-to-back walks (ADR-0096).
+const EXTRA_PASS_PAUSE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Which roots are being walked, and for which of them another pass has been
+/// requested in the meantime. Lives behind one mutex, so "was another pass
+/// requested?" and releasing the root are a single step.
+#[derive(Debug, Default)]
+pub(crate) struct ActiveWalks(std::collections::HashMap<String, bool>);
+
+impl ActiveWalks {
+    /// Claim `root_id` for a new walk. `false` if one is already running; with
+    /// `again_if_busy` that walk is then asked for another pass.
+    fn begin(&mut self, root_id: &str, again_if_busy: bool) -> bool {
+        if let Some(again) = self.0.get_mut(root_id) {
+            *again |= again_if_busy;
+            return false;
+        }
+        self.0.insert(root_id.to_string(), false);
+        true
+    }
+
+    /// Called when a pass ends. `true` if another one was requested: the root
+    /// stays claimed. `false` releases it.
+    fn finish(&mut self, root_id: &str) -> bool {
+        let again = self.0.get(root_id).copied().unwrap_or(false);
+        if !again {
+            self.release(root_id);
+        }
+        again
+    }
+
+    /// Called right before a further pass: it covers every request made so
+    /// far, and one arriving from now on asks for the next.
+    fn start_extra_pass(&mut self, root_id: &str) {
+        if let Some(again) = self.0.get_mut(root_id) {
+            *again = false;
+        }
+    }
+
+    fn release(&mut self, root_id: &str) {
+        self.0.remove(root_id);
+    }
+
+    fn contains(&self, root_id: &str) -> bool {
+        self.0.contains_key(root_id)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
 
 impl SyncEngine {
     /// Start comparing the local filesystem against the DB, staging any
@@ -53,7 +108,11 @@ impl SyncEngine {
     ///
     /// The overlap guard (`active_walks`) is claimed synchronously, before the
     /// task is spawned, so a trigger arriving in a later cycle finds the root
-    /// busy and skips instead of racing a second walk chain against the first.
+    /// busy instead of racing a second walk chain against the first. It then
+    /// skips — unless `again_if_busy` is set (lost watcher events, ADR-0096):
+    /// the running walk may already be past the directory concerned, so it is
+    /// asked for another full pass, started after [`EXTRA_PASS_PAUSE`].
+    /// Requests made before that pass starts collapse into it.
     /// Callers that need to know whether a root is still being walked ask
     /// [`SyncEngine::walk_in_flight`].
     ///
@@ -68,15 +127,19 @@ impl SyncEngine {
     /// finished, not deferred to a global end-of-walk step.
     ///
     /// Uses mtime + size as a cheap fast-path; hashes only when those differ.
-    pub(super) fn spawn_reconcile_local(&self, root: &SyncRootEntry) {
+    pub(super) fn spawn_reconcile_local(&self, root: &SyncRootEntry, again_if_busy: bool) {
         if root.read_only {
             return;
         }
         if !Path::new(&root.local_path).is_dir() {
             return;
         }
-        if !self.begin_walk(&root.id) {
-            info!("reconcile: walk already in progress for '{}', skipping", root.name);
+        if !self.active_walks.lock().unwrap().begin(&root.id, again_if_busy) {
+            if again_if_busy {
+                info!("reconcile: walk in progress for '{}', another pass requested", root.name);
+            } else {
+                info!("reconcile: walk already in progress for '{}', skipping", root.name);
+            }
             return;
         }
 
@@ -87,19 +150,28 @@ impl SyncEngine {
         let root         = root.clone();
 
         tokio::spawn(async move {
-            if let Err(e) = run_chunked_walk(&db, &removes, &sync_now, &root).await {
-                warn!("local reconcile failed for '{}': {e}", root.name);
+            loop {
+                if let Err(e) = run_chunked_walk(&db, &removes, &sync_now, &root).await {
+                    warn!("local reconcile failed for '{}': {e}", root.name);
+                }
+                if !active_walks.lock().unwrap().finish(&root.id) {
+                    break;
+                }
+                // What this pass staged last need not wait out the pause.
+                sync_now.notify_one();
+                tokio::time::sleep(EXTRA_PASS_PAUSE).await;
+                if root_is_skipped(&db, &root.id) {
+                    active_walks.lock().unwrap().release(&root.id);
+                    break;
+                }
+                active_walks.lock().unwrap().start_extra_pass(&root.id);
+                info!("reconcile: walking '{}' again, file events were lost", root.name);
             }
             // Guard released before the final nudge, so the cycle that nudge
             // triggers already sees the root as walk-free (and may settle its
             // Explorer status).
-            active_walks.lock().unwrap().remove(&root.id);
             sync_now.notify_one();
         });
-    }
-
-    fn begin_walk(&self, root_id: &str) -> bool {
-        self.active_walks.lock().unwrap().insert(root_id.to_string())
     }
 
     /// Whether a full walk is still staging rows for this root. Cycle steps
@@ -693,6 +765,59 @@ mod tests {
             paused:         false,
             kind:           crate::db::ROOT_KIND_OWNED.to_string(),
         }
+    }
+
+    #[test]
+    fn a_second_begin_is_refused_and_asks_for_nothing() {
+        let mut walks = ActiveWalks::default();
+        assert!(walks.begin("r1", false));
+        assert!(!walks.begin("r1", false));
+        assert!(!walks.finish("r1"), "a skipped trigger must not cause another pass");
+        assert!(walks.is_empty());
+    }
+
+    #[test]
+    fn requests_during_a_walk_collapse_into_one_further_pass() {
+        let mut walks = ActiveWalks::default();
+        assert!(walks.begin("r1", true), "an idle root is simply claimed");
+        assert!(!walks.begin("r1", true));
+        assert!(!walks.begin("r1", true));
+        assert!(!walks.begin("r1", false), "a later skip must not withdraw the request");
+
+        assert!(walks.finish("r1"));
+        assert!(walks.contains("r1"), "the root stays claimed for the further pass");
+        // Arrives during the pause: covered by the pass about to start.
+        assert!(!walks.begin("r1", true));
+        walks.start_extra_pass("r1");
+
+        assert!(!walks.finish("r1"));
+        assert!(!walks.contains("r1"));
+    }
+
+    #[test]
+    fn a_request_during_the_further_pass_causes_another() {
+        let mut walks = ActiveWalks::default();
+        walks.begin("r1", false);
+        walks.begin("r1", true);
+        assert!(walks.finish("r1"));
+        walks.start_extra_pass("r1");
+
+        assert!(!walks.begin("r1", true));
+        assert!(walks.finish("r1"));
+    }
+
+    #[test]
+    fn finishing_one_root_leaves_the_others_alone() {
+        let mut walks = ActiveWalks::default();
+        walks.begin("r1", false);
+        walks.begin("r2", false);
+        walks.begin("r2", true);
+
+        assert!(!walks.finish("r1"));
+        assert!(walks.contains("r2"));
+        assert!(walks.finish("r2"));
+        walks.release("r2");
+        assert!(walks.is_empty());
     }
 
     /// Regression for a bug an advisor-agent review caught before this

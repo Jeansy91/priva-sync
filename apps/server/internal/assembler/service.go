@@ -17,6 +17,7 @@ import (
 	"privasync/server/internal/model"
 	"privasync/server/internal/quota"
 	"privasync/server/internal/repository"
+	"privasync/server/internal/storage"
 	syncpkg "privasync/server/internal/sync"
 )
 
@@ -127,7 +128,7 @@ func (s *Service) attempt(ctx context.Context, sess *model.UploadSession) *failu
 	// The assembled bytes land beside the target and are renamed onto it only
 	// once the version check has had its say, so a losing upload cannot
 	// destroy the server's copy.
-	stagingPath := sess.Path + ".staging-" + uuid.NewString()
+	stagingPath := storage.StagingPath(sess.Path)
 
 	// The finalise pass reads the staged bytes exactly once. Teeing them
 	// through a signature writer buys the delta cache for free; rereading a

@@ -122,7 +122,12 @@ type rig struct {
 
 func newRig(t *testing.T) *rig {
 	t.Helper()
-	p := getPool(t)
+	return newRigOn(t, getPool(t))
+}
+
+// newRigOn wires a rig onto a given pool, so a test can choose its size.
+func newRigOn(t *testing.T, p *pgxpool.Pool) *rig {
+	t.Helper()
 	dir := t.TempDir()
 	stor := storage.NewService(dir)
 	files := repository.NewFileRepository(p)
@@ -130,7 +135,7 @@ func newRig(t *testing.T) *rig {
 	conflicts := repository.NewConflictRepository(p)
 	trash := repository.NewTrashRepository(p)
 	users := repository.NewUserRepository(p, stor)
-	q := quota.New(users, pool, nil, "http://test")
+	q := quota.New(users, p, nil, "http://test")
 	b := bus.New(bus.Config{ReactiveWorkers: 1})
 	q.Register(b)
 	hub := sse.NewHub()
@@ -1801,10 +1806,9 @@ func TestCoordinator_UploadFile_CriticalFailureRollsBack(t *testing.T) {
 		t.Fatal("expected error from critical subscriber failure, got nil")
 	}
 
-	// The file upsert currently runs outside the TX-boundary the coordinator
-	// owns (UpsertWithVersionCheck uses the pool, not the tx). The AC
-	// "Critical-Failure rollt TX zurück" therefore covers the things actually
-	// in the TX: quota delta + outbox entries.
+	if _, err := r.files.FindByPath(context.Background(), root.ID, "/bad.txt"); !errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("expected no files row after rollback, got err=%v", err)
+	}
 	after, err := r.users.FindByID(context.Background(), u.ID)
 	if err != nil {
 		t.Fatalf("FindByID: %v", err)

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"sync"
@@ -145,6 +146,7 @@ func (h *DeltaHandler) DeltaRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		slog.Error("delta request: file lookup failed", "path", cleanPath, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
@@ -168,6 +170,7 @@ func (h *DeltaHandler) DeltaRequest(w http.ResponseWriter, r *http.Request) {
 
 		sigs, err = delta.BlockSignatures(f, delta.BlockSize)
 		if err != nil {
+			slog.Error("delta request: block signatures failed", "path", cleanPath, "error", err)
 			writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 			return
 		}
@@ -299,6 +302,7 @@ func (h *DeltaHandler) DeltaApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		slog.Error("delta apply: base lookup failed", "path", cleanPath, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
@@ -320,6 +324,7 @@ func (h *DeltaHandler) DeltaApply(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusInsufficientStorage, ErrQuotaExceeded, "storage quota exceeded")
 				return
 			}
+			slog.Error("delta apply: quota check failed", "path", cleanPath, "error", err)
 			writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 			return
 		}
@@ -334,6 +339,7 @@ func (h *DeltaHandler) DeltaApply(w http.ResponseWriter, r *http.Request) {
 
 	stagingPath, staging, err := h.storage.CreateStaging(claims.UserID, root.ID.String(), cleanPath)
 	if err != nil {
+		slog.Error("delta apply: creating staging failed", "path", cleanPath, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
@@ -388,6 +394,7 @@ func (h *DeltaHandler) DeltaApply(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInsufficientStorage, ErrQuotaExceeded, "storage quota exceeded")
 			return
 		}
+		slog.Error("delta apply: coordinator failed", "path", cleanPath, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}

@@ -96,6 +96,18 @@ func (c *Impl) withMutationTx(ctx context.Context, fn func(tx pgx.Tx, batch *out
 	return nil
 }
 
+// withRootTx is withMutationTx for a mutation that writes files rows: it takes
+// the sync root's write lock first (ADR-0097). Everything fn does must run on
+// tx -- a second pool connection taken while the lock is held can starve.
+func (c *Impl) withRootTx(ctx context.Context, rootID uuid.UUID, fn func(tx pgx.Tx, batch *outbox.Batch) error) error {
+	return c.withMutationTx(ctx, func(tx pgx.Tx, batch *outbox.Batch) error {
+		if err := repository.LockSyncRootTx(ctx, tx, rootID); err != nil {
+			return err
+		}
+		return fn(tx, batch)
+	})
+}
+
 // resolveActor picks the effective last-modifier id: an explicit actor when
 // the caller provided one (mount writes), the storage owner otherwise
 // (own-root writes). Centralises the ADR-0013 fallback so every pipeline
@@ -110,11 +122,19 @@ func resolveActor(actor, owner uuid.UUID) uuid.UUID {
 // buildConflictPath constructs a conflict-marker path that preserves the
 // original extension so the OS/shell still opens it correctly.
 // e.g. "/docs/report.pdf" -> "/docs/report.conflict-20260419T153000.pdf".
+// A name the marker would push past the segment limit is shortened in front of
+// the marker.
 func buildConflictPath(orig string) string {
-	ext := path.Ext(orig)
-	base := strings.TrimSuffix(orig, ext)
-	ts := time.Now().UTC().Format("20060102T150405")
-	return fmt.Sprintf("%s.conflict-%s%s", base, ts, ext)
+	dir, name := path.Split(orig)
+	ext := path.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	marker := fmt.Sprintf(".conflict-%s", time.Now().UTC().Format("20060102T150405"))
+	// An "extension" too long to keep next to the marker is part of the name.
+	if len(ext) > storage.MaxSegmentBytes/2 {
+		stem, ext = name, ""
+	}
+	stem = storage.ShortenName(stem, storage.MaxSegmentBytes-len(marker)-len(ext))
+	return dir + stem + marker + ext
 }
 
 // newSSEFile lifts a model.File row into the wire-format sseevents.File so

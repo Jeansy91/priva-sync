@@ -5,6 +5,16 @@ use notify::event::{ModifyKind, RenameMode};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
+/// How many translated events may wait for the engine.
+///
+/// The send blocks notify's callback thread while the channel is full, and a
+/// stalled callback is what makes the OS buffer behind it overflow and drop
+/// events (ADR-0096). The engine does not drain continuously (a server-side
+/// move or a slow database write holds it up), so the channel has to absorb a
+/// burst of a few thousand files on its own. It only takes memory for what is
+/// actually queued.
+const EVENT_CHANNEL_CAPACITY: usize = 8192;
+
 /// Drains events off `rx` until `predicate` accepts one, or `timeout`
 /// elapses. Bounded, non-blind waiting for an async OS callback whose
 /// delivery latency isn't under the test's control -- the alternative,
@@ -40,11 +50,15 @@ pub enum FileEvent {
     /// directory — one with content is synced implicitly via its files'
     /// own Modified events, mirroring reconcile_local's dir-pass (ADR-0037).
     DirCreated(PathBuf),
+    /// The OS dropped events (ReadDirectoryChangesW buffer or inotify queue
+    /// overflow), paths unknown: only a full walk can find what changed
+    /// (ADR-0096).
+    Rescan,
 }
 
 /// Starts an OS-native file watcher and returns an async receiver.
 pub fn start_watcher(paths: Vec<PathBuf>) -> Result<mpsc::Receiver<FileEvent>> {
-    let (tx, rx) = mpsc::channel::<FileEvent>(256);
+    let (tx, rx) = mpsc::channel::<FileEvent>(EVENT_CHANNEL_CAPACITY);
 
     let tx_clone = tx.clone();
     let mut watcher = recommended_watcher(move |res: notify::Result<Event>| {
@@ -81,6 +95,12 @@ pub fn start_watcher(paths: Vec<PathBuf>) -> Result<mpsc::Receiver<FileEvent>> {
 }
 
 fn translate_event(event: Event) -> Option<FileEvent> {
+    // Checked before the kind: the notice arrives as a pathless
+    // `EventKind::Other`, which the catch-all below would drop.
+    if event.need_rescan() {
+        warn!("watcher: the OS dropped file events — a full walk is needed");
+        return Some(FileEvent::Rescan);
+    }
     match event.kind {
         EventKind::Create(_) => {
             let path = event.paths.first()?;
@@ -151,6 +171,7 @@ fn is_temp_file(event: &FileEvent) -> bool {
     let path = match event {
         FileEvent::Modified(p) | FileEvent::Deleted(p) | FileEvent::DirCreated(p) => p,
         FileEvent::Renamed { to, .. } => to,
+        FileEvent::Rescan => return false,
     };
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     name.ends_with(".tmp")
@@ -163,7 +184,7 @@ fn is_temp_file(event: &FileEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::CreateKind;
+    use notify::event::{CreateKind, Flag};
 
     struct TempDir(PathBuf);
     impl TempDir {
@@ -203,6 +224,58 @@ mod tests {
         let event = Event::new(EventKind::Create(CreateKind::File)).add_path(file.clone());
 
         assert!(matches!(translate_event(event), Some(FileEvent::Modified(p)) if p == file));
+    }
+
+    #[test]
+    fn an_event_flagged_rescan_becomes_rescan() {
+        let event = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+
+        assert!(matches!(translate_event(event), Some(FileEvent::Rescan)));
+    }
+
+    #[test]
+    fn an_other_event_without_the_rescan_flag_is_dropped() {
+        assert!(translate_event(Event::new(EventKind::Other)).is_none());
+    }
+
+    #[test]
+    fn rescan_is_never_treated_as_temporary() {
+        assert!(!is_temp_file(&FileEvent::Rescan));
+    }
+
+    /// A burst nobody drains while it happens, against the real backend of
+    /// this host: every file is reported, or the loss is (ADR-0096). Silently
+    /// missing files is the one outcome that must not happen.
+    #[tokio::test]
+    async fn a_burst_of_new_files_is_reported_completely_or_as_a_rescan() {
+        const FILES: usize = 4000;
+        let tmp = TempDir::new();
+        let mut rx = start_watcher(vec![tmp.0.clone()]).expect("watcher must start");
+
+        for i in 0..FILES {
+            std::fs::write(tmp.0.join(format!("f{i:05}")), b"x").unwrap();
+        }
+
+        // Compared by file name: macOS reports the temp dir under its
+        // canonical path.
+        let mut seen = std::collections::HashSet::new();
+        let found = recv_until(&mut rx, std::time::Duration::from_secs(60), |ev| match ev {
+            FileEvent::Rescan => true,
+            FileEvent::Modified(p) => {
+                if p.is_file() {
+                    seen.insert(p.file_name().map(|n| n.to_os_string()));
+                }
+                seen.len() == FILES
+            }
+            _ => false,
+        })
+        .await;
+
+        assert!(
+            found.is_some(),
+            "only {} of {FILES} files reported and no rescan notice",
+            seen.len(),
+        );
     }
 
     /// The path can vanish between the OS raising the event and us stat-ing

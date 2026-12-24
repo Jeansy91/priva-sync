@@ -226,6 +226,8 @@ pub async fn remove_sync_root(
     id: String,
 ) -> Result<(), String> {
     if let Ok(Some(root)) = db.get_sync_root(&id) {
+        pause_for_removal(&db, &id)?;
+
         // Scrub dehydrated placeholders BEFORE unregister — afterwards they
         // become orphaned reparse points that Explorer still shows but
         // cannot open.
@@ -266,6 +268,14 @@ pub async fn remove_sync_root(
     // the removed directory until the next 30s poll tick.
     sync_now.notify_one();
     Ok(())
+}
+
+/// Pauses a root that is about to be scrubbed. The watcher reports every
+/// scrubbed placeholder as a deletion, and only a paused root is guaranteed
+/// not to push those to the server. A failure must abort the removal.
+pub(super) fn pause_for_removal(db: &LocalDb, id: &str) -> Result<(), String> {
+    db.set_sync_root_paused(id, true)
+        .map_err(|e| format!("cannot pause the folder before removing it: {e}"))
 }
 
 /// Walks `base` and removes every dehydrated CF placeholder. Best-effort —

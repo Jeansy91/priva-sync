@@ -313,6 +313,7 @@ func (h *FileHandler) MoveFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		slog.Error("move: coordinator failed", "from", fromPath, "to", toPath, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
@@ -352,6 +353,7 @@ func (h *FileHandler) copyFile(w http.ResponseWriter, r *http.Request, mc Mutati
 		return
 	}
 	if err != nil {
+		slog.Error("copy: coordinator failed", "from", fromPath, "to", toPath, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}

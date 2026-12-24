@@ -17,6 +17,10 @@ import (
 
 // RepoURL is the GitHub repository that hosts the client release assets.
 // Deliberately a constant, not configuration (ADR-0088).
+//
+// Keep the old address, even after the move to the priva-sync organization,
+// until clients older than 0.18.5 no longer matter: they reject any other
+// (ADR-0095). GitHub redirects the old release URLs.
 const RepoURL = "https://github.com/Jeansy91/priva-sync"
 
 //go:embed manifest.json

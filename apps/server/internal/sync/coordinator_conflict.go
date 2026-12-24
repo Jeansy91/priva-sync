@@ -127,26 +127,46 @@ func (c *Impl) resolveKeepCurrent(ctx context.Context, cmd ResolveConflictCmd) (
 	}, nil
 }
 
+// loserCopy is what the promote strategies need to know about the conflict
+// copy before their transaction opens: hashing it takes as long as the file is
+// big.
+type loserCopy struct {
+	rootID uuid.UUID
+	hash   []byte
+	size   int64
+}
+
+// readLoserCopy hashes the conflict copy of an open conflict the user owns. The
+// copy must exist — promoting nothing would silently lose the user's choice.
+func (c *Impl) readLoserCopy(ctx context.Context, cmd ResolveConflictCmd) (loserCopy, error) {
+	d, err := c.conflicts.FindOpenConflictDetail(ctx, cmd.ConflictID)
+	if err != nil {
+		return loserCopy{}, err
+	}
+	if d.OwnerID != cmd.UserID {
+		return loserCopy{}, repository.ErrNotFound
+	}
+	hash, err := c.storage.HashFile(cmd.UserID, d.SyncRootID.String(), d.ConflictPath)
+	if err != nil {
+		return loserCopy{}, fmt.Errorf("conflict copy unreadable: %w", err)
+	}
+	size, err := c.storage.FileSize(cmd.UserID, d.SyncRootID.String(), d.ConflictPath)
+	if err != nil {
+		return loserCopy{}, fmt.Errorf("conflict copy unreadable: %w", err)
+	}
+	return loserCopy{rootID: d.SyncRootID, hash: hash, size: size}, nil
+}
+
 // upsertLoserBytesAt records the loser copy's bytes as the live file at
-// `path`: size + BLAKE3 from storage, version bump via the DB trigger. Both
-// promote strategies require the copy to exist — promoting nothing would
-// silently lose the user's choice.
-func (c *Impl) upsertLoserBytesAt(ctx context.Context, cmd ResolveConflictCmd, rc *repository.ResolvedConflict, path string) (*model.File, error) {
-	loserHash, err := c.storage.HashFile(cmd.UserID, rc.SyncRootID.String(), rc.ConflictPath)
-	if err != nil {
-		return nil, fmt.Errorf("conflict copy unreadable: %w", err)
-	}
-	loserSize, err := c.storage.FileSize(cmd.UserID, rc.SyncRootID.String(), rc.ConflictPath)
-	if err != nil {
-		return nil, fmt.Errorf("conflict copy unreadable: %w", err)
-	}
-	return c.files.Upsert(ctx, &model.File{
+// `path`: size + BLAKE3 from storage, version bump via the DB trigger.
+func (c *Impl) upsertLoserBytesAt(ctx context.Context, tx pgx.Tx, cmd ResolveConflictCmd, rc *repository.ResolvedConflict, path string, loser loserCopy) (*model.File, error) {
+	return c.files.UpsertTx(ctx, tx, &model.File{
 		UserID:             cmd.UserID,
 		SyncRootID:         rc.SyncRootID,
 		Path:               path,
-		Size:               loserSize,
+		Size:               loser.size,
 		MTime:              time.Now(),
-		ContentHash:        loserHash,
+		ContentHash:        loser.hash,
 		IsDeleted:          false,
 		LastModifierUserID: &cmd.UserID,
 	})
@@ -158,7 +178,11 @@ func (c *Impl) upsertLoserBytesAt(ctx context.Context, cmd ResolveConflictCmd, r
 func (c *Impl) resolveKeepConflict(ctx context.Context, cmd ResolveConflictCmd) (ResolveConflictResult, error) {
 	var rc *repository.ResolvedConflict
 	var winnerSize int64
-	err := c.withMutationTx(ctx, func(tx pgx.Tx, batch *outbox.Batch) error {
+	loser, err := c.readLoserCopy(ctx, cmd)
+	if err != nil {
+		return ResolveConflictResult{}, err
+	}
+	err = c.withRootTx(ctx, loser.rootID, func(tx pgx.Tx, batch *outbox.Batch) error {
 		var err error
 		rc, err = c.conflicts.ResolveConflictTx(ctx, tx, cmd.ConflictID, cmd.UserID)
 		if err != nil {
@@ -171,7 +195,7 @@ func (c *Impl) resolveKeepConflict(ctx context.Context, cmd ResolveConflictCmd) 
 			winnerSize = 0
 		}
 
-		file, err := c.upsertLoserBytesAt(ctx, cmd, rc, rc.FilePath)
+		file, err := c.upsertLoserBytesAt(ctx, tx, cmd, rc, rc.FilePath, loser)
 		if err != nil {
 			return err
 		}
@@ -218,7 +242,11 @@ func (c *Impl) resolveKeepConflict(ctx context.Context, cmd ResolveConflictCmd) 
 // conflict was created (FileConflictKept), so no quota event fires.
 func (c *Impl) resolveKeepBoth(ctx context.Context, cmd ResolveConflictCmd) (ResolveConflictResult, error) {
 	var rc *repository.ResolvedConflict
-	err := c.withMutationTx(ctx, func(tx pgx.Tx, batch *outbox.Batch) error {
+	loser, err := c.readLoserCopy(ctx, cmd)
+	if err != nil {
+		return ResolveConflictResult{}, err
+	}
+	err = c.withRootTx(ctx, loser.rootID, func(tx pgx.Tx, batch *outbox.Batch) error {
 		var err error
 		rc, err = c.conflicts.ResolveConflictTx(ctx, tx, cmd.ConflictID, cmd.UserID)
 		if err != nil {
@@ -228,7 +256,7 @@ func (c *Impl) resolveKeepBoth(ctx context.Context, cmd ResolveConflictCmd) (Res
 		// Restore conflicts already own a row at the conflict path (the
 		// trashed row was revived there); the upsert is idempotent for that
 		// case.
-		file, err := c.upsertLoserBytesAt(ctx, cmd, rc, rc.ConflictPath)
+		file, err := c.upsertLoserBytesAt(ctx, tx, cmd, rc, rc.ConflictPath, loser)
 		if err != nil {
 			return err
 		}

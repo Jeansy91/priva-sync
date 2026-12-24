@@ -30,8 +30,17 @@ func NewTrashRepository(db *pgxpool.Pool) *TrashRepository {
 // is missing. actor records who triggered the delete into
 // last_modifier_user_id (ADR-0013).
 func (r *TrashRepository) SoftDelete(ctx context.Context, syncRootID uuid.UUID, filePath, trashPath string, actor uuid.UUID) (*model.File, error) {
+	return softDelete(ctx, r.db, syncRootID, filePath, trashPath, actor)
+}
+
+// SoftDeleteTx is SoftDelete inside the caller's transaction.
+func (r *TrashRepository) SoftDeleteTx(ctx context.Context, tx pgx.Tx, syncRootID uuid.UUID, filePath, trashPath string, actor uuid.UUID) (*model.File, error) {
+	return softDelete(ctx, tx, syncRootID, filePath, trashPath, actor)
+}
+
+func softDelete(ctx context.Context, q rowScanner, syncRootID uuid.UUID, filePath, trashPath string, actor uuid.UUID) (*model.File, error) {
 	var f model.File
-	err := scanFile(r.db.QueryRow(ctx, `
+	err := scanFile(q.QueryRow(ctx, `
 		UPDATE files
 		SET is_deleted            = TRUE,
 		    trash_path            = $3,
@@ -55,7 +64,16 @@ func (r *TrashRepository) SoftDelete(ctx context.Context, syncRootID uuid.UUID, 
 // delete). Used by the empty-trash pipeline for the second-pass row removal
 // and by callers that bypass the trash feature.
 func (r *TrashRepository) MarkDeleted(ctx context.Context, syncRootID uuid.UUID, path string) error {
-	_, err := r.db.Exec(ctx,
+	return markDeleted(ctx, r.db, syncRootID, path)
+}
+
+// MarkDeletedTx is MarkDeleted inside the caller's transaction.
+func (r *TrashRepository) MarkDeletedTx(ctx context.Context, tx pgx.Tx, syncRootID uuid.UUID, path string) error {
+	return markDeleted(ctx, tx, syncRootID, path)
+}
+
+func markDeleted(ctx context.Context, q execer, syncRootID uuid.UUID, path string) error {
+	_, err := q.Exec(ctx,
 		`UPDATE files SET is_deleted = TRUE, updated_at = NOW() WHERE sync_root_id = $1 AND path = $2`,
 		syncRootID, path,
 	)
@@ -235,8 +253,22 @@ func (r *TrashRepository) FindTrashedByID(ctx context.Context, fileID, rootID, u
 // active state. actor records who triggered the restore into
 // last_modifier_user_id (ADR-0013).
 func (r *TrashRepository) RestoreFromTrash(ctx context.Context, fileID uuid.UUID, actor uuid.UUID) (*model.File, error) {
+	var out *model.File
+	err := inTx(ctx, r.db, func(tx pgx.Tx) error {
+		var err error
+		out, err = r.RestoreFromTrashTx(ctx, tx, fileID, actor)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// RestoreFromTrashTx is RestoreFromTrash inside the caller's transaction.
+func (r *TrashRepository) RestoreFromTrashTx(ctx context.Context, tx pgx.Tx, fileID uuid.UUID, actor uuid.UUID) (*model.File, error) {
 	var out model.File
-	err := scanFile(r.db.QueryRow(ctx, `
+	err := scanFile(tx.QueryRow(ctx, `
 		UPDATE files
 		SET is_deleted            = FALSE,
 		    trash_path            = NULL,
@@ -253,7 +285,7 @@ func (r *TrashRepository) RestoreFromTrash(ctx context.Context, fileID uuid.UUID
 	if err != nil {
 		return nil, err
 	}
-	return &out, restoreAncestors(ctx, r.db, &out)
+	return &out, restoreAncestors(ctx, tx, &out)
 }
 
 // restoreAncestors materialises the directories a restored row needs above
@@ -275,8 +307,23 @@ func restoreAncestors(ctx context.Context, q execer, f *model.File) error {
 // (loser-path on restore-on-conflict). Returns the live row at newPath.
 // actor records who triggered the restore into last_modifier_user_id.
 func (r *TrashRepository) RestoreFromTrashAtPath(ctx context.Context, fileID uuid.UUID, newPath string, actor uuid.UUID) (*model.File, error) {
+	var out *model.File
+	err := inTx(ctx, r.db, func(tx pgx.Tx) error {
+		var err error
+		out, err = r.RestoreFromTrashAtPathTx(ctx, tx, fileID, newPath, actor)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// RestoreFromTrashAtPathTx is RestoreFromTrashAtPath inside the caller's
+// transaction.
+func (r *TrashRepository) RestoreFromTrashAtPathTx(ctx context.Context, tx pgx.Tx, fileID uuid.UUID, newPath string, actor uuid.UUID) (*model.File, error) {
 	var out model.File
-	err := scanFile(r.db.QueryRow(ctx, `
+	err := scanFile(tx.QueryRow(ctx, `
 		UPDATE files
 		SET is_deleted            = FALSE,
 		    trash_path            = NULL,
@@ -295,5 +342,5 @@ func (r *TrashRepository) RestoreFromTrashAtPath(ctx context.Context, fileID uui
 	if err != nil {
 		return nil, err
 	}
-	return &out, restoreAncestors(ctx, r.db, &out)
+	return &out, restoreAncestors(ctx, tx, &out)
 }

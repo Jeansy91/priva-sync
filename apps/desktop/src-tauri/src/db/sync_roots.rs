@@ -15,6 +15,15 @@ impl LocalDb {
         kind: &str,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        // A new root starts with no file rows. Watcher events still queued
+        // while a root was removed can stage rows after its removal, and since
+        // the id is the server's, a re-add would push those deletions.
+        conn.execute(
+            "DELETE FROM local_files
+              WHERE sync_root_id = ?1
+                AND NOT EXISTS (SELECT 1 FROM sync_roots WHERE id = ?1)",
+            params![id],
+        )?;
         // `paused` is intentionally not touched here — INSERT picks up the
         // column default (0); ON CONFLICT preserves any user-set pause state.
         conn.execute(
@@ -332,6 +341,35 @@ mod tests {
         let mut ids: Vec<String> = db.list_sync_roots().unwrap().into_iter().map(|r| r.id).collect();
         ids.sort();
         assert_eq!(ids, vec!["r1".to_string(), "r2".to_string()]);
+    }
+
+    /// Removal pauses, scrubs (which stages deletions), then drops the root.
+    /// At no point in that sequence may those deletions be sendable, and a
+    /// re-add must not inherit rows staged after the root was gone.
+    #[test]
+    fn a_root_being_removed_never_yields_deletes_to_push() {
+        use crate::sync::root_is_skipped;
+        let db = test_db();
+        let add = || db.upsert_sync_root("r1", "R", "/r", "r1", "on_demand", false, super::super::ROOT_KIND_OWNED).unwrap();
+        add();
+        assert!(!root_is_skipped(&db, "r1"));
+
+        db.set_sync_root_paused("r1", true).unwrap();
+        db.upsert_file("r1", "/a.txt", 0, 0, &[], "pending_delete", None).unwrap();
+        assert!(root_is_skipped(&db, "r1"), "paused: rows exist but are not sent");
+
+        db.remove_sync_root("r1").unwrap();
+        assert!(root_is_skipped(&db, "r1"), "removed: a batch already read is not sent");
+
+        // A late watcher event, staged against a stale roots snapshot.
+        db.upsert_file("r1", "/b.txt", 0, 0, &[], "pending_delete", None).unwrap();
+        add();
+        assert_eq!(db.count_pending_deletes("r1").unwrap(), 0, "the re-added root starts clean");
+
+        // An update of an existing root keeps its queue.
+        db.upsert_file("r1", "/c.txt", 0, 0, &[], "pending_delete", None).unwrap();
+        add();
+        assert_eq!(db.count_pending_deletes("r1").unwrap(), 1);
     }
 
     #[test]

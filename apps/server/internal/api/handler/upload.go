@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
@@ -166,6 +167,7 @@ func (h *UploadHandler) InitUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		slog.Error("upload init: creating session failed", "path", cleanPath, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
@@ -216,6 +218,7 @@ func (h *UploadHandler) UploadChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		slog.Error("upload chunk: loading session failed", "session_id", uploadID, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
@@ -239,6 +242,7 @@ func (h *UploadHandler) UploadChunk(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, declaredLength+1)
 	written, err := h.storage.WriteChunkAt(uploadID, offset, r.Body)
 	if err != nil {
+		slog.Error("upload chunk: storing chunk failed", "session_id", uploadID, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrChunkStoreFailed, "failed to store chunk")
 		return
 	}
@@ -256,6 +260,7 @@ func (h *UploadHandler) UploadChunk(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if _, err := h.uploads.AddRange(r.Context(), uploadID, offset, written); err != nil {
+		slog.Error("upload chunk: recording range failed", "session_id", uploadID, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
@@ -282,6 +287,7 @@ func (h *UploadHandler) UploadStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		slog.Error("upload status: loading session failed", "session_id", uploadID, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
@@ -428,6 +434,7 @@ func (h *UploadHandler) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		slog.Error("upload complete: loading session failed", "session_id", uploadID, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
@@ -470,10 +477,12 @@ func (h *UploadHandler) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 			writeSessionState(w, cur)
 			return
 		}
+		slog.Error("upload complete: session no longer open", "session_id", uploadID, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
 	if err != nil {
+		slog.Error("upload complete: queueing failed", "session_id", uploadID, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}

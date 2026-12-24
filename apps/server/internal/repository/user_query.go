@@ -2,9 +2,11 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"privasync/server/internal/model"
 )
@@ -33,6 +35,20 @@ func (r *UserRepository) FindByUsername(ctx context.Context, username string) (*
 
 func (r *UserRepository) FindByID(ctx context.Context, id uuid.UUID) (*model.User, error) {
 	return r.findOne(ctx, `SELECT `+userColumns+` FROM users WHERE id = $1`, id)
+}
+
+// FindByIDTx is FindByID on the caller's transaction, for code that runs
+// inside one and must not take a second pool connection.
+func (r *UserRepository) FindByIDTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*model.User, error) {
+	var u model.User
+	err := scanUser(tx.QueryRow(ctx, `SELECT `+userColumns+` FROM users WHERE id = $1`, id), &u)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
 }
 
 // FindSummariesByIDs batches a `id, username, avatar_path` lookup for the

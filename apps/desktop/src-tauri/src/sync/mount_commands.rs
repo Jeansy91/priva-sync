@@ -108,6 +108,8 @@ pub async fn remove_mount(
     share_id: String,
 ) -> Result<(), String> {
     if let Ok(Some(root)) = db.get_sync_root(&share_id) {
+        super::commands::pause_for_removal(&db, &share_id)?;
+
         // Scrub dehydrated placeholders before unregister — otherwise they
         // become orphaned reparse points Explorer cannot open.
         let removed = super::commands::drop_dehydrated_placeholders(&root.local_path);

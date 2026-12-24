@@ -33,21 +33,21 @@ type conflictMaterialization struct {
 	// ResolveFile runs after the conflict row is created and returns the file
 	// the caller should report. Upload/Move return their already-known file
 	// unchanged; Restore relocates the trashed row onto ConflictPath here.
-	ResolveFile func(ctx context.Context) (*model.File, error)
+	ResolveFile func(ctx context.Context, tx pgx.Tx) (*model.File, error)
 }
 
 func (c *Impl) materialiseConflictCopy(ctx context.Context, m conflictMaterialization) (*model.File, error) {
 	var file *model.File
-	err := c.withMutationTx(ctx, func(tx pgx.Tx, batch *outbox.Batch) error {
+	err := c.withRootTx(ctx, m.RootID, func(tx pgx.Tx, batch *outbox.Batch) error {
 		var loserMTime *time.Time
 		if !m.LoserMTime.IsZero() {
 			loserMTime = &m.LoserMTime
 		}
-		confRow, err := c.conflicts.CreateConflict(ctx, m.FileID, m.ConflictPath, nil, loserMTime)
+		confRow, err := c.conflicts.CreateConflictTx(ctx, tx, m.FileID, m.ConflictPath, nil, loserMTime)
 		if err != nil {
 			return fmt.Errorf("create conflict row: %w", err)
 		}
-		file, err = m.ResolveFile(ctx)
+		file, err = m.ResolveFile(ctx, tx)
 		if err != nil {
 			return err
 		}

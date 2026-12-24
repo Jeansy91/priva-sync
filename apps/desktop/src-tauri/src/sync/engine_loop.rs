@@ -6,15 +6,15 @@ use tauri::Emitter;
 use tracing::{error, info, warn};
 
 use crate::cloud_files::{self, HydrationCtx};
-use crate::db::SyncRootEntry;
+use crate::db::{LocalDb, SyncRootEntry};
 use crate::watcher::{start_watcher, FileEvent};
 
 use super::{SyncEngine, POLL_INTERVAL, DEBOUNCE_MS, SAFETY_NET_INTERVAL};
 use super::commands::drop_dehydrated_placeholders;
 
 /// Why a sync cycle is running -- decides whether the (potentially
-/// expensive, millions-of-files) local full walk runs this cycle. Only
-/// `WatcherRestart` and `PeriodicSafetyNet` trigger it; the far more
+/// expensive, millions-of-files) local full walk runs this cycle. Every
+/// reason but `Incremental` triggers it; the far more
 /// frequent `Incremental` cycles (30s poll, debounced watcher events) only
 /// push/pull against the server and process the watcher's own
 /// already-staged events (ADR-0037) -- the live watcher is the primary
@@ -27,9 +27,14 @@ pub(super) enum TriggerReason {
     /// unobserved, so the two cases need the same treatment and share one
     /// variant rather than two that would behave identically.
     WatcherRestart,
-    /// `SAFETY_NET_INTERVAL` backstop for OS watcher event loss — e.g. a
-    /// kernel event-queue overflow (`ReadDirectoryChangesW`) during a burst.
+    /// `SAFETY_NET_INTERVAL` backstop for OS watcher event loss that nobody
+    /// announced. Announced loss is `EventsLost`.
     PeriodicSafetyNet,
+    /// The watcher reported that the OS dropped events, e.g. a
+    /// `ReadDirectoryChangesW` buffer overflow during a burst (ADR-0096).
+    /// Unlike the other walking reasons it is not satisfied by a walk already
+    /// in flight, which gets another pass instead.
+    EventsLost,
     /// User clicked "Sync Now" (tray item or the `force_sync` command) —
     /// "sync now" reads as "make sure everything is right now", not just
     /// "push what's already staged", so this walks too (see
@@ -42,7 +47,22 @@ pub(super) enum TriggerReason {
 
 impl TriggerReason {
     fn triggers_full_walk(self) -> bool {
-        matches!(self, Self::WatcherRestart | Self::PeriodicSafetyNet | Self::UserRequested)
+        matches!(
+            self,
+            Self::WatcherRestart | Self::PeriodicSafetyNet | Self::EventsLost | Self::UserRequested,
+        )
+    }
+}
+
+/// Which reason a debounced cycle runs under. `EventsLost` outranks
+/// `UserRequested`: the same walk, with the stronger guarantee.
+fn debounced_reason(events_lost: bool, user_requested: bool) -> TriggerReason {
+    if events_lost {
+        TriggerReason::EventsLost
+    } else if user_requested {
+        TriggerReason::UserRequested
+    } else {
+        TriggerReason::Incremental
     }
 }
 
@@ -152,38 +172,38 @@ impl SyncEngine {
             }
 
             // Connect Cloud Files hydration callbacks for every root.
-            // The connections are dropped automatically when the inner loop
-            // ends (watcher restart), which calls CfDisconnectSyncRoot.
+            // The lease disconnects (CfDisconnectSyncRoot) when the inner loop
+            // ends (watcher restart); removing a root disconnects it earlier,
+            // through cloud_files::unregister.
             let rt_handle = tokio::runtime::Handle::current();
-            let _cf_connections: Vec<cloud_files::Connection> = roots.iter()
+            let mut cf_connections = cloud_files::connection_lease();
+            for root in roots.iter()
                 .filter(|root| cloud_files::placeholders_available_for(
                     std::path::Path::new(&root.local_path)))
-                .filter_map(|root| {
-                    let ctx = Arc::new(HydrationCtx {
-                        api:            self.api.clone(),
-                        db:             self.db.clone(),
-                        rt:             rt_handle.clone(),
-                        server_root_id: root.server_root_id.clone(),
-                        is_mount:       root.is_mount(),
-                    });
-                    match cloud_files::connect(
-                        std::path::Path::new(&root.local_path), ctx)
-                    {
-                        Ok(conn) => {
-                            info!("CF provider connected: '{}' (Explorer Status-Spalte aktiv)", root.name);
-                            Some(conn)
-                        }
-                        Err(e) => {
-                            // Without an active CfConnectSyncRoot, Explorer shows a
-                            // briefcase icon for dehydrated placeholders instead of
-                            // a cloud icon — the Status column is degraded.
-                            error!("CF provider connect failed for '{}': {e} \
-                                   — Explorer Synchronisierungsstatus-Spalte zeigt Fallback-Icons", root.name);
-                            None
-                        }
+            {
+                let ctx = Arc::new(HydrationCtx {
+                    api:            self.api.clone(),
+                    db:             self.db.clone(),
+                    rt:             rt_handle.clone(),
+                    server_root_id: root.server_root_id.clone(),
+                    is_mount:       root.is_mount(),
+                });
+                match cloud_files::connect(
+                    std::path::Path::new(&root.local_path), ctx)
+                {
+                    Ok(conn) => {
+                        info!("CF provider connected: '{}' (Explorer Status-Spalte aktiv)", root.name);
+                        cf_connections.hold(std::path::Path::new(&root.local_path), conn);
                     }
-                })
-                .collect();
+                    Err(e) => {
+                        // Without an active CfConnectSyncRoot, Explorer shows a
+                        // briefcase icon for dehydrated placeholders instead of
+                        // a cloud icon — the Status column is degraded.
+                        error!("CF provider connect failed for '{}': {e} \
+                               — Explorer Synchronisierungsstatus-Spalte zeigt Fallback-Icons", root.name);
+                    }
+                }
+            }
 
             // Initial sync for all known roots (sync_cycle handles first-time
             // initial_scan internally when last_sync is absent). The watcher
@@ -252,7 +272,11 @@ impl SyncEngine {
                             break;
                         }
 
-                        let reason = if user_requested { TriggerReason::UserRequested } else { TriggerReason::Incremental };
+                        // Taken after the drain, which may be what sets it,
+                        // and after the restart check, so a restart leaves it
+                        // for a later cycle.
+                        let events_lost = self.events_lost.swap(false, std::sync::atomic::Ordering::Relaxed);
+                        let reason = debounced_reason(events_lost, user_requested);
                         self.emit_status("syncing");
                         let roots_snap = self.db.list_sync_roots().unwrap_or_default();
                         self.sync_all_roots_draining(&roots_snap, reason, &mut event_rx).await;
@@ -541,7 +565,7 @@ impl SyncEngine {
         // cycle the walk nudges while it runs — uploads what it has staged so
         // far, so discovery and transfer overlap instead of taking turns.
         if reason.triggers_full_walk() {
-            self.spawn_reconcile_local(root);
+            self.spawn_reconcile_local(root, reason == TriggerReason::EventsLost);
         }
 
         // Convert any pre-existing synced files to CF placeholders so Explorer
@@ -600,10 +624,17 @@ impl SyncEngine {
     /// flagged as paused. Used both at the start of a cycle and between phases
     /// so a remove/pause that lands mid-cycle takes effect immediately.
     pub(super) fn should_skip(&self, root_id: &str) -> bool {
-        match self.db.get_sync_root(root_id).ok().flatten() {
-            None      => true,        // root was removed mid-cycle
-            Some(r)   => r.paused,
-        }
+        root_is_skipped(&self.db, root_id)
+    }
+}
+
+/// [`SyncEngine::should_skip`] for the transfer tasks, which hold only the DB.
+/// Also what keeps a root that is being removed from sending deletions: removal
+/// pauses the root before it scrubs the placeholders.
+pub(crate) fn root_is_skipped(db: &LocalDb, root_id: &str) -> bool {
+    match db.get_sync_root(root_id).ok().flatten() {
+        None    => true, // root was removed mid-cycle
+        Some(r) => r.paused,
     }
 }
 
@@ -637,6 +668,7 @@ mod tests {
         let cases = [
             (TriggerReason::WatcherRestart,    true),
             (TriggerReason::PeriodicSafetyNet, true),
+            (TriggerReason::EventsLost,        true),
             (TriggerReason::UserRequested,     true),
             (TriggerReason::Incremental,       false),
         ];
@@ -644,6 +676,22 @@ mod tests {
             assert_eq!(
                 reason.triggers_full_walk(), want_walk,
                 "{reason:?}.triggers_full_walk() should be {want_walk}",
+            );
+        }
+    }
+
+    #[test]
+    fn debounced_reason_precedence() {
+        let cases = [
+            (true,  true,  TriggerReason::EventsLost),
+            (true,  false, TriggerReason::EventsLost),
+            (false, true,  TriggerReason::UserRequested),
+            (false, false, TriggerReason::Incremental),
+        ];
+        for (events_lost, user_requested, want) in cases {
+            assert_eq!(
+                debounced_reason(events_lost, user_requested), want,
+                "events_lost={events_lost}, user_requested={user_requested}",
             );
         }
     }

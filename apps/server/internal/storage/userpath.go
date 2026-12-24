@@ -1,12 +1,15 @@
 package storage
 
 import (
+	"encoding/hex"
 	"errors"
+	"path"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"lukechampine.com/blake3"
 )
 
 // Limits applied to every path a user can name. They bound the work
@@ -30,6 +33,48 @@ const (
 	stagingMarker = ".staging-"
 	tmpPrefix     = ".tmp-"
 )
+
+// maxStagingStem is what a segment may keep of the target name once the
+// staging marker and its UUID have their room.
+const maxStagingStem = MaxSegmentBytes - len(stagingMarker) - 36
+
+// StagingPath returns a fresh staging path next to target. Every name it
+// returns fits into one path segment, however long the target's name is.
+func StagingPath(target string) string {
+	dir, base := path.Split(target)
+	return dir + stagingStem(base) + stagingMarker + uuid.NewString()
+}
+
+// stagingStem is the part of a staging name taken from the target name. A name
+// that has to be cut keeps a digest of the whole, so two long names sharing a
+// prefix never share their staging files.
+func stagingStem(base string) string {
+	return ShortenName(base, maxStagingStem)
+}
+
+// ShortenName returns name unchanged when it has at most limit bytes, and
+// otherwise a prefix cut on a rune boundary followed by a digest of the whole
+// name, together no longer than limit.
+func ShortenName(name string, limit int) string {
+	if len(name) <= limit {
+		return name
+	}
+	sum := blake3.Sum256([]byte(name))
+	tail := "~" + hex.EncodeToString(sum[:4])
+	cut := max(limit-len(tail), 0)
+	for cut > 0 && !utf8.RuneStart(name[cut]) {
+		cut--
+	}
+	return name[:cut] + tail
+}
+
+func isStagingName(seg string) bool {
+	return !strings.HasPrefix(seg, tmpPrefix) && IsReservedSegment(seg)
+}
+
+func isTrashPath(p string) bool {
+	return strings.HasPrefix(strings.TrimLeft(p, "/"), TrashDirName+"/")
+}
 
 // IsReservedSegment reports whether a single path segment collides with a name
 // the storage layer owns: ".tmp-*" temp files and "*.staging-<uuid>" staging
