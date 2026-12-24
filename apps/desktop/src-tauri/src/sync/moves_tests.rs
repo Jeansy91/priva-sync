@@ -1334,6 +1334,33 @@ async fn a_new_file_under_the_old_name_keeps_its_own_content() {
 }
 
 #[tokio::test]
+async fn hydration_without_a_reported_location_decides_by_blob_and_identity() {
+    let w = World::new().await;
+    w.online("/a.bin");
+    w.journal("/a.bin", "/b.bin", true);
+    let id = w.fs.identity(&w.abs("/b.bin")).unwrap();
+    let file_id = i64::from_le_bytes(id[8..16].try_into().unwrap());
+    let target = moves::hydration_target(&w.db, "srv-1", "/a.bin", "", file_id);
+    assert_eq!(target, Some(("/b.bin".into(), Some(3))));
+}
+
+#[tokio::test]
+async fn hydration_without_a_stored_path_goes_by_the_location() {
+    let w = World::new().await;
+    w.online("/a.bin");
+    // Windows reports the location without the drive letter.
+    let at = w.abs("/a.bin").to_string_lossy().into_owned();
+    let at = at.split_once(':').map_or(at.as_str(), |(_, rest)| rest);
+    let ask = |at: &str| moves::hydration_target(&w.db, "srv-1", "", at, 0);
+    assert_eq!(ask(at), Some(("/a.bin".into(), Some(3))));
+    assert_eq!(ask(""), None);
+    assert_eq!(ask("/elsewhere/a.bin"), None);
+    // While the move there is owed, the server has something else or nothing.
+    w.journal("/a.bin", "/b.bin", false);
+    assert_eq!(ask(&at.replace("a.bin", "b.bin")), None);
+}
+
+#[tokio::test]
 async fn a_refused_repointing_keeps_the_entry_and_blocks_nothing() {
     let mut w = World::new().await;
     w.online("/a.bin");

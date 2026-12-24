@@ -55,7 +55,8 @@ solange die Datei unter einem anderen Namen im selben Sync Root liegt.
   Aufträge die Datei hingebracht haben, geprüft wird gegen die Zeile nach allen
   Aufträgen. Trägt inzwischen eine neue Datei den alten Namen, entscheidet die
   Datei-Id, sonst der Ort; bleibt es offen, scheitert das Lesen, statt fremden
-  Inhalt zu liefern.
+  Inhalt zu liefern. Den Ort liefert Windows nur mit
+  `CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH`, sonst ist `NormalizedPath` NULL.
 - **Nicht auf den Async-Threads.** Suchen, Hashen und Cloud-Files-Aufrufe laufen
   in `spawn_blocking`; der Hydrations-Callback braucht dieselbe Runtime.
 - **Letzte Prüfung vor jedem DELETE**: derselbe Entscheid noch einmal,
@@ -72,6 +73,13 @@ solange die Datei unter einem anderen Namen im selben Sync Root liegt.
 - **Das eigene Echo.** Einen Verzeichnis-Move meldet der Changes-Feed zurück
   ([ADR-0065](0065-teilbaum-move-reist-als-ein-praefix-ereignis.md)). Der Client merkt ihn
   sich und übergeht ihn, sonst träfe er einen neuen Ordner unter dem alten Namen.
+- **Tombstones sind nur ein Hinweis.** Ein Move hinterlässt im Feed am
+  verlassenen Pfad einen Tombstone mit neuer Id; steht dort inzwischen eine
+  andere Datei, träfe er sie. Deshalb fragt der Client unmittelbar vor dem
+  Löschen alle vorgemerkten Pfade gebündelt beim Server ab: Was dort noch
+  lebt, bleibt, und ohne Antwort bleibt alles vorgemerkt. Eine Zeile mit
+  eigenen Änderungen wird zudem nur vorgemerkt, wenn die Id des Tombstones zu
+  ihr passt, und Pfade mit offenem Auftrag werden nicht geleert.
 - **Versionen beim Empfänger.** Der Server erhöht `server_version` jeder
   verschobenen Zeile, die Nachfahren erscheinen aber nicht im Feed. Der Client
   erhöht sie beim Anwenden eines Präfix-Ereignisses selbst, einmal je Ereignis;

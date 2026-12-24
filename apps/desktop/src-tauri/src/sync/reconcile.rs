@@ -28,7 +28,7 @@ use super::download::{stage_download, ExpectedContent};
 use super::reconcile_decide::{decide_server_change, is_own_echo, LocalState, ServerChangeAction};
 use super::transfer_decide::{probe_local, LocalPresence};
 use super::reconcile_incoming_delete::{
-    decide_incoming_bulk_delete, flush_incoming_deletes, incoming_wave_looks_suspicious, IncomingBulkDeleteDecision,
+    decide_incoming_bulk_delete, settle_incoming_deletes, incoming_wave_looks_suspicious, IncomingBulkDeleteDecision,
 };
 use super::retry_decide::{decide_retry_outcome, RetryOutcome};
 
@@ -100,18 +100,19 @@ impl SyncEngine {
     }
 
     pub(super) async fn process_downloads(&self, root: &SyncRootEntry) -> Result<()> {
+        // Rows of a move the server has not heard of already stand at their new
+        // paths; pulling now, the retry sweep included, would recreate the old
+        // ones (ADR-0100).
+        if !root.read_only && moves::has_remote_work(&self.db, &root.id) {
+            info!("'{}': server moves outstanding, pull waits", root.name);
+            return Ok(());
+        }
+
         // Erst die offenen Retry-Faelle aus failed_server_changes abarbeiten,
         // damit ein vorher fehlgeschlagener Server-Change nicht weiter blockiert.
         // Ergebnis ist best-effort — falls das DB-Setup nicht da ist, weiter.
         if let Err(e) = self.retry_failed_server_changes(root).await {
             warn!("failed_server_changes retry sweep error for '{}': {e:#}", root.name);
-        }
-
-        // Rows of a move the server has not heard of already stand at their new
-        // paths; pulling now would recreate the old ones (ADR-0100).
-        if !root.read_only && moves::has_remote_work(&self.db, &root.id) {
-            info!("'{}': server moves outstanding, pull waits", root.name);
-            return Ok(());
         }
 
         self.process_downloads_paged(root).await
@@ -227,9 +228,13 @@ impl SyncEngine {
             }
         }
 
-        let outcome = flush_incoming_deletes(
-            &self.db, &self.server_initiated_removes, &root.id, Path::new(&root.local_path),
-        )?;
+        let (outcome, still_there) = settle_incoming_deletes(
+            &self.db, &self.api, &self.server_initiated_removes, root,
+        )
+        .await?;
+        for entry in &still_there {
+            self.apply_one_change(root, entry).await;
+        }
         for (rel, conflict_copy) in &outcome.rescued {
             self.app.emit("sync_conflict", serde_json::json!({
                 "path":          rel,
@@ -281,17 +286,8 @@ impl SyncEngine {
         self.apply_renames(root, &plan, moves).await;
 
         for (i, entry) in changes.iter().enumerate() {
-            // Skip the two sides of an already-applied rename: the tombstone at
-            // the vacated path (the file moved, was not deleted) and the live
-            // entry at the new path (the local move already placed it).
-            if entry.is_deleted && plan.consumed_old.contains(&entry.path) {
+            if settled_by_rename(&self.db, &root.id, &plan, entry) {
                 continue;
-            }
-            if !entry.is_deleted && plan.rename_targets.contains(&entry.path) {
-                let _ = self.db.set_server_file_id(&root.id, &entry.path, &entry.id);
-                if settle_rename_target(&self.db, &root.id, entry) {
-                    continue;
-                }
             }
 
             let action = if entry.is_deleted { "delete" } else { "download" };
@@ -534,6 +530,8 @@ impl SyncEngine {
                     return Ok(());
                 }
             }
+        } else {
+            return apply_tombstone(&self.db, &root.id, entry);
         }
 
         // Gather the facts the pure decision needs. `hash_file` only runs
@@ -601,34 +599,10 @@ impl SyncEngine {
         };
 
         match decide_server_change(entry, &state) {
-            ServerChangeAction::KeepLocalOverDelete => {
-                // Local has unsaved changes — keep local, stage for re-upload.
-                warn!("conflict: server deleted '{}' but local modified — keeping local", entry.path);
-                Ok(())
-            }
-            ServerChangeAction::ForgetDeletedRow => {
-                // Both sides deleted — clean up DB record, nothing to do on disk.
-                let _ = self.db.delete_file_record(&root.id, &entry.path);
-                Ok(())
-            }
-            ServerChangeAction::RemoveLocal => {
-                // Stage only — nothing is removed here. The inbound
-                // bulk-delete guard decides at cycle end whether to flush
-                // (apply every staged row via `flush_incoming_deletes`) or
-                // leave the root paused for confirmation. Watcher suppression
-                // and directory-rescue both move to flush time with it: the
-                // gap between staging and flush can be arbitrarily long
-                // (waiting on user confirmation), and the suppression TTL is
-                // only 30s — noting it here would have long expired by the
-                // time the real unlink happens.
-                //
-                // A path with no tracked row isn't part of what the guard
-                // counts: it is left untouched on disk (it may be a new local file;
-                // there is nothing for the outbound watcher path to
-                // stage against either, so no suppression is needed).
-                stage_tombstone(&self.db, &root.id, &entry.path)?;
-                Ok(())
-            }
+            // Tombstones returned above (`apply_tombstone`).
+            ServerChangeAction::KeepLocalOverDelete
+            | ServerChangeAction::ForgetDeletedRow
+            | ServerChangeAction::RemoveLocal => Ok(()),
             ServerChangeAction::CreateLocalDir => apply_server_dir_entry(&self.db, root, entry),
             ServerChangeAction::Conflict => {
                 // Covers both sub-cases the original code logged separately
@@ -660,7 +634,12 @@ impl SyncEngine {
                 self.download_server_entry(root, entry, &local_path).await
             }
             ServerChangeAction::AlreadyInSync => {
-                // Already in sync — just make sure the DB reflects it.
+                // Already in sync — just make sure the DB reflects it. The
+                // version too: another file may hold the same bytes at this
+                // path, and hydration pins to it.
+                if let Some(version) = entry.server_version {
+                    let _ = self.db.set_server_version(&root.id, &entry.path, version);
+                }
                 if let Some(hash) = &local_hash {
                     let mtime = local_path.metadata()
                         .and_then(|m| m.modified())
@@ -897,6 +876,51 @@ fn stage_tombstone(db: &crate::db::LocalDb, root_id: &str, path: &str) -> Result
         warn!("failed to stage incoming delete for '{path}': {e:#}");
     }
     Ok(true)
+}
+
+/// Stage what a tombstone removes. The path alone does not say which file is
+/// meant: a move leaves a tombstone with a new id at the old path, and the row
+/// there may by now stand for another file. Nothing is removed here; before the
+/// flush every staged path is checked against the server again.
+pub(super) fn apply_tombstone(
+    db: &crate::db::LocalDb, root_id: &str, entry: &crate::api::ServerFileEntry,
+) -> Result<()> {
+    let Some(row) = db.get_file(root_id, &entry.path)? else { return Ok(()) };
+    // Our own move onto this path, not yet sent: the tombstone is older.
+    if moves::is_held(&moves::held_paths(db, root_id)?, &entry.path) {
+        return Ok(());
+    }
+    // Local changes (a new file under a vacated name, an edit, a move or
+    // deletion still being judged) only give way to their own file's deletion.
+    let settled = matches!(row.sync_status, SyncStatus::Synced | SyncStatus::PendingIncomingDelete);
+    if !settled && db.server_file_id(root_id, &entry.path)?.as_deref() != Some(entry.id.as_str()) {
+        return Ok(());
+    }
+    if row.sync_status == SyncStatus::PendingDelete {
+        // Both sides deleted: nothing to do on disk.
+        db.delete_file_record(root_id, &entry.path)?;
+        return Ok(());
+    }
+    stage_tombstone(db, root_id, &entry.path)?;
+    Ok(())
+}
+
+/// Whether the rename pass already dealt with a feed entry: the tombstone at a
+/// vacated path, or the live entry at the new one.
+pub(super) fn settled_by_rename(
+    db:      &crate::db::LocalDb,
+    root_id: &str,
+    plan:    &RenamePlan,
+    entry:   &crate::api::ServerFileEntry,
+) -> bool {
+    if entry.is_deleted {
+        return plan.consumed_old.contains(&entry.path);
+    }
+    if !plan.rename_targets.contains(&entry.path) {
+        return false;
+    }
+    let _ = db.set_server_file_id(root_id, &entry.path, &entry.id);
+    settle_rename_target(db, root_id, entry)
 }
 
 /// Mirror one server-announced rename onto disk and rows. Returns the paths

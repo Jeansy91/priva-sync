@@ -16,7 +16,7 @@ use windows::Win32::Storage::CloudFilters::{
     CF_CALLBACK_REGISTRATION,
     CF_CALLBACK_TYPE_CANCEL_FETCH_DATA,
     CF_CALLBACK_TYPE_FETCH_DATA, CF_CALLBACK_TYPE_NONE,
-    CF_CONNECT_FLAG_NONE, CF_CONNECTION_KEY,
+    CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, CF_CONNECTION_KEY,
     CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
     CF_OPERATION_TYPE_TRANSFER_DATA,
     CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
@@ -50,7 +50,8 @@ pub fn connect(local_path: &Path, ctx: Arc<HydrationCtx>) -> Result<Connection> 
             PCWSTR(path_w.as_ptr()),
             callbacks.as_ptr(),
             Some(ctx_ptr),
-            CF_CONNECT_FLAG_NONE,
+            // Without it `NormalizedPath` is NULL in the callbacks.
+            CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,
         )
         .context("CfConnectSyncRoot")?
     };
@@ -72,6 +73,11 @@ pub fn connect(local_path: &Path, ctx: Arc<HydrationCtx>) -> Result<Connection> 
     Ok(Connection::__new(key, ctx))
 }
 
+/// `None` for a NULL pointer, which reading would be an access violation.
+unsafe fn wide_string(p: PCWSTR) -> Option<String> {
+    if p.is_null() { None } else { p.to_string().ok() }
+}
+
 // ─── FETCH_DATA callback ──────────────────────────────────────────────────────
 
 unsafe extern "system" fn fetch_data_callback(
@@ -84,8 +90,9 @@ unsafe extern "system" fn fetch_data_callback(
     let ctx = &*(info.CallbackContext as *const HydrationCtx);
 
     // File identity bytes hold the server-relative path we stored at
-    // placeholder creation time.
-    let blob = if info.FileIdentityLength > 0 {
+    // placeholder creation time. Left empty without them, then the location
+    // of the file has to do.
+    let blob = if info.FileIdentityLength > 0 && !info.FileIdentity.is_null() {
         std::str::from_utf8(std::slice::from_raw_parts(
             info.FileIdentity as *const u8,
             info.FileIdentityLength as usize,
@@ -93,10 +100,7 @@ unsafe extern "system" fn fetch_data_callback(
         .unwrap_or("")
         .to_string()
     } else {
-        PCWSTR(info.NormalizedPath.0)
-            .to_string()
-            .unwrap_or_default()
-            .replace('\\', "/")
+        String::new()
     };
 
     let required_offset = params.Anonymous.FetchData.RequiredFileOffset;
@@ -109,12 +113,13 @@ unsafe extern "system" fn fetch_data_callback(
     // the SQLite mutex, and doing it afterwards would queue it behind whatever
     // else the process is transferring. A renamed placeholder may still store
     // its old path (ADR-0100).
-    let on_disk = info.NormalizedPath.to_string().unwrap_or_default();
+    // Volume-relative, without a drive letter.
+    let on_disk = wide_string(info.NormalizedPath).unwrap_or_default();
     let target = crate::sync::hydration_target(
         &ctx.db, &ctx.server_root_id, &blob, &on_disk, info.FileId,
     );
     let Some((server_path, placeholder_version)) = target else {
-        warn!("hydration of '{blob}' refused: a moved and a new file both claim the path");
+        warn!("hydration of '{blob}' at '{on_disk}' refused: no unambiguous server path");
         // STATUS_CLOUD_FILE_NOT_IN_SYNC, as below; a later read succeeds.
         do_transfer(connection_key, transfer_key, request_key,
                     required_offset, &[],

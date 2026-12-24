@@ -9,7 +9,11 @@
 use std::path::{Path, PathBuf};
 use anyhow::Result;
 use tracing::warn;
-use crate::db::LocalDb;
+use crate::api::{AuthedApi, ServerFileEntry};
+use crate::db::{LocalDb, SyncRootEntry, SyncStatus};
+use super::moves;
+use super::retry_decide::{decide_retry_outcome, RetryOutcome};
+use super::RETRY_STAT_BATCH_SIZE;
 use super::{mark_server_initiated_remove, remove_local_entry, ServerRemoves};
 use super::paths::{canonicalize_server_path, make_conflict_path, resolve_row_path};
 use super::transfer::bulk_delete_should_trigger;
@@ -59,6 +63,45 @@ pub(super) struct FlushOutcome {
     pub rescued:        Vec<(String, PathBuf)>,
 }
 
+/// The end of a pull cycle: ask the server once more about every staged path,
+/// in batches, and flush only what has nothing live there. A tombstone says
+/// what was at a path at some point; a move, a replace or a swap may have put a
+/// file there since, locally or on the server, whatever order the feed had it
+/// in. Returns the server's entries for the paths that are taken again, which
+/// the caller applies like any other change.
+///
+/// A failed request leaves everything staged for the next cycle.
+pub(super) async fn settle_incoming_deletes(
+    db:      &LocalDb,
+    api:     &AuthedApi,
+    removes: &ServerRemoves,
+    root:    &SyncRootEntry,
+) -> Result<(FlushOutcome, Vec<ServerFileEntry>)> {
+    let staged: Vec<String> = db
+        .list_pending_incoming_deletes(&root.id)?
+        .into_iter()
+        .map(|r| r.path)
+        // Never a path the flush refuses anyway.
+        .filter(|p| canonicalize_server_path(p).as_deref() == Some(p.as_str()))
+        .collect();
+    let mut live = Vec::new();
+    for paths in staged.chunks(RETRY_STAT_BATCH_SIZE) {
+        let stats = api
+            .call_client(|c| async move {
+                c.read().await.stat_files(&root.server_root_id, root.is_mount(), paths).await
+            })
+            .await?;
+        for stat in stats.iter().filter(|s| !s.is_deleted) {
+            if let RetryOutcome::Apply(entry) = decide_retry_outcome(stat) {
+                db.set_status(&root.id, &entry.path, SyncStatus::Synced)?;
+                live.push(entry);
+            }
+        }
+    }
+    let outcome = flush_incoming_deletes(db, removes, &root.id, Path::new(&root.local_path))?;
+    Ok((outcome, live))
+}
+
 /// Apply-all half of the guard, once a pull cycle either clears the
 /// threshold or the user confirms: for every row staged as
 /// `pending_incoming_delete`, suppress the watcher immediately before the
@@ -67,7 +110,7 @@ pub(super) struct FlushOutcome {
 /// suppression TTL is only 30s), rescue any never-uploaded descendants of a
 /// staged directory (its removal is recursive, so it would otherwise take
 /// local work nowhere else with it), then remove the entry and its DB row.
-pub(super) fn flush_incoming_deletes(
+fn flush_incoming_deletes(
     db:         &LocalDb,
     removes:    &ServerRemoves,
     root_id:    &str,
@@ -75,12 +118,19 @@ pub(super) fn flush_incoming_deletes(
 ) -> Result<FlushOutcome> {
     let staged = db.list_pending_incoming_deletes(root_id)?;
     let mut outcome = FlushOutcome { applied_paths: Vec::new(), rescued: Vec::new() };
+    let held = moves::held_paths(db, root_id)?;
     for row in staged {
         // A row addressing the root (or spelled non-canonically) must never
         // reach `remove_local_entry`: it would resolve to the whole sync
         // folder. Drop the row, leave the disk alone.
         if canonicalize_server_path(&row.path).as_deref() != Some(row.path.as_str()) {
             db.delete_file_record(root_id, &row.path)?;
+            continue;
+        }
+        // A local move not yet sent brought something here (or into this
+        // folder): wait until the server has it.
+        let under = |a: &str, b: &str| a == b || a.strip_prefix(b).is_some_and(|r| r.starts_with('/'));
+        if held.iter().any(|h| under(&row.path, h) || under(h, &row.path)) {
             continue;
         }
         // An unresolvable path leaves the row staged for the next pull.
@@ -146,7 +196,6 @@ fn rescue_unsynced_descendants(
 
 #[cfg(test)]
 mod tests {
-    use crate::db::SyncStatus;
     use super::*;
     use crate::test_support::temp_dir;
     use crate::sync::is_server_initiated_remove;

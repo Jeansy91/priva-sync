@@ -744,6 +744,19 @@ impl LocalDb {
         Ok(())
     }
 
+    /// The server id recorded for a row, if any.
+    pub fn server_file_id(&self, sync_root_id: &str, path: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT server_file_id FROM local_files WHERE sync_root_id = ?1 AND path = ?2",
+                params![sync_root_id, path],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     /// Take over the version the server reports for a row.
     pub fn set_server_version(&self, sync_root_id: &str, path: &str, version: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();

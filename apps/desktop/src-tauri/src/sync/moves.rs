@@ -611,9 +611,36 @@ fn follow(ops: &[MoveOp], path: &str) -> String {
     current
 }
 
+/// `path` in the form in which two spellings of one local path are equal,
+/// with or without a drive letter.
+fn comparable(path: &str) -> String {
+    let path: String = path.replace('\\', "/").nfc().collect::<String>().to_lowercase();
+    match path.split_once(':') {
+        Some((drive, rest)) if drive.len() == 1 => rest.to_string(),
+        _ => path,
+    }
+}
+
+/// The server path of `on_disk`, spelled as given, if it is below `root`.
+fn below(root: &str, on_disk: &str) -> Option<String> {
+    let (root, on_disk) = (comparable(root), on_disk.replace('\\', "/"));
+    let mut rest = on_disk.split('/').filter(|c| !c.is_empty());
+    if on_disk.split_once(':').is_some_and(|(drive, _)| drive.len() == 1) {
+        rest.next();
+    }
+    for part in root.split('/').filter(|c| !c.is_empty()) {
+        if comparable(rest.next()?) != part {
+            return None;
+        }
+    }
+    let rest: Vec<&str> = rest.collect();
+    (!rest.is_empty()).then(|| format!("/{}", rest.join("/")))
+}
+
 /// What to download when Windows asks for the content of a placeholder whose
 /// stored path is `blob`, and the version to pin it to. `None` when two files
 /// could be meant; failing then beats delivering the other one's content.
+/// `blob` and `on_disk` may each be empty when Windows reported none.
 ///
 /// The server has the file where the finished journal entries put it, the row
 /// stands where all entries put it. A new file may carry the old name by now,
@@ -632,6 +659,18 @@ pub(crate) fn hydration_target(
         None => Vec::new(),
     };
     let finished: Vec<MoveOp> = ops.iter().filter(|o| o.remote_done).cloned().collect();
+    // No stored path: only the location can name the file, and not while a
+    // move there is still owed.
+    let located;
+    let blob = if blob.is_empty() {
+        located = below(&root.as_ref()?.local_path, on_disk)?;
+        if is_held(&held_paths(db, &root.as_ref()?.id).ok()?, &located) {
+            return None;
+        }
+        located.as_str()
+    } else {
+        blob
+    };
     let (now, on_server) = (follow(&ops, blob), follow(&finished, blob));
     let unmoved = || Some((blob.to_string(), pinned(blob)));
     let Some(root) = root.filter(|_| now != blob || on_server != blob) else { return unmoved() };
@@ -639,13 +678,6 @@ pub(crate) fn hydration_target(
     // NTFS: the low half of the 128-bit id is the id the callback reports.
     let is_read = |r: &LocalFile| {
         r.file_identity.as_deref().and_then(|id| id.get(8..16)) == Some(&file_id.to_le_bytes())
-    };
-    let comparable = |path: &str| {
-        let path: String = path.replace('\\', "/").nfc().collect::<String>().to_lowercase();
-        match path.split_once(':') {
-            Some((drive, rest)) if drive.len() == 1 => rest.to_string(),
-            _ => path,
-        }
     };
     let is_at = |rel: &str| comparable(on_disk) == comparable(&format!("{}{rel}", root.local_path));
     let moved = || Some((on_server.clone(), pinned(&now)));
