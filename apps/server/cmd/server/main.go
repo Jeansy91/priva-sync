@@ -340,7 +340,26 @@ func run() error {
 	requeueStrandedAssemblies(ctx, uploads, assemblyQueue)
 
 	// HTTP Router (API + Web-Frontend)
-	apiRouter := api.NewRouter(cfg, pool, users, files, syncRoots, conflicts, trash, uploads, shares, audits, stor, sseHub, setupState, mailer, coord, quotaSvcMain, jobRegistry, assemblyQueue)
+	apiRouter := api.NewRouter(api.Deps{
+		Config:        cfg,
+		Pool:          pool,
+		Users:         users,
+		Files:         files,
+		SyncRoots:     syncRoots,
+		Conflicts:     conflicts,
+		Trash:         trash,
+		Uploads:       uploads,
+		Shares:        shares,
+		Audits:        audits,
+		Storage:       stor,
+		Hub:           sseHub,
+		Setup:         setupState,
+		Mailer:        mailer,
+		Coordinator:   coord,
+		Quota:         quotaSvcMain,
+		Jobs:          jobRegistry,
+		AssemblyQueue: assemblyQueue,
+	})
 
 	// WebDAV-Server. Rate-limited like the login route: Basic Auth on this
 	// port has no second factor and no interactive client to slow an attacker
