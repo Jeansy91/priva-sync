@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"privasync/server/internal/auth"
 	"privasync/server/internal/config"
@@ -403,4 +405,55 @@ func assertDelta(t *testing.T, base map[string]any, group, key string, after map
 
 func uniqueSuffix() string {
 	return uuid.NewString()[:8]
+}
+
+// A statistic whose query fails reads as zero; the others are unaffected.
+func TestAdminStats_FailingQueryZeroesOnlyItsOwnValues(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	owner := seedUser(t, env, "stats_fail_"+uniqueSuffix(), "stats_fail_"+uniqueSuffix()+"@t.local")
+	createTestSyncRoot(t, env, owner.ID, "fail_root_"+uniqueSuffix())
+
+	// Column-less tables earlier in the search path make exactly the queries
+	// on shares and outbox fail.
+	schema := "statsfail_" + uniqueSuffix()
+	for _, stmt := range []string{
+		"CREATE SCHEMA " + schema,
+		"CREATE TABLE " + schema + ".shares ()",
+		"CREATE TABLE " + schema + ".outbox ()",
+	} {
+		if _, err := env.pool.Exec(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	t.Cleanup(func() { _, _ = env.pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE") })
+	cfg := env.pool.Config().Copy()
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema + ",public"
+	broken, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("pool: %v", err)
+	}
+	t.Cleanup(broken.Close)
+
+	healthy := decodeStats(t, env)
+	brokenEnv := *env
+	brokenEnv.pool = broken
+	got := decodeStats(t, &brokenEnv)
+
+	group := func(m map[string]any, name string) map[string]any {
+		g, _ := m[name].(map[string]any)
+		return g
+	}
+	for _, key := range []string{"total", "active", "password_protected"} {
+		assertNum(t, group(got, "shares"), key, 0)
+	}
+	assertNum(t, group(got, "health"), "outbox_pending", 0)
+	for _, key := range []string{"users", "sync_roots", "files", "quota_health", "storage"} {
+		if !reflect.DeepEqual(group(got, key), group(healthy, key)) {
+			t.Errorf("%s: got %v want %v", key, group(got, key), group(healthy, key))
+		}
+	}
+	if n, _ := group(got, "sync_roots")["total"].(float64); n < 1 {
+		t.Errorf("sync_roots.total = %v, want >= 1", n)
+	}
 }
