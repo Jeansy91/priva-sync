@@ -1,5 +1,9 @@
 export type PreviewKind = 'image' | 'pdf' | 'video' | 'audio' | 'model3d' | 'font' | 'epub' | 'archive' | 'comic' | 'office'
 
+// Kinds shown in a dialog of their own for a single file. Images and videos
+// go to the gallery, audio to the global player.
+export type ViewerKind = Exclude<PreviewKind, 'image' | 'video' | 'audio'>
+
 type Entry = { kind: PreviewKind; mime: string }
 
 const EXT: Record<string, Entry> = {

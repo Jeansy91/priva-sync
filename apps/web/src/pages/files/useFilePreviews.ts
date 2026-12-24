@@ -1,57 +1,40 @@
 import { useCallback, useState } from 'react'
-import { previewKindFor } from './previewKind'
+import { previewKindFor, type ViewerKind } from './previewKind'
 import { isEditableText } from './editorMode'
 import { useAudioPlayer, type AudioTrack } from '../../store/audioPlayer'
 import { type DirEntry } from './helpers'
 import { type GalleryImage } from './ImageGalleryDialog'
 import { type FileSource } from './fileSource'
 
-// Vorschau-Targets pro Kategorie. null = nicht offen.
-type Target = { path: string; name: string } | null
+type Target = { path: string; name: string }
+
+// The open single-file viewer; only one can be open at a time.
+export type Viewer = { kind: ViewerKind; target: Target }
 
 // The editor target also carries write permission — a read-only mount opens
 // the editor in view-only mode rather than offering Save.
-type EditorTarget = { path: string; name: string; canWrite: boolean } | null
+type EditorTarget = Target & { canWrite: boolean }
 
 export type FilePreviewState = {
   // Quelle der aktuell offenen Vorschau (Sync-Root oder Mount). null = nichts offen.
   source:   FileSource | null
-  preview:  Target
-  model:    Target
-  font:     Target
-  epub:     Target
-  comic:    Target
-  archive:  Target
-  office:   Target
-  editor:   EditorTarget
+  viewer:   Viewer | null
+  editor:   EditorTarget | null
   gallery:  { images: GalleryImage[]; index: number } | null
 }
 
 export type FilePreviewActions = {
-  open:        (entry: DirEntry, fileEntries: DirEntry[], source: FileSource, canWrite?: boolean) => void
-  closePreview: () => void
-  closeModel:   () => void
-  closeFont:    () => void
-  closeEpub:    () => void
-  closeComic:   () => void
-  closeArchive: () => void
-  closeOffice:  () => void
+  open:         (entry: DirEntry, fileEntries: DirEntry[], source: FileSource, canWrite?: boolean) => void
+  closeViewer:  () => void
   closeEditor:  () => void
   closeGallery: () => void
 }
 
-// useFilePreviews kapselt alle Dialog-States für die verschiedenen Vorschau-
-// Typen aus FilesPage. Audio wird über den globalen Zustand-Store geöffnet
-// (überlebt Route-Wechsel), alles andere ist lokal an FilesPage gebunden.
+// Holds what FilesPage currently previews. Audio goes to the global store
+// instead (it survives route changes); everything else is local to the page.
 export function useFilePreviews(): FilePreviewState & FilePreviewActions {
-  const [preview, setPreview] = useState<Target>(null)
-  const [model,   setModel]   = useState<Target>(null)
-  const [font,    setFont]    = useState<Target>(null)
-  const [epub,    setEpub]    = useState<Target>(null)
-  const [comic,   setComic]   = useState<Target>(null)
-  const [archive, setArchive] = useState<Target>(null)
-  const [office,  setOffice]  = useState<Target>(null)
-  const [editor,  setEditor]  = useState<EditorTarget>(null)
+  const [viewer,  setViewer]  = useState<Viewer | null>(null)
+  const [editor,  setEditor]  = useState<EditorTarget | null>(null)
   const [gallery, setGallery] = useState<FilePreviewState['gallery']>(null)
   const [source,  setSource]  = useState<FileSource | null>(null)
   const playAudio = useAudioPlayer((s) => s.play)
@@ -90,28 +73,13 @@ export function useFilePreviews(): FilePreviewState & FilePreviewActions {
       return
     }
 
-    const target = { path: entry.file.path, name: entry.name }
-    switch (kind) {
-      case 'model3d': setModel(target);   return
-      case 'font':    setFont(target);    return
-      case 'epub':    setEpub(target);    return
-      case 'comic':   setComic(target);   return
-      case 'archive': setArchive(target); return
-      case 'office':  setOffice(target);  return
-      default:        setPreview(target)
-    }
+    setViewer({ kind, target: { path: entry.file.path, name: entry.name } })
   }, [playAudio])
 
   return {
-    source, preview, model, font, epub, comic, archive, office, editor, gallery,
+    source, viewer, editor, gallery,
     open,
-    closePreview: () => setPreview(null),
-    closeModel:   () => setModel(null),
-    closeFont:    () => setFont(null),
-    closeEpub:    () => setEpub(null),
-    closeComic:   () => setComic(null),
-    closeArchive: () => setArchive(null),
-    closeOffice:  () => setOffice(null),
+    closeViewer:  () => setViewer(null),
     closeEditor:  () => setEditor(null),
     closeGallery: () => setGallery(null),
   }
