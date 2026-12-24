@@ -2,11 +2,11 @@ package handler
 
 import (
 	"encoding/hex"
+	"errors"
 	"image"
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -60,15 +60,9 @@ func (h *FileHandler) serveThumbnail(w http.ResponseWriter, r *http.Request, use
 	}
 
 	ext := strings.ToLower(filepath.Ext(cleanPath))
-	_, isImage := thumbnail.ImageExts[ext]
-	_, isVideo := thumbnail.VideoExts[ext]
-	_, isHEIC := thumbnail.HEICExts[ext]
-	_, isComic := thumbnail.ComicExts[ext]
 	isSVG := ext == ".svg"
-	isPDF := ext == ".pdf"
-	is3MF := ext == ".3mf"
-	isMesh := ext == ".stl" || ext == ".obj" || ext == ".ply"
-	if !isImage && !isVideo && !isSVG && !isPDF && !is3MF && !isMesh && !isHEIC && !isComic {
+	format, renderable := thumbnail.Lookup(ext)
+	if !isSVG && !renderable {
 		writeError(w, http.StatusUnsupportedMediaType, ErrUnsupportedThumbFormat,
 			"format not supported for thumbnails")
 		return
@@ -83,39 +77,9 @@ func (h *FileHandler) serveThumbnail(w http.ResponseWriter, r *http.Request, use
 		}
 		return
 	}
-	// Video braucht externes ffmpeg. Wenn nicht installiert -> 415, Client
-	// fällt auf das Datei-Icon zurück.
-	if isVideo {
-		if _, err := exec.LookPath("ffmpeg"); err != nil {
-			writeError(w, http.StatusUnsupportedMediaType, ErrUnsupportedThumbFormat,
-				"video thumbnails require ffmpeg")
-			return
-		}
-	}
-	// PDF nutzt pdftoppm (poppler-utils) — fehlt das Binary, fällt der
-	// Client auf das Datei-Icon zurück (gleicher Vertrag wie bei Video).
-	if isPDF {
-		if _, err := exec.LookPath("pdftoppm"); err != nil {
-			writeError(w, http.StatusUnsupportedMediaType, ErrUnsupportedThumbFormat,
-				"pdf thumbnails require pdftoppm")
-			return
-		}
-	}
-	// HEIC braucht libheif (heif-convert) — kein pure-Go-Decoder verfügbar.
-	if isHEIC {
-		if _, err := exec.LookPath("heif-convert"); err != nil {
-			writeError(w, http.StatusUnsupportedMediaType, ErrUnsupportedThumbFormat,
-				"heic thumbnails require heif-convert")
-			return
-		}
-	}
-	// CBR braucht externes bsdtar (libarchive). CBZ läuft via stdlib archive/zip.
-	if isComic && ext == ".cbr" {
-		if _, err := exec.LookPath("bsdtar"); err != nil {
-			writeError(w, http.StatusUnsupportedMediaType, ErrUnsupportedThumbFormat,
-				"cbr thumbnails require bsdtar")
-			return
-		}
+	if !format.Available() {
+		writeError(w, http.StatusUnsupportedMediaType, ErrUnsupportedThumbFormat, format.MissingTool)
+		return
 	}
 
 	size := thumbnail.DefaultSize
@@ -183,7 +147,7 @@ func (h *FileHandler) serveThumbnail(w http.ResponseWriter, r *http.Request, use
 
 	// Cache miss: bound the source by its booked size, then take a rendering
 	// slot so only a few decodes/renders run at once.
-	if limit := thumbnail.SourceLimit(isImage, isVideo, isHEIC, isComic, isPDF, is3MF, isMesh); dbFile.Size > limit {
+	if dbFile.Size > format.MaxSourceBytes {
 		writeError(w, http.StatusUnsupportedMediaType, ErrUnsupportedThumbFormat,
 			"source too large for a thumbnail")
 		return
@@ -197,71 +161,14 @@ func (h *FileHandler) serveThumbnail(w http.ResponseWriter, r *http.Request, use
 
 	// Source dekodieren — output-Format hängt vom dekodierten Bild ab
 	// (echte Alpha-Pixel -> PNG, sonst JPEG), nicht von der Datei-Endung.
-	var src image.Image
-	if isVideo {
-		frame, err := thumbnail.ExtractVideoFrame(h.storage, userID, rootID.String(), cleanPath)
-		if err != nil {
-			writeError(w, http.StatusUnsupportedMediaType, ErrUnsupportedThumbFormat,
-				"video decode failed")
-			return
-		}
-		src = frame
-	} else if isPDF {
-		frame, err := thumbnail.ExtractPDFFirstPage(h.storage, userID, rootID.String(), cleanPath)
-		if err != nil {
-			writeError(w, http.StatusUnsupportedMediaType, ErrUnsupportedThumbFormat,
-				"pdf decode failed")
-			return
-		}
-		src = frame
-	} else if is3MF {
-		// 3MF ist ZIP — Slicer-Projektbild bevorzugen, sonst Icon-Fallback.
-		// (Mesh-Render aus 3D/3dmodel.model übersteigt das Budget hier.)
-		img, err := thumbnail.ExtractZipThumb(h.storage, userID, rootID.String(), cleanPath)
-		if err != nil {
-			writeError(w, http.StatusUnsupportedMediaType, ErrUnsupportedThumbFormat,
-				"3mf has no embedded thumbnail")
-			return
-		}
-		src = img
-	} else if isMesh {
-		img, err := thumbnail.RenderMesh3D(h.storage, userID, rootID.String(), cleanPath, thumbnail.MaxSize)
-		if err != nil {
-			writeError(w, http.StatusUnsupportedMediaType, ErrUnsupportedThumbFormat,
-				"mesh render failed")
-			return
-		}
-		src = img
-	} else if isHEIC {
-		img, err := thumbnail.DecodeHEIC(h.storage, userID, rootID.String(), cleanPath)
-		if err != nil {
-			writeError(w, http.StatusUnsupportedMediaType, ErrUnsupportedThumbFormat,
-				"heic decode failed")
-			return
-		}
-		src = img
-	} else if isComic {
-		img, err := thumbnail.ExtractFirstComicImage(h.storage, userID, rootID.String(), cleanPath, ext)
-		if err != nil {
-			writeError(w, http.StatusUnsupportedMediaType, ErrUnsupportedThumbFormat,
-				"comic extract failed")
-			return
-		}
-		src = img
-	} else {
-		f, err := h.storage.Open(userID, rootID.String(), cleanPath)
-		if err != nil {
-			writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
-			return
-		}
-		decoded, err := thumbnail.DecodeImageStream(f, thumbnail.MaxImageBytes)
-		_ = f.Close()
-		if err != nil {
-			writeError(w, http.StatusUnsupportedMediaType, ErrUnsupportedThumbFormat,
-				"image decode failed")
-			return
-		}
-		src = decoded
+	src, err := format.Render(h.storage, userID, rootID.String(), cleanPath)
+	if errors.Is(err, thumbnail.ErrSourceUnavailable) {
+		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusUnsupportedMediaType, ErrUnsupportedThumbFormat, format.Failure)
+		return
 	}
 
 	var thumb image.Image

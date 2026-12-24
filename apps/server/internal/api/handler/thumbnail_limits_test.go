@@ -96,8 +96,9 @@ func TestThumbnail_SourceOverSizeCapIsRejected(t *testing.T) {
 	claims := createTestUser(t, env)
 	root := createTestSyncRoot(t, env, claims.UserID, "thumbbig")
 	f := seedFile(t, env, claims, root, "/pic.png", string(smallPNG(t)))
+	png, _ := thumbnail.Lookup(".png")
 	if _, err := env.pool.Exec(context.Background(),
-		`UPDATE files SET size = $2 WHERE id = $1`, f.ID, int64(thumbnail.MaxImageBytes)+1); err != nil {
+		`UPDATE files SET size = $2 WHERE id = $1`, f.ID, png.MaxSourceBytes+1); err != nil {
 		t.Fatalf("set size: %v", err)
 	}
 

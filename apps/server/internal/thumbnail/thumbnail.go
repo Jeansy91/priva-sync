@@ -39,7 +39,7 @@ const (
 	// Source-size caps per format, checked against the booked file size before
 	// any byte is read. Plain images and meshes are decoded in memory, the rest
 	// goes through a temp copy and an external tool.
-	MaxImageBytes      = 100 << 20
+	thumbMaxImageBytes = 100 << 20
 	thumbMaxHEICBytes  = 100 << 20
 	thumbMaxPDFBytes   = 200 << 20
 	thumbMaxComicBytes = 512 << 20
@@ -83,6 +83,7 @@ func AcquireSlot(ctx context.Context) bool {
 	}
 }
 
+// ReleaseSlot frees a slot taken with AcquireSlot.
 func ReleaseSlot() { <-thumbSlots }
 
 // errOutputTooLarge is returned by capWriter once its limit is exceeded.
@@ -108,33 +109,11 @@ func (c *capWriter) String() string { return c.buf.String() }
 func (c *capWriter) Len() int       { return c.buf.Len() }
 func (c *capWriter) Reset()         { c.buf.Reset() }
 
-// SourceLimit returns the largest source (by booked size) the given
-// format may have, or 0 for formats that are not rendered from bytes.
-func SourceLimit(isImage, isVideo, isHEIC, isComic, isPDF, is3MF, isMesh bool) int64 {
-	switch {
-	case isImage:
-		return MaxImageBytes
-	case isHEIC:
-		return thumbMaxHEICBytes
-	case isPDF:
-		return thumbMaxPDFBytes
-	case isComic:
-		return thumbMaxComicBytes
-	case is3MF:
-		return thumbMax3MFBytes
-	case isMesh:
-		return thumbMaxMeshBytes
-	case isVideo:
-		return thumbMaxVideoBytes
-	}
-	return 0
-}
-
-// DecodeImageStream decodes an image from r without buffering the whole file:
+// decodeImageStream decodes an image from r without buffering the whole file:
 // DecodeConfig sees at most limit bytes (some decoders slurp their reader), the
 // dimensions are checked, and only then is the image decoded from a rewound,
 // equally limited reader.
-func DecodeImageStream(f io.ReadSeeker, limit int64) (image.Image, error) {
+func decodeImageStream(f io.ReadSeeker, limit int64) (image.Image, error) {
 	cfg, _, err := image.DecodeConfig(io.LimitReader(f, limit))
 	if err != nil {
 		return nil, err
@@ -163,25 +142,6 @@ func decodeImageLimited(data []byte) (image.Image, error) {
 	return img, err
 }
 
-var ImageExts = map[string]struct{}{
-	".jpg": {}, ".jpeg": {}, ".png": {}, ".gif": {},
-	".tif": {}, ".tiff": {}, ".webp": {},
-}
-
-// HEICExts brauchen einen externen Decoder (libheif) — landen nicht in
-// ImageExts, weil image.Decode sie nicht öffnet.
-var HEICExts = map[string]struct{}{
-	".heic": {}, ".heif": {},
-}
-
-var ComicExts = map[string]struct{}{
-	".cbz": {}, ".cbr": {},
-}
-
-var VideoExts = map[string]struct{}{
-	".mp4": {}, ".webm": {}, ".mov": {}, ".m4v": {}, ".ogv": {},
-}
-
 // HasTransparency scannt alle Pixel. Bei einem 256er-Thumb sind das
 // 65k Lookups — < 1 ms. Stichproben verfehlen Transparenz, die nicht an den
 // Ecken liegt (z.B. Logos mit opaken Rändern und transparentem Innenraum).
@@ -198,11 +158,11 @@ func HasTransparency(img image.Image) bool {
 	return false
 }
 
-// ExtractVideoFrame ruft ffmpeg, um einen Frame des Videos als PNG zu lesen.
+// extractVideoFrame ruft ffmpeg, um einen Frame des Videos als PNG zu lesen.
 // ffmpeg liest aus einer Temp-Datei (Streaming-Decode aus stdin scheitert
 // häufig an mp4 mit hinten liegender moov-Atom) und schreibt das PNG auf
 // stdout, das wir direkt decodieren.
-func ExtractVideoFrame(s Source, userID uuid.UUID, rootID, filePath string) (image.Image, error) {
+func extractVideoFrame(s Source, userID uuid.UUID, rootID, filePath string) (image.Image, error) {
 	bin, err := exec.LookPath("ffmpeg")
 	if err != nil {
 		return nil, err
@@ -255,10 +215,10 @@ func ExtractVideoFrame(s Source, userID uuid.UUID, rootID, filePath string) (ima
 	return decodeImageLimited(out.Bytes())
 }
 
-// ExtractPDFFirstPage rendert die erste Seite eines PDF via pdftoppm
+// extractPDFFirstPage rendert die erste Seite eines PDF via pdftoppm
 // (poppler-utils). Schreibt die Quelle in eine Temp-Datei und liest das
 // erzeugte JPEG zurück. Fehlt pdftoppm, wird der Aufruf vorher abgefangen.
-func ExtractPDFFirstPage(s Source, userID uuid.UUID, rootID, filePath string) (image.Image, error) {
+func extractPDFFirstPage(s Source, userID uuid.UUID, rootID, filePath string) (image.Image, error) {
 	bin, err := exec.LookPath("pdftoppm")
 	if err != nil {
 		return nil, err
@@ -322,9 +282,11 @@ func readFileCapped(name string, max int64) ([]byte, error) {
 
 // Source streams the bytes of a stored file.
 type Source interface {
+	Open(userID uuid.UUID, rootID, filePath string) (*os.File, error)
 	ServeFile(userID uuid.UUID, rootID, filePath string, w io.Writer) error
 }
 
+// Encode writes img as PNG when useAlpha is set, as JPEG otherwise.
 func Encode(w io.Writer, img image.Image, useAlpha bool) error {
 	if useAlpha {
 		return png.Encode(w, img)
