@@ -190,8 +190,9 @@ func BuildTrashPath(filePath string, t time.Time) string {
 	return TrashDirName + "/" + dir + "/" + base + "/" + ts + "/" + base
 }
 
-// parseTrashTimestamp inverts trashTimestamp.
-func parseTrashTimestamp(s string) (time.Time, error) {
+// ParseTrashTimestamp inverts trashTimestamp: colons in the time portion were
+// replaced with '-' so the value is FS-safe across NTFS/FAT32.
+func ParseTrashTimestamp(s string) (time.Time, error) {
 	// Undo the colon→dash swap in the time portion only (date part has no colons,
 	// but we restore all dashes after the 'T' that came from colons).
 	t := s

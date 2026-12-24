@@ -403,7 +403,7 @@ func recoverTrash(
 			return nil
 		}
 
-		deletedAt, perr := parseTrashTimestamp(segs[len(segs)-2])
+		deletedAt, perr := storage.ParseTrashTimestamp(segs[len(segs)-2])
 		if perr != nil {
 			slog.Warn("trash entry has unparseable timestamp, skipping",
 				"path", relFromTrash, "error", perr)
@@ -444,18 +444,6 @@ func recoverTrash(
 		return nil
 	})
 	return inserted, err
-}
-
-// parseTrashTimestamp inverts storage.trashTimestamp: colons in the time
-// portion were replaced with '-' so the value is FS-safe across NTFS/FAT32.
-func parseTrashTimestamp(s string) (time.Time, error) {
-	t := s
-	if i := strings.Index(s, "T"); i != -1 {
-		head := s[:i+1]
-		tail := strings.ReplaceAll(s[i+1:], "-", ":")
-		t = head + tail
-	}
-	return time.Parse(time.RFC3339, t)
 }
 
 func hashFile(path string) ([]byte, error) {
