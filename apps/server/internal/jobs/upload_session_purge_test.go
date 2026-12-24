@@ -1,4 +1,4 @@
-package main
+package jobs_test
 
 import (
 	"context"
@@ -10,8 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"privasync/server/internal/config"
-	"privasync/server/internal/db"
+	"privasync/server/internal/jobs"
 	"privasync/server/internal/model"
 	"privasync/server/internal/repository"
 	"privasync/server/internal/storage"
@@ -19,25 +18,11 @@ import (
 
 // The sweep removes an expired session with its chunk directory and staging
 // copy, collects chunk directories without a session and keeps live uploads.
-func TestPurgeUploadSessions(t *testing.T) {
-	url := os.Getenv("TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
+func TestRunUploadSessionMaintenance(t *testing.T) {
+	pool, stor, users, roots := newPruneEnv(t)
 	ctx := context.Background()
-	pool, err := db.NewPool(ctx, config.DatabaseConfig{URL: url, MaxConns: 4})
-	if err != nil {
-		t.Skipf("test DB unavailable: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	if err := db.Migrate(pool); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	dir := t.TempDir()
-	stor := storage.NewService(dir)
-	users := repository.NewUserRepository(pool, stor)
-	roots := repository.NewSyncRootRepository(pool, stor)
 	uploads := repository.NewUploadRepository(pool)
+	dir := stor.DataPath()
 
 	name := "sweep_" + uuid.NewString()[:10]
 	u, err := users.Create(ctx, name, name+"@t.local", "x", model.RoleUser)
@@ -79,7 +64,10 @@ func TestPurgeUploadSessions(t *testing.T) {
 	staging := storage.StagingPath("/old.bin")
 	stagingFile := write(filepath.Join(dir, u.ID.String(), root.ID.String(), strings.TrimPrefix(staging, "/")))
 
-	purgeUploadSessions(ctx, uploads, stor)
+	// The loop sweeps once on start and returns when the context ends.
+	done, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	jobs.RunUploadSessionMaintenance(done, uploads, stor)
 
 	for _, p := range []string{expiredChunk, orphanChunk, stagingFile} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
