@@ -8,6 +8,7 @@ import { useTableSort } from '../../hooks/useTableSort'
 import { SortableTh } from '../../components/SortableTh'
 import type { AdminJob } from '@privasync/api-client'
 import { PageHeader } from '../../components/PageHeader'
+import { localeTag } from '../../lib/format'
 
 function statusRank(j: AdminJob): number {
   if (j.running) return 0
@@ -56,7 +57,7 @@ function StatusBadge({ job, t }: { job: AdminJob; t: (k: string) => string }) {
 
 export default function AdminJobsPage() {
   const { t, i18n } = useTranslation()
-  const locale = i18n.language === 'de' ? 'de-DE' : 'en-US'
+  const locale = localeTag(i18n.language)
   const { scrolled, onScroll } = useScrolled()
   const [jobs, setJobs] = useState<AdminJob[]>([])
   const [loading, setLoading] = useState(true)

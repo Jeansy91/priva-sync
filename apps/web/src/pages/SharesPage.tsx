@@ -12,6 +12,7 @@ import { useSSE } from '../hooks/useSSE'
 import { ShareDialog } from '../components/share/ShareDialog'
 import { displayPath, linkOf, linkURL } from '../components/share/shareUtils'
 import { PageHeader } from '../components/PageHeader'
+import { localeTag as toLocaleTag } from '../lib/format'
 
 // Overview of all shared paths: the user-share aggregate (its recipient
 // grants) plus the optional public link. Editing happens in ShareDialog.
@@ -29,7 +30,7 @@ const keyOf = (rootID: string, path: string) => `${rootID} ${path}`
 
 export default function SharesPage() {
   const { t, i18n } = useTranslation()
-  const localeTag = i18n.language === 'de' ? 'de-DE' : 'en-US'
+  const localeTag = toLocaleTag(i18n.language)
   const { scrolled, onScroll } = useScrolled()
   const [roots, setRoots]     = useState<SyncRoot[]>([])
   const [groups, setGroups]   = useState<ShareGroup[]>([])

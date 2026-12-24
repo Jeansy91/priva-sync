@@ -73,10 +73,11 @@ import { FilesActionsBar } from './files/FilesActionsBar'
 import { FilesPageTree } from './files/FilesPageTree'
 import { useFilesUrlSync } from './files/useFilesUrlSync'
 import { FilesNoRootEmptyState } from './files/FilesNoRootEmptyState'
+import { localeTag as toLocaleTag } from '../lib/format'
 
 export default function FilesPage() {
   const { t, i18n } = useTranslation()
-  const localeTag = i18n.language === 'de' ? 'de-DE' : 'en-US'
+  const localeTag = toLocaleTag(i18n.language)
   const go     = useNavigate()
   const params = useParams<{ '*': string }>()
   const [urlParams, setUrlParams] = useSearchParams()

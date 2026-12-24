@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Pause, Play, Volume2, VolumeX } from 'lucide-react'
 import { useTranslation } from '@privasync/i18n'
 import { useResumeAcrossSrcSwap } from './useResumeAcrossSrcSwap'
+import { formatPlaybackTime } from '../../lib/format'
 
 // GalleryVideoPlayer rendert ein Video mit eigenem Steuer-Overlay im Stil
 // des AudioPlayers (Play/Pause, Seek, Zeit, Volume mit Hover-Popover).
@@ -118,7 +119,7 @@ export function GalleryVideoPlayer({ src, name, resetKey }: { src: string; name:
           </button>
 
           <span className="text-xs text-white/80 tabular-nums w-10 text-right shrink-0">
-            {fmt(currentSec)}
+            {formatPlaybackTime(currentSec)}
           </span>
           <input
             type="range"
@@ -132,7 +133,7 @@ export function GalleryVideoPlayer({ src, name, resetKey }: { src: string; name:
             className="flex-1 accent-primary"
           />
           <span className="text-xs text-white/80 tabular-nums w-10 shrink-0">
-            {fmt(durationSec)}
+            {formatPlaybackTime(durationSec)}
           </span>
 
           {/* Volume — gleicher Stil wie AudioPlayer */}
@@ -166,11 +167,4 @@ export function GalleryVideoPlayer({ src, name, resetKey }: { src: string; name:
       </div>
     </div>
   )
-}
-
-function fmt(sec: number): string {
-  if (!isFinite(sec) || sec <= 0) return '0:00'
-  const m = Math.floor(sec / 60)
-  const s = Math.floor(sec % 60)
-  return `${m}:${s.toString().padStart(2, '0')}`
 }

@@ -9,6 +9,7 @@ import { extractCover } from './id3Cover'
 import { downloadRangeFrom, mediaStreamUrlFrom, type FileSource } from './fileSource'
 import { useMediaStreamSrc } from './useMediaStreamSrc'
 import { useResumeAcrossSrcSwap } from './useResumeAcrossSrcSwap'
+import { formatPlaybackTime } from '../../lib/format'
 
 // ID3v2 tags sit at the start of the file — extractCover never reads past
 // this window (id3Cover.ts), so a Range-fetch of just the first 1 MB is
@@ -230,7 +231,7 @@ export function AudioPlayer() {
         {/* Progress — auf engen Screens ausblenden */}
         <div className="hidden md:flex flex-1 items-center gap-2 min-w-0">
           <span className="text-xs text-muted-foreground tabular-nums w-10 text-right">
-            {fmt(currentSec)}
+            {formatPlaybackTime(currentSec)}
           </span>
           <input
             type="range"
@@ -244,7 +245,7 @@ export function AudioPlayer() {
             className="flex-1 accent-primary"
           />
           <span className="text-xs text-muted-foreground tabular-nums w-10">
-            {fmt(durationSec)}
+            {formatPlaybackTime(durationSec)}
           </span>
         </div>
 
@@ -356,7 +357,7 @@ export function AudioPlayer() {
               <Music2 className="h-3.5 w-3.5 shrink-0 opacity-70" />
               <span className="truncate flex-1">{tr.name}</span>
               <span className="text-xs tabular-nums opacity-60 w-12 text-right">
-                {durations[tr.path] === undefined ? '—' : fmt(durations[tr.path])}
+                {durations[tr.path] === undefined ? '—' : formatPlaybackTime(durations[tr.path])}
               </span>
               <span className="text-xs tabular-nums opacity-60 w-6 text-right">{i + 1}</span>
             </button>
@@ -365,13 +366,6 @@ export function AudioPlayer() {
       )}
     </div>
   )
-}
-
-function fmt(sec: number): string {
-  if (!isFinite(sec) || sec <= 0) return '0:00'
-  const m = Math.floor(sec / 60)
-  const s = Math.floor(sec % 60)
-  return `${m}:${s.toString().padStart(2, '0')}`
 }
 
 // Lädt die Datei und gibt nach loadedmetadata die Duration zurück.

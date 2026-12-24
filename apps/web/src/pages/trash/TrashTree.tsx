@@ -5,9 +5,10 @@ import type { SyncRoot } from '@privasync/api-client'
 import { TitleWrap } from '../../components/TitleWrap'
 import {
   buildTrashTree, collectFileIds, collectFileEntries, aggregateSize, latestDeletedAt,
-  fileName, formatBytes, formatDate,
+  fileName, formatDate,
   type TreeNode, type TrashEntryWithRoot, type TrashLabels,
 } from './trashHelpers'
+import { formatBytes } from '../../lib/format'
 
 export interface TrashTreeProps {
   roots:        SyncRoot[]

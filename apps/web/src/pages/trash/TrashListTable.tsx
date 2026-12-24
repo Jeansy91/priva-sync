@@ -5,8 +5,9 @@ import { useTranslation } from '@privasync/i18n'
 import { TitleWrap } from '../../components/TitleWrap'
 import { SortableTh } from '../../components/SortableTh'
 import { HeaderCheckbox } from './TrashTree'
-import { fileName, dirPath, formatBytes, formatDate, type TrashEntryWithRoot } from './trashHelpers'
+import { fileName, dirPath, formatDate, type TrashEntryWithRoot } from './trashHelpers'
 import type { useTableSort } from '../../hooks/useTableSort'
+import { formatBytes } from '../../lib/format'
 
 interface TrashListTableProps {
   entries:        TrashEntryWithRoot[]

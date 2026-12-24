@@ -9,6 +9,7 @@ import { SortableTh } from '../../components/SortableTh'
 import { PageHeader } from '../../components/PageHeader'
 import { DeleteClientDialog } from './DeleteClientDialog'
 import type { AdminClient } from '@privasync/api-client'
+import { localeTag } from '../../lib/format'
 
 function formatTime(iso: string | null, locale: string, never: string): string {
   if (!iso) return never
@@ -17,7 +18,7 @@ function formatTime(iso: string | null, locale: string, never: string): string {
 
 export default function AdminClientsPage() {
   const { t, i18n } = useTranslation()
-  const locale = i18n.language === 'de' ? 'de-DE' : 'en-US'
+  const locale = localeTag(i18n.language)
   const { scrolled, onScroll } = useScrolled()
   const [clients, setClients] = useState<AdminClient[]>([])
   const [loading, setLoading] = useState(true)

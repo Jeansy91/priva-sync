@@ -16,6 +16,7 @@ import { InlineSelect, type InlineOption } from './InlineSelect'
 import {
   baseName, displayPath, generatePassword, isoToLocalInput, linkOf, linkURL,
 } from './shareUtils'
+import { localeTag as toLocaleTag } from '../../lib/format'
 
 export interface ShareDialogProps {
   rootID:   string
@@ -42,7 +43,7 @@ export function ShareDialog(props: ShareDialogProps) {
 
 function ShareDialogBody({ rootID, rootName, path, isDir, onClose, onChanged }: ShareDialogProps) {
   const { t, i18n } = useTranslation()
-  const localeTag = i18n.language === 'de' ? 'de-DE' : 'en-US'
+  const localeTag = toLocaleTag(i18n.language)
   const me = useAuthStore((s) => s.user)
 
   const [entries, setEntries] = useState<PathShareInfo[]>([])

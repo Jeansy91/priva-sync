@@ -7,7 +7,7 @@ import { useScrolled } from '../hooks/useScrolled'
 import { TitleWrap } from '../components/TitleWrap'
 import { useTableSort } from '../hooks/useTableSort'
 import {
-  fileName, formatBytes,
+  fileName,
   type TrashEntryWithRoot, type PurgeTarget,
 } from './trash/trashHelpers'
 import { TrashTree } from './trash/TrashTree'
@@ -15,13 +15,14 @@ import { TrashListTable } from './trash/TrashListTable'
 import { PurgeDialog } from './trash/PurgeDialog'
 import { useTrashData } from './trash/useTrashData'
 import { PageHeader } from '../components/PageHeader'
+import { formatBytes, localeTag as toLocaleTag } from '../lib/format'
 
 // Re-export for the standalone tree test that imports `./TrashPage`.
 export { buildTrashTree } from './trash/trashHelpers'
 
 export default function TrashPage() {
   const { t, i18n } = useTranslation()
-  const localeTag = i18n.language === 'de' ? 'de-DE' : 'en-US'
+  const localeTag = toLocaleTag(i18n.language)
   const { scrolled, onScroll } = useScrolled()
   const { user, setUser } = useAuthStore()
 

@@ -5,10 +5,11 @@ import type { SyncRoot } from '@privasync/api-client'
 import { EntryMenu } from './EntryMenu'
 import { entryRowContextProps, isTouchClick } from './entryRowContext'
 import { RowThumb } from './RowThumb'
-import { type DirEntry, formatBytes, formatDate, isSelectedEntry } from './helpers'
+import { type DirEntry, formatDate, isSelectedEntry } from './helpers'
 import type { DetailSelection } from './FileDetailPanel'
 import type { SearchHit } from './searchEntries'
 import type { FilesViewCallbacks } from './filesViewTypes'
+import { formatBytes } from '../../lib/format'
 
 type Props = FilesViewCallbacks & {
   hits:         SearchHit[]

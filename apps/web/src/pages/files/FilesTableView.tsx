@@ -11,10 +11,11 @@ import { EntryMenu } from './EntryMenu'
 import { entryRowContextProps, isTouchClick } from './entryRowContext'
 import { RowThumb } from './RowThumb'
 import {
-  type DirEntry, formatBytes, formatDate, isSelectedEntry, buildDirSelection, thumbHostFor,
+  type DirEntry, formatDate, isSelectedEntry, buildDirSelection, thumbHostFor,
 } from './helpers'
 import type { DetailSelection } from './FileDetailPanel'
 import { entryKey, type FilesViewCallbacks, type FilesViewSort } from './filesViewTypes'
+import { formatBytes } from '../../lib/format'
 
 // ADR-0012: Sections lets the same table render grouped listings (root
 // list with "Eigene" / "Mit mir geteilt", or global search per root)
