@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from 'react'
-import type { DirEntry } from './helpers'
-import { isAncestorOrEqual, parentPath } from './helpers'
+import type { DirEntry } from './types'
+import { isAncestorOrEqual, parentPath } from './paths'
 import {
   entryKey, keyToPath, type EntryKey, type FilesDnd,
 } from './filesViewTypes'

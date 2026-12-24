@@ -1,6 +1,6 @@
 import type { SortDir } from '../../hooks/useTableSort'
-import type { DetailSelection } from './FileDetailPanel'
-import type { DirEntry } from './helpers'
+import type { DetailSelection } from './types'
+import type { DirEntry } from './types'
 import type { EntryMenuCallbacks } from './entryMenuItems'
 
 export type FilesViewMode = 'table' | 'grid'

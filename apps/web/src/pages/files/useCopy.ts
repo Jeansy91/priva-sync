@@ -2,8 +2,8 @@ import { useCallback, useMemo, useState } from 'react'
 import { ApiRequestError, type FileEntry, type SyncRoot } from '@privasync/api-client'
 import { apiClient } from '../../store/auth'
 import { useTranslation } from '@privasync/i18n'
-import { parentPath } from './helpers'
-import type { DirEntry } from './helpers'
+import { parentPath } from './paths'
+import type { DirEntry } from './types'
 
 // Hook owns the "copy a single entry" flow: dialog state, sibling-name lookup
 // for duplicate validation, a sensible default copy name, and the PATCH

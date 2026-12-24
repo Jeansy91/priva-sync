@@ -1,6 +1,6 @@
 import { useEffect } from 'react'
 import { apiClient } from '../../../store/auth'
-import type { DetailSelection } from '../FileDetailPanel'
+import type { DetailSelection } from '../types'
 
 // Lazy-loads mount aggregates (dir mount) or file meta (file mount) for
 // the active mount selection and folds the result into detailSelection.

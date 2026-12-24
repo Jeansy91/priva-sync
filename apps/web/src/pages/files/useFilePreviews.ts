@@ -2,7 +2,7 @@ import { useCallback, useState } from 'react'
 import { previewKindFor, type ViewerKind } from './previewKind'
 import { isEditableText } from './editorMode'
 import { useAudioPlayer, type AudioTrack } from '../../store/audioPlayer'
-import { type DirEntry } from './helpers'
+import type { DirEntry } from './types'
 import { type GalleryImage } from './ImageGalleryDialog'
 import { type FileSource } from '../../lib/fileSource'
 

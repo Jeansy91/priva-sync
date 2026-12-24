@@ -2,7 +2,8 @@ import { useCallback } from 'react'
 import type { SyncRoot } from '@privasync/api-client'
 import { apiClient } from '../../store/auth'
 import { startBrowserDownload } from '../../lib/browserDownload'
-import { parentPath, type DirEntry } from './helpers'
+import type { DirEntry } from './types'
+import { parentPath } from './paths'
 
 interface UseFilesEntryActionsInput {
   selectedRoot: SyncRoot | null

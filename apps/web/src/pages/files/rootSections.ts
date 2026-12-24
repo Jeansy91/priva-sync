@@ -1,5 +1,5 @@
 import type { SyncRoot, SharedMount, PathShareInfo } from '@privasync/api-client'
-import type { DirEntry } from './helpers'
+import type { DirEntry } from './types'
 import { mountFileRowPath } from './filesPagePrefs'
 
 // ADR-0012: Eintraege in der Root-Liste sind ganz normale DirEntries

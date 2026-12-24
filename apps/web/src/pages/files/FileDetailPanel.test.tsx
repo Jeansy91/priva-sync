@@ -2,7 +2,8 @@ import { describe, it, expect, vi } from 'vitest'
 import { fireEvent, waitFor } from '@testing-library/react'
 import { renderWithI18n } from '../../test/renderWithI18n'
 import { apiClient } from '../../store/auth'
-import { FileDetailPanel, type DetailSelection } from './FileDetailPanel'
+import { FileDetailPanel } from './FileDetailPanel'
+import type { DetailSelection } from './types'
 import type { FileEntry, SharedMount } from '@privasync/api-client'
 
 function fileEntry(over: Partial<FileEntry> = {}): FileEntry {

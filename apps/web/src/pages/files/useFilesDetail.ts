@@ -2,9 +2,9 @@ import { useMemo } from 'react'
 import type { SyncRoot, FileEntry } from '@privasync/api-client'
 import { useDirStats } from './useDirStats'
 import { useMountStats } from './hooks/useMountStats'
-import { buildDirSelection } from './helpers'
+import { buildDirSelection } from './entries'
 import { basename } from './filesPagePrefs'
-import type { DetailSelection } from './FileDetailPanel'
+import type { DetailSelection } from './types'
 
 interface UseFilesDetailInput {
   selectedRoot:       SyncRoot | null

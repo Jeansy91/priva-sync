@@ -2,7 +2,7 @@ import { useTranslation } from '@privasync/i18n'
 import type { NavigateFunction } from 'react-router-dom'
 import type { SyncRoot, SharedMount } from '@privasync/api-client'
 import { FileTree } from './FileTree'
-import { toFilesUrl, toMountUrl } from './helpers'
+import { toFilesUrl, toMountUrl } from './paths'
 import type { OnTreeContextMenu } from './FileTree'
 import type { FilesDnd } from './filesViewTypes'
 

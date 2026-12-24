@@ -1,5 +1,5 @@
 import type { KeyboardEvent, MouseEvent } from 'react'
-import type { DirEntry } from './helpers'
+import type { DirEntry } from './types'
 
 export type OnContextMenu = (entry: DirEntry, x: number, y: number) => void
 

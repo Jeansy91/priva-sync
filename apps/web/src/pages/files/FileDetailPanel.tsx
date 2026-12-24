@@ -4,27 +4,12 @@ import { useTranslation } from '@privasync/i18n'
 import type { AccessUser, FileEntry, ShareAccess, SharedMount, UserSummaryWithAvatar } from '@privasync/api-client'
 import { apiClient } from '../../store/auth'
 import { formatBytes } from '../../lib/format'
-import { formatDate } from './helpers'
+import { formatDate } from './formatDate'
+import type { DetailSelection } from './types'
 import { mimeForName, previewKindFor } from './previewKind'
 import { FileDetailPreview } from './FileDetailPreview'
 import { MountAccessIcon } from './MountAccessIcon'
 import { UserAvatar } from '../../components/layout/AppShell'
-
-// ADR-0012: Mount is a Decoration on either file- or dir-selection,
-// not a separate kind. Layout follows the underlying kind; mount-
-// specific rows (giver, access, expiry) are appended at the end when
-// `mount` is set.
-export type DetailSelection =
-  | { kind: 'file'; file: FileEntry; mount?: SharedMount }
-  | {
-      kind:        'dir'
-      name:        string
-      path:        string
-      itemCount:   number
-      totalSize:   number
-      latestMtime: string | null
-      mount?:      SharedMount
-    }
 
 type Props = {
   rootID?:     string

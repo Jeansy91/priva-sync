@@ -10,10 +10,11 @@ import { useMediaQuery } from '../../hooks/useMediaQuery'
 import { EntryMenu } from './EntryMenu'
 import { entryRowContextProps, isTouchClick } from './entryRowContext'
 import { RowThumb } from './RowThumb'
-import {
-  type DirEntry, formatDate, isSelectedEntry, buildDirSelection, thumbHostFor,
-} from './helpers'
-import type { DetailSelection } from './FileDetailPanel'
+import type { DirEntry } from './types'
+import { isSelectedEntry, buildDirSelection } from './entries'
+import { thumbHostFor } from './thumbHost'
+import { formatDate } from './formatDate'
+import type { DetailSelection } from './types'
 import { entryKey, type FilesViewCallbacks, type FilesViewSort } from './filesViewTypes'
 import { formatBytes } from '../../lib/format'
 

@@ -1,5 +1,5 @@
 import type { SharedMount } from '@privasync/api-client'
-import type { DetailSelection } from './FileDetailPanel'
+import type { DetailSelection } from './types'
 import type { FilesViewMode } from './filesViewTypes'
 
 export const TREE_WIDTH_KEY     = 'privasync.filesTreeWidth'

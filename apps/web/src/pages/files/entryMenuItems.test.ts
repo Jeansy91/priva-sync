@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import { buildEntryMenuItems } from './entryMenuItems'
-import type { DirEntry } from './helpers'
+import type { DirEntry } from './types'
 import type { FileEntry } from '@privasync/api-client'
 
 function fakeFile(name: string, path: string): FileEntry {

@@ -4,7 +4,7 @@ import { typed } from '@privasync/api-client'
 import { apiClient } from '../../store/auth'
 import { useSSE } from '../../hooks/useSSE'
 import { invalidateThumb } from './thumbCache'
-import { isAncestorOrEqual, parentPath, toFilesUrl } from './helpers'
+import { isAncestorOrEqual, parentPath, toFilesUrl } from './paths'
 
 interface UseFilesSSEInput {
   selectedRoot: SyncRoot | null

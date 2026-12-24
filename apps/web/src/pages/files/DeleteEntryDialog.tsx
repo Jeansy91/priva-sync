@@ -1,7 +1,7 @@
 import { useTranslation } from '@privasync/i18n'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, Button } from '@privasync/ui'
 import { Loader2, Trash2 } from 'lucide-react'
-import type { DirEntry } from './helpers'
+import type { DirEntry } from './types'
 
 interface DeleteEntryDialogProps {
   target:    DirEntry | null

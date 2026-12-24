@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
 import { useFilesDnD } from './useFilesDnD'
 import { useMultiselect } from './useMultiselect'
-import type { DirEntry } from './helpers'
+import type { DirEntry } from './types'
 
 function dirEntry(path: string): DirEntry {
   const name = path.slice(path.lastIndexOf('/') + 1)

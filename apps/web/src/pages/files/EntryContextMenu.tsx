@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from '@privasync/i18n'
 import { cn } from '@privasync/ui'
-import type { DirEntry } from './helpers'
+import type { DirEntry } from './types'
 import { buildEntryMenuItems, type EntryMenuCallbacks } from './entryMenuItems'
 
 export type ContextMenuAnchor = { x: number; y: number }

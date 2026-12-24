@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest'
 import { fireEvent } from '@testing-library/react'
 import { renderWithI18n } from '../../test/renderWithI18n'
 import { EntryContextMenu } from './EntryContextMenu'
-import type { DirEntry } from './helpers'
+import type { DirEntry } from './types'
 
 const dir: DirEntry = { kind: 'dir', name: 'docs', path: '/docs' }
 

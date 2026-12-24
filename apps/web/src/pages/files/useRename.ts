@@ -2,8 +2,8 @@ import { useCallback, useMemo, useState } from 'react'
 import type { FileEntry, SyncRoot } from '@privasync/api-client'
 import { apiClient } from '../../store/auth'
 import { useTranslation } from '@privasync/i18n'
-import { parentPath } from './helpers'
-import type { DirEntry } from './helpers'
+import { parentPath } from './paths'
+import type { DirEntry } from './types'
 
 // Hook owns the "rename a single entry" flow: dialog state, sibling-name
 // lookup for duplicate validation, and the PATCH op=move call (rename keeps

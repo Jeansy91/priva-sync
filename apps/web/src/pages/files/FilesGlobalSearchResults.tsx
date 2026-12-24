@@ -4,7 +4,7 @@ import { Button } from '@privasync/ui'
 import { useTranslation } from '@privasync/i18n'
 import type { FileEntry, SharedMount, SyncRoot } from '@privasync/api-client'
 import { FilesTableView, type TableSection } from './FilesTableView'
-import type { DirEntry } from './helpers'
+import type { DirEntry } from './types'
 import type { FilesViewSort } from './filesViewTypes'
 
 // ADR-0012: Globale Suche kollabiert auf die gemeinsame

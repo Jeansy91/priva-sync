@@ -3,7 +3,8 @@ import { waitFor } from '@testing-library/react'
 import { renderWithI18n } from '../../test/renderWithI18n'
 import { apiClient } from '../../store/auth'
 import { RowThumb } from './RowThumb'
-import { thumbHostFor, type DirEntry } from './helpers'
+import type { DirEntry } from './types'
+import { thumbHostFor } from './thumbHost'
 import type { SharedMount } from '@privasync/api-client'
 
 beforeEach(() => {

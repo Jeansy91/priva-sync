@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest'
 import type { FileEntry, PathShareInfo } from '@privasync/api-client'
 import { renderWithI18n } from '../../test/renderWithI18n'
 import { FilesGridView } from './FilesGridView'
-import type { DirEntry } from './helpers'
+import type { DirEntry } from './types'
 
 function mkFile(name: string): FileEntry {
   return {

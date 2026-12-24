@@ -1,7 +1,7 @@
 import { useCallback } from 'react'
 import type { NavigateFunction } from 'react-router-dom'
 import type { SyncRoot } from '@privasync/api-client'
-import { toFilesUrl, toMountUrl } from './helpers'
+import { toFilesUrl, toMountUrl } from './paths'
 import type { UploadSplitButtonHandle } from './UploadSplitButton'
 
 export interface ShareTarget {

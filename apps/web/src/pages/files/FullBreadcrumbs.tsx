@@ -1,7 +1,7 @@
 import { ChevronRight, Home } from 'lucide-react'
 import { cn } from '@privasync/ui'
 import type { SyncRoot } from '@privasync/api-client'
-import { pathSegments } from './helpers'
+import { pathSegments } from './paths'
 import type { FilesDnd } from './filesViewTypes'
 
 export function FullBreadcrumbs({

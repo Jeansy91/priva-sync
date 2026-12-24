@@ -3,7 +3,7 @@ import { renderHook } from '@testing-library/react'
 import type { SyncRoot, FileEntry } from '@privasync/api-client'
 import { apiClient } from '../../store/auth'
 import { useFilesDetail } from './useFilesDetail'
-import type { DetailSelection } from './FileDetailPanel'
+import type { DetailSelection } from './types'
 
 const ROOT: SyncRoot = {
   id:         'r-1',

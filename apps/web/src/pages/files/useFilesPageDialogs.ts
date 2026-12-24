@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { SyncRoot } from '@privasync/api-client'
-import type { DirEntry } from './helpers'
+import type { DirEntry } from './types'
 import type { ContextMenuAnchor } from './EntryContextMenu'
 import type { EntryMenuCallbacks } from './entryMenuItems'
 

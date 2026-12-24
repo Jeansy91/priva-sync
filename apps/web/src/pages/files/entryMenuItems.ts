@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { Copy, Download, Eye, FilePen, FolderOpen, FolderPlus, Laptop, LogOut, Move, Pencil, Play, Plus, Share2, Trash2, Upload } from 'lucide-react'
 import { createElement } from 'react'
 import type { DropdownMenuItem } from '@privasync/ui'
-import type { DirEntry } from './helpers'
+import type { DirEntry } from './types'
 import { previewKindFor, type PreviewKind } from './previewKind'
 import { isEditableText } from './editorMode'
 

@@ -5,7 +5,7 @@ import type { FileEntry } from '@privasync/api-client'
 import { FilePreviewLayer } from './FilePreviewLayer'
 import { useFilePreviews } from './useFilePreviews'
 import { useAudioPlayer } from '../../store/audioPlayer'
-import type { DirEntry } from './helpers'
+import type { DirEntry } from './types'
 import type { FileSource } from '../../lib/fileSource'
 
 // The viewers themselves have their own tests; here only the routing from an

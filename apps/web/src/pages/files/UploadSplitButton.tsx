@@ -4,7 +4,7 @@ import {
 import { Upload, ChevronDown, Folder } from 'lucide-react'
 import { Button } from '@privasync/ui'
 import { useTranslation } from '@privasync/i18n'
-import { useClickOutside } from './helpers'
+import { useClickOutside } from '../../hooks/useClickOutside'
 
 export interface UploadItem {
   file:    File

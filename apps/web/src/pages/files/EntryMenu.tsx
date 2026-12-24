@@ -1,7 +1,7 @@
 import { MoreVertical } from 'lucide-react'
 import { DropdownMenu } from '@privasync/ui'
 import { useTranslation } from '@privasync/i18n'
-import { type DirEntry } from './helpers'
+import type { DirEntry } from './types'
 import { buildEntryMenuItems, type EntryMenuCallbacks } from './entryMenuItems'
 
 // The `...`-trigger sibling of EntryContextMenu. Both share the same items

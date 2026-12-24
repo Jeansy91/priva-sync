@@ -3,7 +3,7 @@ import { fireEvent } from '@testing-library/react'
 import type { FileEntry, PathShareInfo, SharedMount } from '@privasync/api-client'
 import { renderWithI18n } from '../../test/renderWithI18n'
 import { FilesTableView } from './FilesTableView'
-import type { DirEntry } from './helpers'
+import type { DirEntry } from './types'
 import type { FilesViewSort, MultiselectViewProps } from './filesViewTypes'
 
 function mkFile(name: string): FileEntry {
