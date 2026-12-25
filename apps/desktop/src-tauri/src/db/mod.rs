@@ -290,6 +290,20 @@ fn detect_legacy_version(conn: &Connection) -> i64 {
 }
 
 impl LocalDb {
+    /// Empty every table: far cheaper for the randomized sync test than
+    /// migrating a new database per scenario.
+    #[cfg(test)]
+    pub(crate) fn clear_for_test(&self) {
+        let conn = self.conn.lock().unwrap();
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT IN ('schema_migrations', 'sqlite_sequence')")
+            .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+            .unwrap();
+        for table in tables {
+            conn.execute(&format!("DELETE FROM {table}"), []).unwrap();
+        }
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         if let Some(parent) = path.as_ref().parent() {
             std::fs::create_dir_all(parent)?;

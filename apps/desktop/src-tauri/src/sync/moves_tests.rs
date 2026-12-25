@@ -112,7 +112,7 @@ impl World {
             .await
             .unwrap();
         let mut batch = self.db.list_pending_batch("root-1", 1000).unwrap();
-        moves::join_before_upload(&self.db, &*self.fs, &self.root, &mut batch);
+        moves::prepare_upload_batch(&self.db, &*self.fs, &self.root, &mut batch);
         let held = moves::held_paths(&self.db, "root-1").unwrap();
         for row in batch {
             let vanished = row.sync_status == SyncStatus::PendingDelete || !self.abs(&row.path).exists();
@@ -1505,9 +1505,6 @@ fn swap_caught_half_way(w: &World) {
     w.gone("/s2.txt");
     assert!(w.db.record_move("root-1", "/s2.txt", PARKED, false, true).unwrap());
     w.db.set_status("root-1", PARKED, SyncStatus::Disappeared).unwrap();
-    w.came("/s1.txt");
-    let staged = w.db.get_file("root-1", "/s1.txt").unwrap().unwrap();
-    assert_eq!((staged.sync_status, staged.server_version), (SyncStatus::Pending, -1));
 }
 
 async fn assert_swapped(w: &mut World, mocks: [Mock; 3]) {
@@ -1535,14 +1532,31 @@ async fn swap_mocks(w: &mut World) -> [Mock; 3] {
 }
 
 #[tokio::test]
+async fn an_event_for_the_new_name_moves_the_rows_instead_of_staging_over_one() {
+    let mut w = World::new().await;
+    let mocks = swap_mocks(&mut w).await;
+    let no_delete = w.no_delete().await;
+    swap_caught_half_way(&w);
+    w.came("/s1.txt");
+    assert_eq!(w.db.get_file("root-1", "/s1.txt").unwrap().unwrap().server_version, 3);
+
+    assert_swapped(&mut w, mocks).await;
+    no_delete.assert_async().await;
+}
+
+#[tokio::test]
 async fn a_parked_row_takes_over_the_file_staged_as_new() {
     let mut w = World::new().await;
     let mocks = swap_mocks(&mut w).await;
     let no_delete = w.no_delete().await;
     swap_caught_half_way(&w);
+    w.db.record_move("root-1", "/s1.txt", "/s2.txt", false, true).unwrap();
+    w.db.upsert_file("root-1", "/s1.txt", 19, 0, b"new", SyncStatus::Pending, None).unwrap();
+    w.db.set_file_identity("root-1", "/s1.txt", &w.fs.identity(&w.abs("/s1.txt")).unwrap()).unwrap();
+
     // Before the batch goes out.
     let mut batch = w.db.list_pending_batch("root-1", 10).unwrap();
-    moves::join_before_upload(&w.db, &*w.fs, &w.root, &mut batch);
+    moves::prepare_upload_batch(&w.db, &*w.fs, &w.root, &mut batch);
     assert!(batch.is_empty(), "{batch:?}");
     assert_eq!(w.db.get_file("root-1", "/s1.txt").unwrap().unwrap().server_version, 3);
 
@@ -1599,5 +1613,63 @@ async fn an_edited_and_renamed_file_stays_the_same_file_on_the_server() {
         let row = w.db.get_file("root-1", "/b.bin").unwrap().unwrap();
         assert_eq!((row.sync_status, row.server_version), (SyncStatus::Pending, 4), "{edit_first} {to_event}");
         assert!(w.db.get_file("root-1", "/a.bin").unwrap().is_none());
+    }
+}
+
+// ── two names swapped without a pause ────────────────────────────────────────
+
+/// `a` and `b` swapped through a third name, and only then heard of.
+#[tokio::test]
+async fn a_swap_of_local_and_online_keeps_both_contents_however_it_is_noticed() {
+    for (a_online, by_walk, same_size) in [false, true]
+        .into_iter()
+        .flat_map(|a| [false, true].map(|w| (a, w)))
+        .flat_map(|(a, w)| [false, true].map(|s| (a, w, s)))
+    {
+        let case = format!("a online {a_online}, walk {by_walk}, same size and mtime {same_size}");
+        let mut w = World::new().await;
+        let (one, two) = ("content one", if same_size { "content two" } else { "content number two" });
+        w.file_with("/a.bin", one, a_online, true);
+        w.file_with("/b.bin", two, !a_online, true);
+        if same_size {
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+            for (rel, content) in [("/a.bin", one), ("/b.bin", two)] {
+                std::fs::File::options().write(true).open(w.abs(rel)).unwrap().set_modified(time).unwrap();
+                let hash = blake3::hash(content.as_bytes());
+                w.db.upsert_synced_with_version("root-1", rel, content.len() as i64, 1_700_000_000, hash.as_bytes(), 3).unwrap();
+            }
+        }
+        let any_move = w.server.mock("PATCH", FILES).with_status(200).expect_at_least(3).create_async().await;
+        let no_delete = w.no_delete().await;
+
+        w.mv("/a.bin", "/tmp-name");
+        w.mv("/b.bin", "/a.bin");
+        w.mv("/tmp-name", "/b.bin");
+        if by_walk {
+            w.walk();
+        } else {
+            w.gone("/a.bin");
+            w.came("/a.bin");
+            w.gone("/b.bin");
+            w.came("/b.bin");
+        }
+        for _ in 0..4 {
+            w.cycle().await;
+        }
+
+        any_move.assert_async().await;
+        no_delete.assert_async().await;
+        assert!(w.db.list_moves("root-1").unwrap().is_empty(), "{case}");
+        for (rel, content, online) in [("/a.bin", two, !a_online), ("/b.bin", one, a_online)] {
+            let row = w.db.get_file("root-1", rel).unwrap().unwrap_or_else(|| panic!("no row {rel}: {case}"));
+            // A late `From` leaves it for the upload pass, which sends nothing
+            // when the hash is the server's.
+            assert!(matches!(row.sync_status, SyncStatus::Synced | SyncStatus::Pending), "{rel}: {case}");
+            assert_eq!(row.server_hash.as_deref(), Some(row.content_hash.as_slice()), "{rel}: {case}");
+            assert_eq!(row.content_hash, blake3::hash(content.as_bytes()).as_bytes(), "{rel}: {case}");
+            assert_eq!(w.fs.is_dehydrated(&w.abs(rel)), online, "{rel}: {case}");
+            assert_eq!(w.fs.placeholder_path(&w.abs(rel)).as_deref(), Some(rel), "{case}");
+        }
+        assert!(w.db.list_all_files("root-1").unwrap().iter().all(|r| !r.path.contains("swap")), "{case}");
     }
 }

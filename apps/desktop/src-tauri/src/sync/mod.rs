@@ -32,6 +32,8 @@ pub(crate) use moves::hydration_target;
 mod moves_tests;
 #[cfg(test)]
 mod feed_tests;
+#[cfg(test)]
+mod sim_tests;
 mod notify;
 mod paths;
 mod placeholder_pass;

@@ -274,6 +274,38 @@ impl LocalDb {
         Ok(())
     }
 
+    /// The same for the deletes journaled after move `id` for the file it
+    /// moved: they carry the version from before it.
+    pub fn bump_journaled_deletes(&self, root_id: &str, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        // Follow the file through the later moves to the delete naming it.
+        let later: Vec<(i64, String, String, bool, bool)> = conn
+            .prepare(
+                "SELECT id, from_path, to_path, is_delete, is_dir FROM local_moves
+                 WHERE sync_root_id = ?1 AND id >= ?2 ORDER BY id",
+            )?
+            .query_map(params![root_id, id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let under = |p: &str, dir: &str| {
+            p == dir || p.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+        };
+        let Some((_, _, to, _, _)) = later.first().filter(|op| op.0 == id) else { return Ok(()) };
+        let mut at = to.clone();
+        // A path deleted once is another file's from then on.
+        let mut deleted: Vec<&str> = Vec::new();
+        for (op, from, to, is_delete, is_dir) in &later[1..] {
+            if !is_delete && under(&at, from) {
+                at = format!("{to}{}", &at[from.len()..]);
+            } else if *is_delete && !is_dir && under(from, &at) && !deleted.contains(&from.as_str()) {
+                deleted.push(from);
+                conn.execute("UPDATE local_moves SET version = version + 1 WHERE id = ?1", params![op])?;
+            }
+        }
+        Ok(())
+    }
+
     /// Forget what the server knew about a row, so it goes out as a new file.
     pub fn reset_to_new(&self, root_id: &str, path: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
@@ -286,7 +318,8 @@ impl LocalDb {
         Ok(())
     }
 
-    /// Fill many identities in one transaction (walk contact).
+    /// Fill many missing identities in one transaction (walk contact). A row
+    /// that has one by now keeps it: the batch may be older.
     pub fn set_file_identities(&self, root_id: &str, identities: &[(String, Vec<u8>)]) -> Result<()> {
         if identities.is_empty() {
             return Ok(());
@@ -295,7 +328,8 @@ impl LocalDb {
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "UPDATE local_files SET file_identity = ?3 WHERE sync_root_id = ?1 AND path = ?2",
+                "UPDATE local_files SET file_identity = ?3
+                 WHERE sync_root_id = ?1 AND path = ?2 AND file_identity IS NULL",
             )?;
             for (path, identity) in identities {
                 stmt.execute(params![root_id, path, identity])?;

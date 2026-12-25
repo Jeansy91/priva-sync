@@ -193,6 +193,17 @@ fn flush_incoming_deletes(
                 continue;
             }
         };
+        // Another file has taken the row's path: the tombstone is not about
+        // it. The row is judged like any whose file is gone from there.
+        if !row.is_dir
+            && abs.is_file()
+            && row.file_identity.as_deref().is_some_and(|own| {
+                crate::identity::read(&abs).is_ok_and(|current| current != own)
+            })
+        {
+            db.mark_disappeared(root_id, &row.path)?;
+            continue;
+        }
         mark_server_initiated_remove(removes, root_id, &row.path);
         if row.is_dir {
             outcome.rescued.extend(rescue_unsynced_descendants(db, root_id, local_path, &row.path, &abs)?);

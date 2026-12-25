@@ -534,6 +534,12 @@ impl SyncEngine {
             return Ok(());
         }
         let local_path = resolve_row_path(&self.db, &root.id, base, &entry.path)?;
+        // Nothing from the server goes over a file the client has not judged.
+        if !entry.is_deleted && !entry.is_dir && local_path.is_file() {
+            let (db, root_blk, path, rel) = (self.db.clone(), root.clone(), local_path.clone(), entry.path.clone());
+            let free = moves::blocking(move || may_apply_over(&db, &SystemFs, &root_blk, &path, &rel)).await?;
+            anyhow::ensure!(free, "a local change at this path is not settled yet");
+        }
 
         // An open conflict is the user's to resolve: skip the normal download /
         // "already in sync" handling, which would otherwise re-mark the row
@@ -547,6 +553,13 @@ impl SyncEngine {
             }
         } else {
             return apply_tombstone(&self.db, &root.id, entry, taken);
+        }
+
+        // Nothing new on the server: an edit waiting here is no conflict.
+        if !(root.is_mount() && root.read_only)
+            && take_unchanged_content(&self.db, &SystemFs, &root.id, entry, &local_path)?
+        {
+            return Ok(());
         }
 
         // Gather the facts the pure decision needs. `hash_file` only runs
@@ -878,6 +891,52 @@ impl SyncEngine {
     }
 }
 
+/// Whether a live entry may be applied to the file at `path`. Not while
+/// [`moves::settle_occupant`] holds it, nor when looking at it found a move the
+/// server has not heard of: the entry describes the state before that move, and
+/// the rows have gone on.
+pub(super) fn may_apply_over(
+    db: &crate::db::LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, path: &Path, rel: &str,
+) -> Result<bool> {
+    Ok(moves::settle_occupant(db, fs, root, path, rel)? && !moves::has_remote_work(db, &root.id))
+}
+
+/// A live entry whose content is the one the row already has from the server
+/// reports no change of content: typically the echo of this client's own move,
+/// which only raised the version. Judging it against local bytes would turn an
+/// edit not yet uploaded into a conflict with ourselves, and re-download a file
+/// whose deletion is still on its way. Take over the version, so the pending
+/// upload or delete sends the right `If-Match`, and leave the rest alone.
+pub(super) fn take_unchanged_content(
+    db: &crate::db::LocalDb,
+    fs: &dyn LocalFs,
+    root_id: &str,
+    entry: &crate::api::ServerFileEntry,
+    local_path: &Path,
+) -> Result<bool> {
+    if entry.is_deleted || entry.is_dir {
+        return Ok(false);
+    }
+    let Some(row) = db.get_file(root_id, &entry.path)? else { return Ok(false) };
+    let unchanged = !row.is_dir
+        && row.server_hash.as_deref().is_some_and(|h| entry.content_hash.as_deref() == Some(hex::encode(h).as_str()));
+    if !unchanged {
+        return Ok(false);
+    }
+    if let Some(version) = entry.server_version {
+        db.set_server_version(root_id, &entry.path, version)?;
+    }
+    // An edit nobody has staged yet must not stay `synced`.
+    if row.sync_status == SyncStatus::Synced && local_path.is_file() && !fs.is_dehydrated(local_path) {
+        let meta = local_path.metadata()?;
+        let mtime = meta.modified()?.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+        if meta.len() as i64 != row.size || mtime != row.mtime {
+            db.set_status(root_id, &entry.path, SyncStatus::Pending)?;
+        }
+    }
+    Ok(true)
+}
+
 /// Stage a server tombstone for the inbound bulk-delete guard. Only a path
 /// with a tracked DB row is staged; a path without one is left completely
 /// alone (no disk access at all): an untracked file may be a new local file
@@ -954,7 +1013,7 @@ pub(super) fn settled_by_rename(
 /// version of every row it rewrote, and none of them shows up in the feed, so
 /// the rows are raised here; hydration pins to that version.
 #[allow(clippy::too_many_arguments)]
-fn mirror_server_rename(
+pub(super) fn mirror_server_rename(
     db:          &crate::db::LocalDb,
     fs:          &dyn LocalFs,
     root:        &SyncRootEntry,
@@ -1119,6 +1178,7 @@ mod tests {
     use super::*;
     use crate::test_support::sync_root;
     use crate::api::{ChangesPage, PrefixMoveEvent, ServerFileEntry};
+    use crate::sync::local_fs::NoLocate;
 
     fn move_event(seq: i64) -> PrefixMoveEvent {
         PrefixMoveEvent { old_prefix: format!("/old{seq}"), new_prefix: format!("/new{seq}"), seq }
@@ -1270,6 +1330,42 @@ mod tests {
 
     // Audit #2: a tombstone without DB row deletes nothing locally - not a
     // file, not a directory, whatever the spelling of the path.
+    #[test]
+    fn the_echo_of_an_own_move_keeps_an_edit_pending_at_the_new_version() {
+        let (tmp, db, _root) = rename_fixture();
+        let file = tmp.path().join("new.bin");
+        std::fs::write(&file, b"edited before the move echoed").unwrap();
+        let hash = blake3::hash(b"old");
+        db.upsert_synced_with_version("r1", "/new.bin", 3, 100, hash.as_bytes(), 0).unwrap();
+        let echo = ServerFileEntry {
+            path: "/new.bin".into(),
+            content_hash: Some(hex::encode(hash.as_bytes())),
+            server_version: Some(1),
+            is_dir: false,
+            is_deleted: false,
+            ..entry(1)
+        };
+        let row = || db.get_file("r1", "/new.bin").unwrap().unwrap();
+        // Staged by the watcher meanwhile or not, the row knows what the server has.
+        db.upsert_file("r1", "/new.bin", 3, 100, b"new", SyncStatus::Pending, None).unwrap();
+        db.set_status("r1", "/new.bin", SyncStatus::Synced).unwrap();
+
+        // Still `synced`: the edit is queued here. No server_file_id needed.
+        assert!(take_unchanged_content(&db, &NoLocate, "r1", &echo, &file).unwrap());
+        assert_eq!((row().sync_status, row().server_version), (SyncStatus::Pending, 1));
+        assert_eq!(db.list_pending_batch("r1", 10).unwrap()[0].server_version, 1, "If-Match");
+
+        // A pending delete is neither lost nor turned into a download.
+        std::fs::remove_file(&file).unwrap();
+        db.set_status("r1", "/new.bin", SyncStatus::PendingDelete).unwrap();
+        assert!(take_unchanged_content(&db, &NoLocate, "r1", &echo, &file).unwrap());
+        assert_eq!(row().sync_status, SyncStatus::PendingDelete);
+
+        // Other content on the server is judged as before.
+        let other = ServerFileEntry { content_hash: Some("00".into()), ..echo };
+        assert!(!take_unchanged_content(&db, &NoLocate, "r1", &other, &file).unwrap());
+    }
+
     #[test]
     fn untracked_tombstone_deletes_nothing() {
         let (tmp, db, root) = rename_fixture();

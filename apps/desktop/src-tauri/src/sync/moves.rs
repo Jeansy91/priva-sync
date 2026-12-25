@@ -119,6 +119,11 @@ fn is_other_rows_file(db: &LocalDb, fs: &dyn LocalFs, root_id: &str, path: &Path
         .is_some_and(|rows| rows.iter().any(|r| r.path != own))
 }
 
+/// Whether the file at `path` is certainly not the one `row` was made for.
+pub(super) fn is_other_file(fs: &dyn LocalFs, row: &LocalFile, path: &Path) -> bool {
+    row.file_identity.as_deref().is_some_and(|own| fs.identity(path).is_ok_and(|current| current != own))
+}
+
 /// Where the file of `row` went. Reads only.
 pub(super) fn verdict(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFile) -> Result<Verdict> {
     let base = Path::new(&root.local_path);
@@ -149,20 +154,14 @@ pub(super) fn verdict(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row:
                     if dehydrated || (row.is_dir && any_dehydrated(found)) {
                         return Ok(Verdict::Hold);
                     }
-                } else if row.is_dir {
-                    return Ok(Verdict::Moved(to));
-                // An identity names one file, edited or not: with nothing
-                // left at the old path that is enough.
-                } else if !occupied || confirms(fs, row, found) {
+                } else {
                     // A new file at the old path and the old one kept under
                     // another name is how editors save: an overwrite, unless
                     // the old content only exists on the server.
-                    if occupied && !dehydrated && !is_other_rows_file(db, fs, &root.id, &abs, &row.path) {
+                    if !row.is_dir && occupied && !dehydrated && !is_other_rows_file(db, fs, &root.id, &abs, &row.path) {
                         return Ok(Verdict::Present);
                     }
                     return Ok(Verdict::Moved(to));
-                } else if dehydrated {
-                    return Ok(Verdict::Hold);
                 }
             }
             // Outside the sync folder.
@@ -178,6 +177,12 @@ pub(super) fn verdict(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row:
     }
 
     if occupied && !row.is_dir {
+        if location == Location::Unverifiable
+            && row.file_identity.is_some()
+            && fs.identity(&abs).ok() != row.file_identity
+        {
+            return Ok(Verdict::Hold);
+        }
         // A dehydrated file of another path now sits here; nothing to decide
         // about this row yet.
         if location == Location::Unverifiable
@@ -284,6 +289,14 @@ pub(super) fn apply_move(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, f
     info!("moved: {from} → {to}");
     let Some(row) = db.get_file(&root.id, to)? else { return Ok(true) };
     let abs = row_abs(db, root, to)?;
+    // The event may be old news: something else can be at `to` by now. The row
+    // keeps its own file then and is judged.
+    if !row.is_dir && lives_elsewhere(fs, root, &row, &abs) {
+        if row.sync_status != SyncStatus::Conflict {
+            db.mark_disappeared(&root.id, to)?;
+        }
+        return Ok(true);
+    }
     if let Ok(identity) = fs.identity(&abs) {
         db.set_file_identity(&root.id, to, &identity)?;
     }
@@ -420,7 +433,16 @@ pub(super) fn claim(
     let Some(blob) = fs.placeholder_path(path).filter(|b| b != rel) else { return Ok(()) };
     let Some(source) = db.get_file(&root.id, &blob)? else { return Ok(()) };
     let old = row_abs(db, root, &source.path)?;
-    if source.is_dir || (old.try_exists()? && fs.placeholder_path(&old).as_ref() == Some(&blob)) {
+    // Not one that only took over the name since, nor when the file is already
+    // the file of the row it stands at.
+    let accounted = db.get_file(&root.id, rel)?
+        .is_some_and(|r| r.file_identity.is_some() && r.file_identity == fs.identity(path).ok());
+    if source.is_dir
+        || !server_known(&source)
+        || accounted
+        || (old.try_exists()? && fs.placeholder_path(&old).as_ref() == Some(&blob))
+        || lives_elsewhere(fs, root, &source, path)
+    {
         return Ok(());
     }
     if let Ok(identity) = fs.identity(path) {
@@ -429,26 +451,73 @@ pub(super) fn claim(
     Ok(())
 }
 
-/// Before the row at `rel` is overwritten with the new file now at `path`: if
-/// its old, online-only file lives on elsewhere, move it first.
-pub(super) fn release_displaced(
+/// Whether the file at `path` may be written over the row at `rel` — asked
+/// before it is staged, and again before it is uploaded.
+///
+/// A row is one file. When another one is at its path while its own is still
+/// elsewhere in the folder, the row follows its file first; `false` when that
+/// cannot be done yet, and the row then waits to be judged. Writing over it is
+/// right only when the old file is gone, or lives on under another name with
+/// all its bytes local, as after an editor's backup save.
+pub(super) fn settle_occupant(
     db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, path: &Path, rel: &str,
-) -> Result<()> {
-    let Some(row) = db.get_file(&root.id, rel)? else { return Ok(()) };
-    let Some(old_id) = row.file_identity.as_deref() else { return Ok(()) };
-    if !fs.can_locate() || row.is_dir || !server_known(&row) || fs.identity(path).is_ok_and(|id| id == old_id) {
-        return Ok(());
+) -> Result<bool> {
+    if !fs.can_locate() {
+        return Ok(true);
     }
-    let base = Path::new(&root.local_path);
-    let Location::At(found) = fs.locate(base, old_id) else { return Ok(()) };
-    if relative_path(base, &found).is_err() || !fs.is_dehydrated(&found) {
-        return Ok(());
+    let Some(row) = db.get_file(&root.id, rel)? else { return Ok(true) };
+    if row.is_dir || !server_known(&row) || row.sync_status == SyncStatus::Conflict {
+        return Ok(true);
     }
-    let to = row_key(db, &root.id, base, &found)?;
-    if to != rel && !excluded(db, &to, false) && !server_has(db, &root.id, &to)? {
-        apply_move(db, fs, root, rel, &to)?;
+    let Ok(current) = fs.identity(path) else { return Ok(true) };
+    let may = match row.file_identity.as_deref() {
+        // Without an identity only the placeholder can tell it is another file.
+        None => {
+            let other = fs.placeholder_path(path).is_some_and(|blob| blob != rel);
+            if other {
+                claim(db, fs, root, path, rel)?;
+            }
+            !other
+        }
+        Some(own) if own == current => true,
+        Some(own) => {
+            let base = Path::new(&root.local_path);
+            match fs.locate(base, own) {
+                Location::Gone => true,
+                Location::Unverifiable => false,
+                Location::At(found) if relative_path(base, &found).is_err() || in_recycle_bin(&found) => {
+                    !(fs.is_dehydrated(&found) && in_other_root(db, root, &found))
+                }
+                Location::At(found) => {
+                    let to = row_key(db, &root.id, base, &found)?;
+                    if to == rel {
+                        true
+                    } else if excluded(db, &to, false) {
+                        !fs.is_dehydrated(&found)
+                    } else if !fs.is_dehydrated(&found) && !is_other_rows_file(db, fs, &root.id, path, rel) {
+                        true
+                    } else {
+                        move_row(db, fs, root, &row, &to)?
+                    }
+                }
+            }
+        }
+    };
+    if !may
+        && !matches!(row.sync_status, SyncStatus::Disappeared | SyncStatus::PendingDelete)
+        && db.get_file(&root.id, rel)?.is_some()
+    {
+        db.mark_disappeared(&root.id, rel)?;
     }
-    Ok(())
+    Ok(may)
+}
+
+/// Whether the file of `row` is known to be somewhere else than `path`.
+fn lives_elsewhere(fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFile, path: &Path) -> bool {
+    row.file_identity.as_deref().is_some_and(|own| {
+        fs.identity(path).is_ok_and(|current| current != own)
+            && matches!(fs.locate(Path::new(&root.local_path), own), Location::At(found) if found != path)
+    })
 }
 
 /// Make room at `to` and move `from` there. `false` when that has to wait.
@@ -528,7 +597,7 @@ fn merge_folder(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, from: &str
         } else if !row.is_dir {
             // One that has to wait, e.g. for the upload over the occupant,
             // is judged like a missing file meanwhile.
-            if content_arrived(db, &root.id, &row, &target)? || !move_row(db, fs, root, &row, &target)? {
+            if content_arrived(db, fs, root, &row, &target)? || !move_row(db, fs, root, &row, &target)? {
                 judge_if_missing(db, root, &row)?;
             }
         } else if server_has(db, &root.id, &target)? {
@@ -565,28 +634,59 @@ fn join_staged(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, staged: &Lo
     Ok(false)
 }
 
-/// Last look at an upload batch: drop what turns out to be a move.
-pub(super) fn join_before_upload(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, batch: &mut Vec<LocalFile>) {
+/// Last look at an upload batch: drop what turns out to be a move, and every
+/// upload that would go over a row whose file is elsewhere.
+pub(super) fn prepare_upload_batch(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, batch: &mut Vec<LocalFile>) {
     if !fs.can_locate() {
         return;
     }
+    let check = |row: &LocalFile| -> Result<bool> {
+        if row.is_dir || row.sync_status == SyncStatus::PendingDelete {
+            return Ok(true);
+        }
+        if join_staged(db, fs, root, row)? {
+            return Ok(false);
+        }
+        let abs = row_abs(db, root, &row.path)?;
+        if !abs.is_file() {
+            return Ok(true);
+        }
+        if !settle_occupant(db, fs, root, &abs, &row.path)? {
+            return Ok(false);
+        }
+        // Moving rows around may have taken this one away.
+        Ok(db.get_file(&root.id, &row.path)?.is_some_and(|now| now.server_version == row.server_version))
+    };
     batch.retain(|row| {
-        !join_staged(db, fs, root, row).unwrap_or_else(|e| {
-            warn!("cannot check where '{}' came from: {e:#}", row.path);
+        check(row).unwrap_or_else(|e| {
+            warn!("cannot check '{}' before its upload: {e:#}", row.path);
             false
         })
     });
 }
 
 /// Whether the server already holds `row`'s content at the path its file went
-/// to, so that removing the old path removes nothing.
-fn content_arrived(db: &LocalDb, root_id: &str, row: &LocalFile, to: &str) -> Result<bool> {
-    Ok(!row.is_dir
-        && db.get_file(root_id, to)?.is_some_and(|t| {
-            t.sync_status == SyncStatus::Synced
-                && server_known(&t)
-                && t.server_hash.as_deref() == Some(row.content_hash.as_slice())
-        }))
+/// to, so that removing the old path removes nothing: the content the row last
+/// had, or, edited before it replaced the file there, what is in that file now.
+fn content_arrived(
+    db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFile, to: &str,
+) -> Result<bool> {
+    if row.is_dir {
+        return Ok(false);
+    }
+    let Some(target) = db.get_file(&root.id, to)? else { return Ok(false) };
+    if target.sync_status != SyncStatus::Synced || !server_known(&target) {
+        return Ok(false);
+    }
+    let Some(sent) = target.server_hash.as_deref() else { return Ok(false) };
+    if sent == row.content_hash.as_slice() {
+        return Ok(true);
+    }
+    let abs = row_abs(db, root, to)?;
+    Ok(row.file_identity.is_some()
+        && fs.identity(&abs).ok() == row.file_identity
+        && !fs.is_dehydrated(&abs)
+        && super::hash_file(&abs).is_ok_and(|h| h == sent))
 }
 
 /// Settle every row that is missing from its path. Returns whether a full walk
@@ -612,6 +712,15 @@ pub(super) fn resolve_vacated(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEnt
                 }
             };
             let wait = match found {
+                // Another row's online-only file stands here: that one moves
+                // onto this path, and until then this row is not in sync.
+                Verdict::Present
+                    if !row.is_dir && {
+                        let abs = row_abs(db, root, &row.path)?;
+                        fs.is_dehydrated(&abs)
+                            && is_other_file(fs, &row, &abs)
+                            && is_other_rows_file(db, fs, &root.id, &abs, &row.path)
+                    } => true,
                 Verdict::Present => {
                     let status = if row.is_dir || fs.is_dehydrated(&row_abs(db, root, &row.path)?) {
                         SyncStatus::Synced
@@ -622,7 +731,7 @@ pub(super) fn resolve_vacated(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEnt
                     false
                 }
                 Verdict::Moved(to) => {
-                    if content_arrived(db, &root.id, &row, &to)? {
+                    if content_arrived(db, fs, root, &row, &to)? {
                         db.set_status(&root.id, &row.path, SyncStatus::PendingDelete)?;
                         false
                     } else if move_row(db, fs, root, &row, &to)? {
@@ -681,7 +790,7 @@ pub(super) fn may_delete(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, r
     let Ok(Some(current)) = db.get_file(&root.id, &row.path) else { return false };
     match verdict(db, fs, root, &current) {
         Ok(Verdict::Gone) => true,
-        Ok(Verdict::Moved(to)) => content_arrived(db, &root.id, &current, &to).unwrap_or(false),
+        Ok(Verdict::Moved(to)) => content_arrived(db, fs, root, &current, &to).unwrap_or(false),
         _ => false,
     }
 }
@@ -697,6 +806,23 @@ fn follow(ops: &[MoveOp], path: &str) -> String {
         }
     }
     current
+}
+
+/// Where the file at `path` ends up after `later`: its path, or, when one of
+/// them deletes it (a move replaced it in turn), the version that delete sends.
+/// Past such a delete the path belongs to another file.
+fn fate(later: &[MoveOp], path: &str) -> std::result::Result<String, i64> {
+    let mut current = path.to_string();
+    for op in later {
+        if op.is_delete {
+            if !op.is_dir && op.from_path == current {
+                return Err(op.version);
+            }
+        } else if under(&current, &op.from_path) {
+            current = format!("{}{}", op.to_path, &current[op.from_path.len()..]);
+        }
+    }
+    Ok(current)
 }
 
 /// `path` in the form in which two spellings of one local path are equal,
@@ -939,9 +1065,14 @@ async fn execute_one(
         return db.finish_move(op.id);
     }
 
-    let current = follow(later, &op.to_path);
+    let fate = fate(later, &op.to_path);
+    // Empty names no row, so nothing below touches another file's row.
+    let current = fate.clone().unwrap_or_default();
     let row = db.get_file(&root.id, &current)?;
-    let mut version = row.as_ref().filter(|r| !r.is_dir).map_or(-1, |r| r.server_version);
+    let mut version = match fate {
+        Ok(_) => row.as_ref().filter(|r| !r.is_dir).map_or(-1, |r| r.server_version),
+        Err(replaced) => replaced,
+    };
     let mut source_gone = false;
     // Without If-Match the server answers an occupied destination with a
     // conflict copy, again on every attempt. Ask for the version first.
@@ -963,7 +1094,10 @@ async fn execute_one(
     match outcome {
         MoveOutcome::Moved => {
             info!("server move: {} → {}", op.from_path, op.to_path);
-            db.bump_versions(&root.id, &current)?;
+            if !current.is_empty() {
+                db.bump_versions(&root.id, &current)?;
+            }
+            db.bump_journaled_deletes(&root.id, op.id)?;
             db.finish_move(op.id)
         }
         MoveOutcome::Rejected(status) => {
@@ -991,10 +1125,13 @@ async fn execute_one(
                             r.server_hash.as_ref().is_some_and(|h| hex::encode(h) == there.content_hash)
                         })
                 });
-                if !done {
+                if !done && !current.is_empty() {
                     return abandon_off_worker(db, root, op, &current).await;
                 }
-                db.bump_versions(&root.id, &current)?;
+                if !current.is_empty() {
+                    db.bump_versions(&root.id, &current)?;
+                }
+                db.bump_journaled_deletes(&root.id, op.id)?;
                 return db.finish_move(op.id);
             }
             // A deleted answer for the destination may hide a live file.

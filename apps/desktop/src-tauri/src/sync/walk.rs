@@ -619,6 +619,17 @@ impl WalkScope<'_> {
             return;
         }
         if let Ok(identity) = self.fs.identity(path) {
+            // The batch only fills gaps; a row whose file was replaced takes
+            // the new identity at once.
+            let has = self.db.get_file(&self.root.id, rel).ok().flatten().and_then(|r| r.file_identity);
+            if let Some(own) = has {
+                if own != identity {
+                    if let Err(e) = self.db.set_file_identity(&self.root.id, rel, &identity) {
+                        warn!("reconcile: cannot record the file identity of '{rel}': {e:#}");
+                    }
+                }
+                return;
+            }
             self.identities.borrow_mut().push((rel.to_string(), identity));
             if self.identities.borrow().len() >= IDENTITY_BATCH {
                 self.flush_identities();
@@ -836,6 +847,10 @@ fn reconcile_one_file_entry(
         return Ok(false);
     }
 
+    // Another file may have taken the row's path without anyone seeing it.
+    if !moves::settle_occupant(db, fs, root, local_path, &rel)? {
+        return Ok(true);
+    }
     // No row: the far side of a move, or a new file (ADR-0100).
     if moves::adopt(db, fs, root, local_path, &rel)? {
         return Ok(true);
@@ -873,9 +888,11 @@ fn reconcile_one_file_entry(
         .as_secs() as i64;
 
     if let Ok(Some(known)) = db.get_file(&root.id, &rel) {
+        // Size and mtime say nothing about a file that is not the row's.
         if known.sync_status == SyncStatus::Synced
             && known.size  == size
             && known.mtime == mtime
+            && !moves::is_other_file(fs, &known, local_path)
         {
             if known.file_identity.is_none() {
                 scope.record_identity(&rel, local_path);
@@ -883,8 +900,6 @@ fn reconcile_one_file_entry(
             return Ok(true);
         }
     }
-
-    moves::release_displaced(db, fs, root, local_path, &rel)?;
 
     let hash = match hash_file(local_path) {
         Ok(h) => h,

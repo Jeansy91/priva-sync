@@ -65,7 +65,7 @@ impl SyncEngine {
         let listed = pending.len();
         let (db, root_blk) = (self.db.clone(), root.clone());
         let mut pending = moves::blocking(move || {
-            moves::join_before_upload(&db, &SystemFs, &root_blk, &mut pending);
+            moves::prepare_upload_batch(&db, &SystemFs, &root_blk, &mut pending);
             Ok(pending)
         })
         .await?;

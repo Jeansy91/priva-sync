@@ -148,7 +148,10 @@ impl LocalDb {
                mtime        = excluded.mtime,
                content_hash = excluded.content_hash,
                sync_status  = excluded.sync_status,
-               server_hash  = excluded.server_hash,
+               -- Staging a local change says nothing about what the server
+               -- has: forgetting it would make the next feed entry for this
+               -- path look like a change there (`reset_to_new` clears it).
+               server_hash  = COALESCE(excluded.server_hash, local_files.server_hash),
                updated_at   = unixepoch()",
             params![sync_root_id, path, size, mtime, hash, sync_status, server_hash],
         )?;
@@ -156,15 +159,16 @@ impl LocalDb {
     }
 
     /// Record that a staged file is still being written: refresh its size and
-    /// mtime without touching status, hash or server state.
+    /// mtime without touching status or server state. The hash of the bytes
+    /// that are gone is dropped: matched against what the server has, it would
+    /// pass the edit off as uploaded.
     ///
     /// Used by the write-settling check — a staged row whose size/mtime no
     /// longer match the disk means the file moved on since it was staged, so
     /// it is not ready to upload yet. Only the two fields the next settle
-    /// comparison reads are updated; the row's `content_hash` goes stale on
-    /// purpose, because nothing consumes a staged row's hash (the upload path
-    /// re-hashes right before sending, `reconcile` hashes the file itself).
-    /// Hashing a multi-gigabyte file again on every write event would cost far
+    /// comparison reads are updated; nothing consumes a staged row's hash (the
+    /// upload path re-hashes right before sending, `reconcile` hashes the file
+    /// itself). Hashing a multi-gigabyte file again on every write event would cost far
     /// more than the value it produces.
     ///
     /// Deliberately no status predicate. Which rows are eligible is the
@@ -181,7 +185,7 @@ impl LocalDb {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE local_files
-                SET size = ?3, mtime = ?4, updated_at = unixepoch()
+                SET size = ?3, mtime = ?4, content_hash = X'', updated_at = unixepoch()
               WHERE sync_root_id = ?1 AND path = ?2",
             params![sync_root_id, path, size, mtime],
         )?;

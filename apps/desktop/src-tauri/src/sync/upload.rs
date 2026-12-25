@@ -62,6 +62,9 @@ pub(super) async fn upload_one(
         root_is_mount,
     } = *scope;
 
+    // What goes out is the file at the path now; another may be there by the
+    // time the server answers.
+    let sent = crate::identity::read(local_path).ok();
     let resumable_session = match db.chunked_upload_for(root_server_id, &file.path) {
         Ok(session) => session,
         Err(error) => {
@@ -313,7 +316,9 @@ pub(super) async fn upload_one(
                             resp.server_version,
                         );
                         let _ = cloud_files::mark_in_sync(local_path);
-                        refresh_identity(db, root_id, &file.path, local_path);
+                        if let Some(identity) = &sent {
+                            let _ = db.set_file_identity(root_id, &file.path, identity);
+                        }
                         if let Ok(mut v) = transfers.lock() {
                             v.push(TransferRecord {
                                 op: TransferOp::Uploaded,

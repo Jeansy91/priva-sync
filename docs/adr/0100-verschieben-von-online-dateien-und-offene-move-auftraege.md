@@ -106,6 +106,23 @@ solange die Datei unter einem anderen Namen im selben Sync Root liegt.
   erhöht sie beim Anwenden eines Präfix-Ereignisses selbst, einmal je Ereignis;
   bei per File-Id erkannten Umbenennungen übernimmt er die Version des Eintrags.
   Sonst scheitert die Hydration an [ADR-0048](0048-placeholder-hash-provenance-and-version-pin.md).
+- **Eine Zeile ist eine Datei.** Liegt an ihrem Pfad eine andere, während ihre
+  eigene noch woanders im Root ist und nicht vollständig lokal, wird nie
+  hochgeladen: Erst folgt die Zeile ihrer Datei (ein belegtes Ziel wird
+  geparkt), sonst wartet sie. Das gilt beim Vormerken, im Walk, im Pull und
+  unmittelbar vor dem Upload. Eine als synchron geführte Zeile wird an fremder
+  Identität neu beurteilt, auch bei gleicher Größe und mtime.
+- **Unveränderter Inhalt ist kein Konflikt.** Meldet der Feed für einen Pfad den
+  Hash, den die Zeile schon vom Server hat (typisch das Echo des eigenen Moves),
+  übernimmt der Client nur die Version; eine lokale Änderung oder Löschung bleibt
+  offen. Dafür bleibt `server_hash` beim Vormerken erhalten, und beim
+  Nachführen von Größe und mtime entfällt der veraltete `content_hash`. Findet
+  die Prüfung vor dem Anwenden eines Eintrags erst einen Move, wartet der Eintrag.
+- **Versionen im Journal.** Ein Move erhöht auch die Version schon notierter
+  Löschungen derselben Datei. Hinter einer solchen Löschung gehört der Pfad einer
+  anderen Datei, deren Zeile ein früherer Auftrag nicht anfasst. Wurde eine
+  Datei bearbeitet und dann über eine andere geschoben, gilt die alte als
+  angekommen, sobald der Server den Inhalt genau dieser Datei hat.
 - **Die Identität wird nachgetragen** bei Walk, Upload, Download, Anlegen von
   Platzhaltern und Übernahme vorhandener Dateien, in Stapeln und ohne Migration.
 
@@ -131,6 +148,32 @@ Umbenennungen laufen auch dort über das Journal.
 - Schon verwaiste Platzhalter (Zeile gelöscht, Blob unbekannt) werden nicht
   angefasst, nur im Log gemeldet.
 - Zwei Tabellen (`local_moves`, `local_move_echoes`) und ein Index mehr.
+
+## Prüfung und offene Fälle
+
+Ein Zufallstest (`sync/sim_tests.rs`, fester Seed) spielt Umbenennen, Tauschen,
+Ersetzen, Bearbeiten, Löschen und Anlegen gegen ein Servermodell, mit verlorenen,
+vertauschten und verspäteten Ereignissen und beliebig eingestreuten
+Sync-Schritten. Er verschränkt auf der Ebene ganzer Funktionen; ein gemeinsames
+Schloss zwischen Vormerken und Abgleich gibt es nicht.
+
+Von 200.000 Szenarien ohne Ordner-Umbenennung scheitern 49. In keinem geht
+Inhalt verloren, sie enden aber nicht sauber:
+
+- Eine Online-Datei lässt sich nicht öffnen oder liefert den Inhalt einer
+  anderen (29 Fälle, Seeds 112330 und 86124).
+- Eine Datei endet lokal als „Name (2)“ (Seed 59438).
+- Ein Auftrag bleibt im Journal hängen (Seed 155333), oder ein Inhalt erreicht
+  den Server nicht (Seed 37871).
+
+Außerdem offen sind Ordner-Umbenennungen, die sich mit Dateioperationen mischen, bevor der
+Client sie verarbeitet (`SIM_FOLDERS=1`):
+
+- Ein Ordner ohne eigene Zeile, der verschwindet: Der Walk prüft die Zeilen
+  darunter nicht (Seed 1231).
+- Der Ordner-Move trifft auf ein inzwischen belegtes Ziel und endet als
+  „Name (2)“. Online-Dateien darin können dann den Inhalt einer anderen liefern
+  (Seed 1227), oder ein Move bleibt mit 409 im Journal hängen (Seed 1018).
 
 ## Referenzen
 

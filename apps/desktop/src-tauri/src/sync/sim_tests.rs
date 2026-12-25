@@ -1,0 +1,957 @@
+//! Random scenarios against a model of the server (ADR-0100). A user renames,
+//! swaps, replaces, edits and deletes while watcher events arrive late, out of
+//! order or not at all and sync steps run in between; once things are quiet,
+//! disk and server must hold exactly what the user made.
+//!
+//! The watcher handlers, the walk, the resolve step, the journal, the upload
+//! batch filter and the tombstone handling are the real ones. Stood in for: the
+//! transfer of one upload or delete, and downloads of live feed entries (this
+//! user is the only writer, so there is nothing to fetch).
+//!
+//! `SIM_SEEDS=200000` runs more seeds, `SIM_SEED=17` one with its log,
+//! `SIM_SHOW=20` prints more failures. `SIM_FOLDERS=1` also renames folders;
+//! that mode still fails for some seeds (ADR-0100) and is not part of the test.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use super::events::{record_rename, stage_delete, stage_dir_created_with, stage_upload_with, RenameStep};
+use super::ignore::IgnoreMatcher;
+use super::local_fs::{FakeFs, LocalFs};
+use super::moves;
+use super::predicates::{detect_renames, merge_prefix_moves, should_persist_upload_result};
+use super::reconcile::{apply_tombstone, may_apply_over, mirror_server_rename, settled_by_rename, take_unchanged_content};
+use super::reconcile_incoming_delete::{settle_incoming_deletes, Taken};
+use super::resolve_disappeared::resolve_disappeared_for_root;
+use super::transfer_decide::upload_is_settled;
+use super::walk::reconcile_local_with;
+use super::ServerRemoves;
+use crate::api::{AuthedApi, PrefixMoveEvent, ServerFileEntry};
+use crate::db::{LocalDb, SyncRootEntry, SyncStatus};
+use crate::test_support::sync_root;
+
+// ── the server ───────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+struct Row {
+    id:      String,
+    path:    String,
+    content: Vec<u8>,
+    is_dir:  bool,
+    version: i64,
+    deleted: bool,
+    seq:     i64,
+}
+
+#[derive(Default)]
+struct Server {
+    rows:   Vec<Row>,
+    events: Vec<(String, String, i64)>,
+    seq:    i64,
+    ids:    u64,
+    /// Whether stat answers as servers did before they preferred the live row.
+    old:    bool,
+    calls:  Vec<String>,
+}
+
+fn under(path: &str, dir: &str) -> bool {
+    path == dir || path.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
+}
+
+fn hex_hash(content: &[u8]) -> String {
+    hex::encode(blake3::hash(content).as_bytes())
+}
+
+impl Server {
+    fn next(&mut self) -> i64 {
+        self.seq += 1;
+        self.seq
+    }
+    fn new_id(&mut self) -> String {
+        self.ids += 1;
+        format!("id-{}", self.ids)
+    }
+    fn live(&self, path: &str) -> Option<usize> {
+        self.rows.iter().position(|r| !r.deleted && r.path == path)
+    }
+    fn insert(&mut self, path: &str, content: &[u8], is_dir: bool, version: i64) -> String {
+        self.ancestors(path);
+        let (id, seq) = (self.new_id(), self.next());
+        let (path, content) = (path.to_string(), content.to_vec());
+        self.rows.push(Row { id: id.clone(), path, content, is_dir, version, deleted: false, seq });
+        id
+    }
+    fn ancestors(&mut self, path: &str) {
+        let Some((parent, _)) = path.rsplit_once('/') else { return };
+        if !parent.is_empty() && self.live(parent).is_none() {
+            self.insert(parent, &[], true, 0);
+        }
+    }
+    fn move_entry(&mut self, from: &str, to: &str, if_match: Option<i64>) -> (u16, String) {
+        let Some(i) = self.live(from) else {
+            // An implicit folder.
+            return (404, "{}".into());
+        };
+        if if_match.is_some_and(|v| v != self.rows[i].version) || (from != to && self.live(to).is_some()) {
+            if self.rows[i].is_dir || if_match.is_some() {
+                return (409, format!(r#"{{"server_version":{}}}"#, self.rows[i].version));
+            }
+            let copy = format!("{to}.conflict.1");
+            let content = self.rows[i].content.clone();
+            self.insert(&copy, &content, false, 0);
+            return (409, format!(r#"{{"server_version":0,"conflict_path":"{copy}"}}"#));
+        }
+        self.ancestors(to);
+        if self.rows[i].is_dir {
+            for r in self.rows.iter_mut().filter(|r| !r.deleted && under(&r.path, from)) {
+                r.path = format!("{to}{}", &r.path[from.len()..]);
+                r.version += 1;
+            }
+            let seq = self.next();
+            self.events.push((from.into(), to.into(), seq));
+        } else {
+            let (tomb, seq) = (self.new_id(), self.next());
+            let mut left = self.rows[i].clone();
+            (left.id, left.seq, left.deleted) = (tomb, seq, true);
+            let seq = self.next();
+            let row = &mut self.rows[i];
+            (row.path, row.seq) = (to.into(), seq);
+            row.version += 1;
+            self.rows.push(left);
+        }
+        (200, "{}".into())
+    }
+    fn delete(&mut self, path: &str, if_match: Option<i64>) -> (u16, String) {
+        let Some(i) = self.live(path) else { return (404, "{}".into()) };
+        if !self.rows[i].is_dir && if_match.is_some_and(|v| v != self.rows[i].version) {
+            return (409, format!(r#"{{"server_version":{}}}"#, self.rows[i].version));
+        }
+        let gone: Vec<usize> = (0..self.rows.len())
+            .filter(|&j| !self.rows[j].deleted && under(&self.rows[j].path, path))
+            .collect();
+        for j in gone {
+            let seq = self.next();
+            (self.rows[j].deleted, self.rows[j].seq) = (true, seq);
+        }
+        (204, String::new())
+    }
+    fn stat(&self, path: &str) -> serde_json::Value {
+        let newest = |deleted: bool| {
+            self.rows.iter().filter(|r| r.path == path && r.deleted == deleted).max_by_key(|r| r.seq)
+        };
+        let row = if self.old { newest(true).or(newest(false)) } else { newest(false).or(newest(true)) };
+        match row {
+            Some(r) => serde_json::json!({
+                "path": path, "found": true, "id": r.id, "is_deleted": r.deleted, "is_dir": r.is_dir,
+                "server_version": r.version, "size": r.content.len(), "content_hash": hex_hash(&r.content),
+            }),
+            None => serde_json::json!({"path": path, "found": false}),
+        }
+    }
+    fn list(&self, dir: &str) -> serde_json::Value {
+        let entries: Vec<_> = self.rows.iter()
+            .filter(|r| !r.deleted && r.path.rsplit_once('/').is_some_and(|(p, _)| p == dir))
+            .map(|r| serde_json::json!({"path": r.path, "is_dir": r.is_dir}))
+            .collect();
+        serde_json::json!({"entries": entries, "next_cursor": ""})
+    }
+    /// `Ok((hash, version))`, or the version that refused it.
+    fn upload(&mut self, path: &str, content: &[u8], if_match: i64) -> Result<i64, (i64, String)> {
+        match self.live(path) {
+            None => {
+                self.insert(path, content, false, 0);
+                Ok(0)
+            }
+            Some(i) => {
+                let row = &self.rows[i];
+                let identical = row.content == content;
+                if if_match < 0 && identical {
+                    return Ok(row.version);
+                }
+                if if_match != row.version {
+                    return Err((row.version, hex_hash(&row.content)));
+                }
+                let seq = self.next();
+                let row = &mut self.rows[i];
+                (row.content, row.seq) = (content.to_vec(), seq);
+                row.version += 1;
+                Ok(row.version)
+            }
+        }
+    }
+}
+
+type Shared = Arc<Mutex<Server>>;
+
+fn decode(value: &str) -> String {
+    urlencoding::decode(value).map(|v| v.into_owned()).unwrap_or_default()
+}
+
+fn answer(server: &Shared, method: &str, target: &str, if_match: Option<i64>, body: &[u8]) -> (u16, String) {
+    let mut s = server.lock().unwrap();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let param = |name: &str| {
+        query.split('&').find_map(|p| p.strip_prefix(name)?.strip_prefix('=')).map(decode).unwrap_or_default()
+    };
+    let json: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let reply = match method {
+        "PATCH" => {
+            let (from, to) = (json["from"].as_str().unwrap(), json["to"].as_str().unwrap());
+            s.move_entry(from, to, if_match)
+        }
+        "DELETE" => s.delete(&param("path"), if_match),
+        "GET" => (200, s.list(&param("path")).to_string()),
+        "POST" if path.ends_with("/files/stat") => {
+            let results: Vec<_> = json["paths"].as_array().unwrap().iter().map(|p| s.stat(p.as_str().unwrap())).collect();
+            (200, serde_json::json!({ "results": results }).to_string())
+        }
+        _ => (400, "{}".into()),
+    };
+    if method != "POST" && method != "GET" {
+        let what = if method == "PATCH" { String::from_utf8_lossy(body).into_owned() } else { param("path") };
+        s.calls.push(format!("{method} {what} If-Match {if_match:?} -> {}", reply.0));
+    }
+    reply
+}
+
+/// A minimal HTTP server on its own threads, connections kept alive.
+fn serve(server: Shared) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let server = server.clone();
+            std::thread::spawn(move || -> Option<()> {
+                stream.set_nodelay(true).ok()?;
+                let mut reader = BufReader::new(stream.try_clone().ok()?);
+                let mut out = stream;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).ok()? == 0 {
+                        return Some(());
+                    }
+                    let mut parts = line.split_whitespace();
+                    let (method, target) = (parts.next()?.to_string(), parts.next()?.to_string());
+                    let (mut length, mut if_match) = (0, None);
+                    loop {
+                        let mut header = String::new();
+                        reader.read_line(&mut header).ok()?;
+                        let Some((name, value)) = header.trim_end().split_once(':') else { break };
+                        match name.to_ascii_lowercase().as_str() {
+                            "content-length" => length = value.trim().parse().ok()?,
+                            "if-match" => if_match = value.trim().parse().ok(),
+                            _ => {}
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).ok()?;
+                    let (status, reply) = answer(&server, &method, &target, if_match, &body);
+                    let text = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    out.write_all(text.as_bytes()).ok()?;
+                }
+            });
+        }
+    });
+    url
+}
+
+// ── the user, the watcher and the client ─────────────────────────────────────
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+    fn pick<T: Clone>(&mut self, items: &[T]) -> Option<T> {
+        (!items.is_empty()).then(|| items[self.below(items.len())].clone())
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Event {
+    Renamed(String, String),
+    Deleted(String),
+    Upload(String),
+}
+
+/// What the harness is told to leave out, to tell causes apart.
+#[derive(Clone, Copy, Default)]
+struct Ops {
+    folder_rename: bool,
+}
+
+struct Case {
+    _area:    tempfile::TempDir,
+    base:     PathBuf,
+    bin:      PathBuf,
+    db:       Arc<LocalDb>,
+    fs:       Arc<FakeFs>,
+    root:     SyncRootEntry,
+    server:   Shared,
+    api:      AuthedApi,
+    removes:  ServerRemoves,
+    /// What the user has made: file path to content.
+    intended: BTreeMap<String, Vec<u8>>,
+    events:   VecDeque<Event>,
+    faults:   Vec<String>,
+    /// Folder renames mixed with everything else may end in a `(2)` copy. Then
+    /// only contents are held to: none may get lost.
+    loose:    bool,
+    cursor:   i64,
+    names:    u64,
+    rng:      Rng,
+    log:      Vec<String>,
+}
+
+const FILES: [&str; 8] = ["/a", "/b", "/c", "/d/a", "/d/b", "/d/c", "/e/a", "/e/b"];
+const FOLDERS: [&str; 3] = ["/d", "/e", "/f"];
+
+type Failure = String;
+
+impl Case {
+    fn abs(&self, rel: &str) -> PathBuf {
+        self.base.join(rel.trim_start_matches('/'))
+    }
+
+    fn content(&mut self) -> Vec<u8> {
+        self.names += 1;
+        // Often the same size, so size alone never tells two files apart.
+        let tail = if self.rng.chance(30) { "-longer" } else { "" };
+        format!("v{:05}{tail}", self.names).into_bytes()
+    }
+
+    fn write(&mut self, rel: &str, content: &[u8]) {
+        let path = self.abs(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, content).unwrap();
+        // New files often share size and mtime with others; an edit gets an
+        // mtime of its own, as a later write would.
+        let shared = self.rng.chance(50) && !self.intended.contains_key(rel);
+        let secs = if shared { 1_700_000_000 } else { 1_700_000_000 + self.names };
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+    }
+
+    fn new(seed: u64, db: Arc<LocalDb>, api: AuthedApi, server: Shared, ops: Ops) -> Self {
+        let area = tempfile::Builder::new().prefix("priva-sim-").tempdir().unwrap();
+        let base = area.path().join("root");
+        let bin = area.path().join("bin");
+        std::fs::create_dir(&base).unwrap();
+        std::fs::create_dir(&bin).unwrap();
+        db.clear_for_test();
+        let root = sync_root("root-1", &base);
+        db.upsert_sync_root("root-1", "R", &root.local_path, "srv-1", "on_demand", false, "owned").unwrap();
+                let fs = Arc::new(FakeFs::new(area.path()));
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        *server.lock().unwrap() = Server { old: rng.chance(50), ..Server::default() };
+        let mut case = Self {
+            _area: area, base, bin, db, fs, root, server, api,
+            removes: ServerRemoves::default(), intended: BTreeMap::new(), events: VecDeque::new(),
+            faults: Vec::new(), loose: ops.folder_rename, cursor: 0, names: 0, rng, log: Vec::new(),
+        };
+        let mut paths = FILES.to_vec();
+        for _ in 0..2 + case.rng.below(4) {
+            let rel = paths.remove(case.rng.below(paths.len()));
+            let content = case.content();
+            case.seed_file(rel, &content);
+        }
+        case.cursor = case.server.lock().unwrap().seq;
+        case
+    }
+
+    fn seed_file(&mut self, rel: &str, content: &[u8]) {
+        if let Some((parent, _)) = rel.rsplit_once('/').filter(|(p, _)| !p.is_empty()) {
+            std::fs::create_dir_all(self.abs(parent)).unwrap();
+            if self.db.get_file("root-1", parent).unwrap().is_none() {
+                let id = {
+                    let mut s = self.server.lock().unwrap();
+                    s.insert(parent, &[], true, 0)
+                };
+                self.db.upsert_dir("root-1", parent, SyncStatus::Synced).unwrap();
+                self.db.set_server_file_id("root-1", parent, &id).unwrap();
+                let identity = self.fs.identity(&self.abs(parent)).unwrap();
+                self.db.set_file_identity("root-1", parent, &identity).unwrap();
+            }
+        }
+        self.write(rel, content);
+        let id = self.server.lock().unwrap().insert(rel, content, false, 3);
+        let path = self.abs(rel);
+        let meta = path.metadata().unwrap();
+        let mtime = meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let hash = blake3::hash(content);
+        self.db.upsert_synced_with_version("root-1", rel, content.len() as i64, mtime, hash.as_bytes(), 3).unwrap();
+        self.db.set_server_file_id("root-1", rel, &id).unwrap();
+        self.db.set_file_identity("root-1", rel, &self.fs.identity(&path).unwrap()).unwrap();
+        let online = self.rng.chance(50);
+        self.fs.placeholder(&path, rel, online);
+        self.intended.insert(rel.to_string(), content.to_vec());
+        self.log.push(format!("has {rel} {} {}", String::from_utf8_lossy(content), if online { "online" } else { "local" }));
+    }
+
+    fn files(&self) -> Vec<String> {
+        self.intended.keys().cloned().collect()
+    }
+
+    fn free(&mut self) -> Option<String> {
+        let free: Vec<String> = FILES.iter()
+            .filter(|p| !self.abs(p).exists())
+            .map(|p| p.to_string())
+            .collect();
+        self.rng.pick(&free)
+    }
+
+    fn discard(&mut self, rel: &str) {
+        self.names += 1;
+        std::fs::rename(self.abs(rel), self.bin.join(format!("{}", self.names))).unwrap();
+    }
+
+    fn rename(&mut self, from: &str, to: &str) {
+        std::fs::create_dir_all(self.abs(to).parent().unwrap()).unwrap();
+        std::fs::rename(self.abs(from), self.abs(to)).unwrap();
+        let content = self.intended.remove(from).unwrap();
+        self.intended.insert(to.to_string(), content);
+    }
+
+    /// A rename as the watcher may report it: as one, or as two events.
+    fn renamed(&mut self, from: &str, to: &str) {
+        if self.rng.chance(60) {
+            self.events.push_back(Event::Renamed(from.into(), to.into()));
+        } else {
+            self.events.push_back(Event::Deleted(from.into()));
+            self.events.push_back(Event::Upload(to.into()));
+        }
+    }
+
+    /// An application opening an online-only file: what Windows would fetch.
+    fn resolve_online(&self, rel: &str) -> Result<Vec<u8>, Failure> {
+        let path = self.abs(rel);
+        let identity = self.fs.identity(&path).unwrap();
+        let blob = self.fs.placeholder_path(&path).unwrap_or_default();
+        let file_id = identity.get(8..16).map_or(0, |b| i64::from_le_bytes(b.try_into().unwrap()));
+        let on_disk = path.to_string_lossy().into_owned();
+        let Some((server_path, _)) = moves::hydration_target(&self.db, "srv-1", &blob, &on_disk, file_id) else {
+            return Err(format!("{rel} (blob {blob}) has no hydration target"));
+        };
+        let s = self.server.lock().unwrap();
+        s.live(&server_path)
+            .map(|i| s.rows[i].content.clone())
+            .ok_or_else(|| format!("{rel} (blob {blob}) asks for {server_path}, which the server has not"))
+    }
+
+    fn user_op(&mut self, ops: Ops) {
+        let files = self.files();
+        let kind = self.rng.below(if ops.folder_rename { 10 } else { 9 });
+        match kind {
+            0 | 1 => {
+                let (Some(from), Some(to)) = (self.rng.pick(&files), self.free()) else { return };
+                self.log.push(format!("user: rename {from} {to}"));
+                self.rename(&from, &to);
+                self.renamed(&from, &to);
+            }
+            2 | 3 => {
+                let Some(a) = self.rng.pick(&files) else { return };
+                let others: Vec<_> = files.iter().filter(|f| **f != a).cloned().collect();
+                let Some(b) = self.rng.pick(&others) else { return };
+                self.log.push(format!("user: swap {a} {b}"));
+                let tmp = "/swap-tmp";
+                self.rename(&a, tmp);
+                self.rename(&b, &a);
+                self.rename(tmp, &b);
+                self.renamed(&a, tmp);
+                self.renamed(&b, &a);
+                self.renamed(tmp, &b);
+            }
+            4 => {
+                let Some(a) = self.rng.pick(&files) else { return };
+                let others: Vec<_> = files.iter().filter(|f| **f != a).cloned().collect();
+                let Some(b) = self.rng.pick(&others) else { return };
+                self.log.push(format!("user: replace {b} by {a}"));
+                self.discard(&b);
+                self.intended.remove(&b);
+                self.rename(&a, &b);
+                self.events.push_back(Event::Deleted(b.clone()));
+                self.renamed(&a, &b);
+            }
+            5 => {
+                let Some(a) = self.rng.pick(&files) else { return };
+                let content = self.content();
+                let identity = self.fs.identity(&self.abs(&a)).unwrap();
+                // Opening it hydrates it; the end of the run checks what it gets.
+                if self.fs.dehydrated.lock().unwrap().contains(&identity) {
+                    if self.resolve_online(&a).ok().as_ref() != self.intended.get(&a) {
+                        return;
+                    }
+                    self.fs.dehydrated.lock().unwrap().remove(&identity);
+                }
+                if self.rng.chance(30) {
+                    self.log.push(format!("user: safe-save {a} {}", String::from_utf8_lossy(&content)));
+                    self.discard(&a);
+                } else {
+                    self.log.push(format!("user: edit {a} {}", String::from_utf8_lossy(&content)));
+                }
+                self.write(&a, &content);
+                self.intended.insert(a.clone(), content);
+                self.events.push_back(Event::Upload(a));
+            }
+            6 => {
+                let Some(a) = self.rng.pick(&files) else { return };
+                self.log.push(format!("user: delete {a}"));
+                self.discard(&a);
+                self.intended.remove(&a);
+                self.events.push_back(Event::Deleted(a));
+            }
+            7 | 8 => {
+                let Some(a) = self.free() else { return };
+                let content = self.content();
+                self.log.push(format!("user: create {a} {}", String::from_utf8_lossy(&content)));
+                self.write(&a, &content);
+                self.intended.insert(a.clone(), content);
+                self.events.push_back(Event::Upload(a));
+            }
+            _ => {
+                let present: Vec<&str> = FOLDERS.iter().copied().filter(|d| self.abs(d).is_dir()).collect();
+                let absent: Vec<&str> = FOLDERS.iter().copied().filter(|d| !self.abs(d).exists()).collect();
+                let (Some(from), Some(to)) = (self.rng.pick(&present), self.rng.pick(&absent)) else { return };
+                self.log.push(format!("user: rename folder {from} {to}"));
+                std::fs::rename(self.abs(from), self.abs(to)).unwrap();
+                let moved: Vec<String> = self.intended.keys().filter(|k| under(k, from)).cloned().collect();
+                for path in moved {
+                    let content = self.intended.remove(&path).unwrap();
+                    self.intended.insert(format!("{to}{}", &path[from.len()..]), content);
+                }
+                self.renamed(from, to);
+            }
+        }
+    }
+
+    fn deliver(&mut self) {
+        if self.events.is_empty() {
+            return;
+        }
+        // Mostly in order.
+        let i = if self.rng.chance(20) { self.rng.below(self.events.len()) } else { 0 };
+        let event = self.events.remove(i).unwrap();
+        self.log.push(format!("event: {event:?}"));
+        match event {
+            Event::Renamed(from, to) => {
+                let (f, t) = (self.abs(&from), self.abs(&to));
+                let step = record_rename(&self.db, &*self.fs, &self.root, &f, &t).unwrap_or(RenameStep::StageBoth);
+                match step {
+                    RenameStep::Done => {}
+                    RenameStep::StageTarget => self.upload_event(&to),
+                    RenameStep::StageBoth => {
+                        self.delete_event(&from);
+                        self.upload_event(&to);
+                    }
+                }
+            }
+            Event::Deleted(rel) => self.delete_event(&rel),
+            Event::Upload(rel) => self.upload_event(&rel),
+        }
+    }
+
+    fn delete_event(&mut self, rel: &str) {
+        let _ = stage_delete(&self.db, &*self.fs, &self.removes, &self.root, &self.abs(rel));
+    }
+
+    fn upload_event(&mut self, rel: &str) {
+        let path = self.abs(rel);
+        if path.is_dir() {
+            let _ = stage_dir_created_with(&self.db, &*self.fs, &self.root, &path);
+        } else if path.exists() {
+            let _ = stage_upload_with(&self.db, &*self.fs, &self.root, &path);
+        }
+    }
+
+    fn walk(&mut self) {
+        self.log.push("walk".into());
+        reconcile_local_with(&self.db, &*self.fs, &self.root).unwrap();
+    }
+
+    async fn resolve(&mut self) {
+        self.log.push("resolve".into());
+        let fs = self.fs.clone() as Arc<dyn LocalFs>;
+        if resolve_disappeared_for_root(&self.db, &fs, &self.api, &self.root).await.unwrap() {
+            self.walk();
+        }
+    }
+
+    /// `process_uploads`, with the transfer itself stood in for.
+    async fn upload(&mut self) {
+        self.log.push("upload".into());
+        let mut batch = self.db.list_pending_batch("root-1", 100).unwrap();
+        moves::prepare_upload_batch(&self.db, &*self.fs, &self.root, &mut batch);
+        let held = moves::held_paths(&self.db, "root-1").unwrap();
+        batch.retain(|f| !moves::is_held(&held, &f.path));
+        for file in batch {
+            let path = self.abs(&file.path);
+            if file.sync_status == SyncStatus::PendingDelete || !path.exists() {
+                if !moves::may_delete(&self.db, &*self.fs, &self.root, &file) {
+                    self.db.set_status("root-1", &file.path, SyncStatus::Disappeared).unwrap();
+                    continue;
+                }
+                let (p, v) = (&file.path, file.server_version);
+                match self.api.call(|snap| async move { snap.delete_file("srv-1", p, v, false).await }).await {
+                    Ok(_) => self.db.delete_file_record("root-1", &file.path).unwrap(),
+                    Err(e) => self.log.push(format!("delete {p} failed: {e}")),
+                }
+                continue;
+            }
+            if file.is_dir {
+                let id = {
+                    let mut s = self.server.lock().unwrap();
+                    match s.live(&file.path) {
+                        Some(i) => s.rows[i].id.clone(),
+                        None => s.insert(&file.path, &[], true, 0),
+                    }
+                };
+                self.db.set_synced_with_version("root-1", &file.path, &[], 0).unwrap();
+                self.db.set_server_file_id("root-1", &file.path, &id).unwrap();
+                continue;
+            }
+            let meta = path.metadata().unwrap();
+            let mtime = meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+            if !upload_is_settled(file.size, file.mtime, meta.len() as i64, mtime) {
+                self.db.set_staged_metadata("root-1", &file.path, meta.len() as i64, mtime).unwrap();
+                continue;
+            }
+            let content = std::fs::read(&path).unwrap();
+            let hash = blake3::hash(&content).as_bytes().to_vec();
+            if file.server_hash.as_deref() == Some(hash.as_slice()) {
+                self.db.set_synced("root-1", &file.path, &hash).unwrap();
+                continue;
+            }
+            let outcome = {
+                let mut s = self.server.lock().unwrap();
+                s.calls.push(format!("PUT {} {} If-Match {}", file.path, String::from_utf8_lossy(&content), file.server_version));
+                s.upload(&file.path, &content, file.server_version)
+            };
+            match outcome {
+                Ok(version) => {
+                    if should_persist_upload_result(&self.db, "root-1", &file.path) {
+                        self.db.set_synced_with_version("root-1", &file.path, &hash, version).unwrap();
+                        let identity = self.fs.identity(&path).unwrap();
+                        let online = self.fs.is_dehydrated(&path);
+                        self.fs.placeholder(&path, &file.path, online);
+                        self.db.set_file_identity("root-1", &file.path, &identity).unwrap();
+                    }
+                }
+                Err((version, server_hash)) if server_hash == hex::encode(&hash) => {
+                    self.db.set_synced_with_version("root-1", &file.path, &hash, version).unwrap();
+                }
+                Err((version, _)) => self.log.push(format!("CONFLICT uploading {} (server at {version})", file.path)),
+            }
+        }
+    }
+
+    /// `process_downloads`, without the download of live entries.
+    async fn pull(&mut self) {
+        if moves::has_remote_work(&self.db, "root-1") {
+            return;
+        }
+        self.log.push("pull".into());
+        let page_size = 1 + self.rng.below(4);
+        let mut taken = Taken::default();
+        loop {
+            let (changes, events): (Vec<ServerFileEntry>, Vec<PrefixMoveEvent>) = {
+                let s = self.server.lock().unwrap();
+                let mut seqs: Vec<i64> = s.rows.iter().map(|r| r.seq).chain(s.events.iter().map(|e| e.2))
+                    .filter(|seq| *seq > self.cursor).collect();
+                seqs.sort_unstable();
+                seqs.truncate(page_size);
+                let Some(&last) = seqs.last() else { break };
+                let within = |seq: i64| seq > self.cursor && seq <= last;
+                let mut rows: Vec<&Row> = s.rows.iter().filter(|r| within(r.seq)).collect();
+                rows.sort_by_key(|r| r.seq);
+                let changes = rows.iter().map(|r| ServerFileEntry {
+                    id: r.id.clone(), path: r.path.clone(), size: r.content.len() as i64, mtime: String::new(),
+                    content_hash: Some(hex_hash(&r.content)), is_deleted: r.deleted, updated_at: String::new(),
+                    server_version: Some(r.version), is_dir: r.is_dir, seq: r.seq,
+                }).collect();
+                let events = s.events.iter().filter(|e| within(e.2))
+                    .map(|e| PrefixMoveEvent { old_prefix: e.0.clone(), new_prefix: e.1.clone(), seq: e.2 })
+                    .collect();
+                self.cursor = last;
+                (changes, events)
+            };
+            let plan = merge_prefix_moves(
+                detect_renames(&self.db.list_server_file_ids("root-1").unwrap(), &changes), &events);
+            let matcher = IgnoreMatcher::from_patterns("");
+            for (old, new) in &plan.renames {
+                let prefix = events.iter().any(|m| m.old_prefix == *old && m.new_prefix == *new);
+                mirror_server_rename(&self.db, &*self.fs, &self.root, &matcher, (old, new), prefix, true, |_| {});
+            }
+            taken.note(&self.db, "root-1", &changes, &events).unwrap();
+            for entry in &changes {
+                if settled_by_rename(&self.db, "root-1", &plan, entry) {
+                    continue;
+                }
+                if entry.is_deleted {
+                    apply_tombstone(&self.db, "root-1", entry, Some(&taken)).unwrap();
+                } else if !entry.is_dir {
+                    self.apply_live(entry);
+                } else {
+                    self.db.set_server_file_id("root-1", &entry.path, &entry.id).unwrap();
+                }
+            }
+        }
+        settle_incoming_deletes(&self.db, &self.api, &self.removes, &self.root).await.unwrap();
+    }
+
+    /// `apply_server_change` for a file, up to where it would transfer bytes:
+    /// with nobody else writing, a conflict or a download over a local file is
+    /// a fault.
+    fn apply_live(&mut self, entry: &ServerFileEntry) {
+        if moves::is_parked(&entry.path) {
+            return;
+        }
+        self.db.unstage_incoming_delete("root-1", &entry.path, false).unwrap();
+        let path = self.abs(&entry.path);
+        if path.is_file() && !may_apply_over(&self.db, &*self.fs, &self.root, &path, &entry.path).unwrap() {
+            return;
+        }
+        let row = self.db.get_file("root-1", &entry.path).unwrap();
+        if row.as_ref().is_some_and(|r| r.sync_status == SyncStatus::Conflict) {
+            return;
+        }
+        self.db.set_server_file_id("root-1", &entry.path, &entry.id).unwrap();
+        if take_unchanged_content(&self.db, &*self.fs, "root-1", entry, &path).unwrap() || !path.is_file() {
+            return;
+        }
+        let local = (!self.fs.is_dehydrated(&path)).then(|| hex_hash(&std::fs::read(&path).unwrap()));
+        if local == entry.content_hash {
+            if let Some(version) = entry.server_version {
+                self.db.set_server_version("root-1", &entry.path, version).unwrap();
+            }
+        } else if local.is_some() {
+            self.faults.push(format!("pull would treat {} as changed on the server", entry.path));
+        }
+    }
+
+    fn disk(&self) -> BTreeMap<String, Vec<u8>> {
+        walkdir::WalkDir::new(&self.base)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .map(|e| {
+                let rel = e.path().strip_prefix(&self.base).unwrap().to_string_lossy().replace('\\', "/");
+                (format!("/{rel}"), std::fs::read(e.path()).unwrap())
+            })
+            .collect()
+    }
+
+    /// Every content the user has is still on disk, and every online-only file
+    /// can be fetched. Takes over the paths the client chose.
+    fn check_kept(&mut self) -> Result<(), Failure> {
+        let disk = self.disk();
+        for (rel, content) in &self.intended {
+            if !disk.values().any(|c| c == content) {
+                return Err(format!("content {} of {rel} is gone from disk", String::from_utf8_lossy(content)));
+            }
+        }
+        let s = self.server.lock().unwrap();
+        for (rel, content) in &disk {
+            if self.fs.is_dehydrated(&self.abs(rel)) && !s.rows.iter().any(|r| !r.deleted && r.content == *content) {
+                return Err(format!("content {} of online-only {rel} is gone", String::from_utf8_lossy(content)));
+            }
+        }
+        drop(s);
+        self.intended = disk;
+        Ok(())
+    }
+
+    fn check_step(&mut self) -> Result<(), Failure> {
+        if self.loose {
+            return self.check_kept();
+        }
+        if let Some(fault) = self.faults.first() {
+            return Err(fault.clone());
+        }
+        self.check_nothing_lost()
+    }
+
+    /// Holds after every step: nothing the user still has is only in a place
+    /// that is gone.
+    fn check_nothing_lost(&self) -> Result<(), Failure> {
+        let disk = self.disk();
+        let s = self.server.lock().unwrap();
+        for (rel, content) in &self.intended {
+            if disk.get(rel) != Some(content) {
+                return Err(format!("{rel} on disk is {:?}", disk.get(rel).map(|c| String::from_utf8_lossy(c))));
+            }
+            if self.fs.is_dehydrated(&self.abs(rel)) && !s.rows.iter().any(|r| !r.deleted && r.content == *content) {
+                return Err(format!("content {} of online-only {rel} is gone", String::from_utf8_lossy(content)));
+            }
+        }
+        Ok(())
+    }
+
+    fn state(&self) -> (Vec<(String, SyncStatus, i64)>, i64, usize) {
+        let mut rows: Vec<_> = self.db.list_all_files("root-1").unwrap()
+            .into_iter().map(|r| (r.path, r.sync_status, r.server_version)).collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        (rows, self.server.lock().unwrap().seq, self.db.list_moves("root-1").unwrap().len())
+    }
+
+    fn check_end(&mut self) -> Result<(), Failure> {
+        self.check_step()?;
+        let text = |m: &BTreeMap<String, Vec<u8>>| {
+            m.iter().map(|(k, v)| format!("{k}={}", String::from_utf8_lossy(v))).collect::<Vec<_>>().join(" ")
+        };
+        let disk = self.disk();
+        if !self.loose && disk != self.intended {
+            return Err(format!("disk has {} / user made {}", text(&disk), text(&self.intended)));
+        }
+        let server: BTreeMap<String, Vec<u8>> = self.server.lock().unwrap().rows.iter()
+            .filter(|r| !r.deleted && !r.is_dir)
+            .map(|r| (r.path.clone(), r.content.clone()))
+            .collect();
+        if self.loose {
+            if let Some((rel, _)) = self.intended.iter().find(|(_, c)| !server.values().any(|s| s == *c)) {
+                return Err(format!("{rel} never reached the server: {}", text(&server)));
+            }
+        } else if server != self.intended {
+            return Err(format!("server has {} / user made {}", text(&server), text(&self.intended)));
+        }
+        for (rel, content) in &self.intended {
+            if self.fs.is_dehydrated(&self.abs(rel)) && self.resolve_online(rel)? != *content {
+                return Err(format!("online-only {rel} would open with another file's content"));
+            }
+        }
+        let (rows, _, moves) = self.state();
+        let open: Vec<_> = rows.iter()
+            .filter(|r| r.1 != SyncStatus::Synced || !self.abs(&r.0).exists())
+            .collect();
+        if !open.is_empty() || moves > 0 {
+            return Err(format!("rows left open {open:?}, {moves} journal entries"));
+        }
+        Ok(())
+    }
+
+    async fn run(&mut self, ops: Ops) -> Result<(), Failure> {
+        let mut user = 1 + self.rng.below(5);
+        for _ in 0..40 {
+            match self.rng.below(12) {
+                0..=2 if user > 0 => {
+                    user -= 1;
+                    self.user_op(ops);
+                }
+                3..=5 => self.deliver(),
+                6 => self.resolve().await,
+                7 => self.upload().await,
+                8 => self.pull().await,
+                9 if self.rng.chance(40) => self.walk(),
+                10 if self.rng.chance(20) && !self.events.is_empty() => {
+                    self.log.push("events lost".into());
+                    self.events.clear();
+                }
+                _ => {}
+            }
+            self.check_step()?;
+        }
+        while user > 0 {
+            user -= 1;
+            self.user_op(ops);
+        }
+        while !self.events.is_empty() {
+            self.deliver();
+            self.check_step()?;
+        }
+        self.log.push("settle".into());
+        let mut before = self.state();
+        for round in 0..14 {
+            self.walk();
+            self.resolve().await;
+            self.check_step()?;
+            self.upload().await;
+            self.check_step()?;
+            self.pull().await;
+            self.check_step()?;
+            let now = self.state();
+            if round > 1 && now == before && self.check_end().is_ok() {
+                return Ok(());
+            }
+            before = now;
+        }
+        self.check_end()?;
+        Err("never quiet".into())
+    }
+}
+
+fn scenario(seed: u64, db: &Arc<LocalDb>, api: &AuthedApi, server: &Shared, runtime: &tokio::runtime::Runtime, ops: Ops) -> Result<(), Failure> {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut case = Case::new(seed, db.clone(), api.clone(), server.clone(), ops);
+        let outcome = runtime.block_on(case.run(ops));
+        outcome.map_err(|why| {
+            let calls = server.lock().unwrap().calls.join("\n  ");
+            format!("{why}\n  {}\n server:\n  {calls}", case.log.join("\n  "))
+        })
+    }));
+    result.unwrap_or_else(|_| Err("panicked".into()))
+}
+
+/// Runs `seeds` on a few threads; the first failures with their scenarios.
+fn run_seeds(seeds: std::ops::Range<u64>, ops: Ops) -> (usize, Vec<(u64, Failure)>) {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()) as u64;
+    let failures = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for t in 0..threads {
+            let (seeds, failures) = (seeds.clone(), &failures);
+            scope.spawn(move || {
+                let server = Shared::default();
+                let (api, _api_db) = crate::api::authed_for(serve(server.clone()), "token");
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                let db = Arc::new(LocalDb::open(":memory:").unwrap());
+                for seed in seeds.filter(|s| s % threads == t) {
+                    if let Err(why) = scenario(seed, &db, &api, &server, &runtime, ops) {
+                        failures.lock().unwrap().push((seed, why));
+                    }
+                }
+            });
+        }
+    });
+    let mut failures = failures.into_inner().unwrap();
+    // The shortest scenario reads best.
+    failures.sort_by_key(|f| f.1.lines().count());
+    (failures.len(), failures)
+}
+
+/// Seeds that once lost a file, far beyond the range run every time.
+const ONCE_LOST: [u64; 4] = [42575, 65948, 154901, 163770];
+
+#[test]
+fn scenarios_that_once_lost_a_file() {
+    for seed in ONCE_LOST {
+        let (_, failures) = run_seeds(seed..seed + 1, Ops::default());
+        assert!(failures.is_empty(), "seed {seed}: {}", failures[0].1);
+    }
+}
+
+#[test]
+fn random_scenarios_end_as_the_user_left_them() {
+    let ops = Ops { folder_rename: std::env::var_os("SIM_FOLDERS").is_some() };
+    let seeds = match (std::env::var("SIM_SEED"), std::env::var("SIM_SEEDS")) {
+        (Ok(one), _) => {
+            let one: u64 = one.parse().unwrap();
+            one..one + 1
+        }
+        (_, Ok(n)) => 0..n.parse().unwrap(),
+        _ => 0..2000,
+    };
+    let (count, failures) = run_seeds(seeds, ops);
+    let show: Vec<String> = failures.iter().take(std::env::var("SIM_SHOW").ok().and_then(|n| n.parse().ok()).unwrap_or(3)).map(|(seed, why)| format!("seed {seed}: {why}")).collect();
+    let kinds: Vec<&str> = failures.iter().take(40).map(|(_, why)| why.lines().next().unwrap_or("")).collect();
+    assert!(count == 0, "{count} scenario(s) failed\n{}\n\n{}", kinds.join("\n"), show.join("\n\n"));
+}
