@@ -255,6 +255,17 @@ const MIGRATIONS: &[Migration] = &[
                 ON local_files(sync_root_id, file_identity) WHERE file_identity IS NOT NULL;
         ",
     },
+    Migration {
+        version: 21,
+        description: "what a journaled delete removes, to look for that file again before it is sent (ADR-0100)",
+        sql: "
+            ALTER TABLE local_moves ADD COLUMN file_identity BLOB;
+            ALTER TABLE local_moves ADD COLUMN server_hash BLOB;
+            ALTER TABLE local_moves ADD COLUMN server_file_id TEXT;
+            ALTER TABLE local_moves ADD COLUMN size INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE local_moves ADD COLUMN mtime INTEGER NOT NULL DEFAULT 0;
+        ",
+    },
 ];
 
 /// Inspect an existing database that predates the migration system and return

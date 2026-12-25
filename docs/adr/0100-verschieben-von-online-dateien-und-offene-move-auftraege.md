@@ -108,6 +108,25 @@ solange die Datei unter einem anderen Namen im selben Sync Root liegt.
   vergleichen ist: Zeilen ohne Identität, Ordner und die eigenen
   Umbenennungen des Journals (Parken beim Tausch, Ausweichname „(2)“,
   zurückgenommener Move).
+- **Keine veraltete Auskunft.** Die Suche nach der Identität wird geglaubt, wenn
+  am genannten Ort auch diese Datei liegt; sonst wird neu gesucht (dreimal, dann
+  „nicht feststellbar“). Ohne das ging im Zufallstest Inhalt verloren, auch durch
+  Uploads über die Zeile einer Online-Datei.
+- **Netz vor jedem DELETE einer Datei**, unabhängig von der Buchführung: Liegt die
+  Datei der Zeile, die gehen soll, nur online noch im Sync-Ordner (nicht
+  Papierkorb, nicht außerhalb), geht kein DELETE hinaus, mit einer Warnzeile im
+  Log. Ausgenommen ist, wenn der Server denselben Inhalt für die Zeile am
+  Fundort ohnehin hat. Ein Journal-Löschauftrag merkt sich dafür Identität, Hash,
+  Server-Id, Größe und mtime des Verdrängten (Migration 21). Wird er
+  unterdrückt, bekommt die Datei ihre Zeile zurück: am bisherigen Serverpfad,
+  oder, wenn der inzwischen einer anderen Zeile gehört, unter einem freien Namen,
+  wohin der Auftrag als Move umgeschrieben wird; von dort folgt sie ihrer Datei
+  wie jede andere. Beansprucht die Zeile am Fundort dieselbe Datei, lässt sie
+  los, und der Pull holt ihren Serverstand erneut. Ohne Identität (ältere Zeilen
+  und Aufträge) wird gesendet wie bisher. Ist die Suche nicht feststellbar,
+  wartet der Journal-Auftrag und wird nach fünf Versuchen ohne DELETE verworfen
+  (der Pull holt die Datei zurück); beim Löschen einer Zeile gilt das Urteil wie
+  bisher.
 - **Jeder Eintrag prüft noch einmal, unter derselben Sperre.** Auch innerhalb einer
   Seite kann ein Move dazukommen. Vor jedem Eintrag und jeder Umbenennung bricht
   der Client ab, wenn inzwischen ein Auftrag offen ist, und lässt den Cursor
@@ -251,10 +270,9 @@ richtig, mit ihr 2 Fehlschläge (offene Zeilen, kein Inhalt verloren).
 
 Bekannte Lücken:
 
-- **Veraltete Antwort der Suche nach der Identität** (`SIM_STALE=1`, die Datei
-  wurde zwischen Suche und Verwendung weiterbewegt): Im Modell geht dann in
-  einzelnen Szenarien der Inhalt einer Online-Datei verloren (STALE). Die Sperre
-  schützt nicht vor dem Benutzer.
+- **Weiterbewegt nach der Prüfung:** Eine Antwort der Suche nach der Identität
+  gilt nur, wenn die Datei beim Nachlesen dort liegt. Was der Benutzer zwischen
+  diesem Nachlesen und der Verwendung bewegt, sieht niemand.
 - **Ordner-Umbenennungen**, gemischt mit Dateioperationen (38 der 100.000
   Szenarien): 36 behalten eine offene Zeile, 2 lassen eine Datei nicht öffnen.
   Nicht einzeln untersucht.

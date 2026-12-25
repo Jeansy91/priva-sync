@@ -27,7 +27,7 @@ use crate::api::{AuthedApi, FileStatEntry, MoveOutcome};
 use crate::db::{LocalDb, LocalFile, MoveOp, SyncRootEntry, SyncStatus};
 
 use super::ignore::IgnoreMatcher;
-use super::local_fs::{LocalFs, Location};
+use super::local_fs::{find, LocalFs, Location};
 use super::paths::{relative_path, resolve_row_path, row_key};
 
 /// What became of the file of a row that is missing from its path.
@@ -130,7 +130,7 @@ pub(super) fn verdict(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row:
     let abs = row_abs(db, root, &row.path)?;
     let occupied = abs.try_exists()?;
     let location = match row.file_identity.as_deref() {
-        Some(id) => fs.locate(base, id),
+        Some(id) => find(fs, base, id),
         None => Location::Unverifiable,
     };
     let children = if row.is_dir { db.list_rows_under(&root.id, &row.path)? } else { Vec::new() };
@@ -220,7 +220,7 @@ pub(super) fn verdict(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row:
             unknown |= server_known(child);
             continue;
         };
-        match fs.locate(base, id) {
+        match find(fs, base, id) {
             Location::At(found) => match relative_path(base, &found) {
                 Ok(_) if in_recycle_bin(&found) => {}
                 Ok(_) => {
@@ -299,7 +299,7 @@ fn stands_for(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, from: &str, 
         return Ok(true);
     }
     let base = Path::new(&root.local_path);
-    Ok(!matches!(fs.locate(base, &own), Location::At(found)
+    Ok(!matches!(find(fs, base, &own), Location::At(found)
         if relative_path(base, &found).is_ok() && !in_recycle_bin(&found)))
 }
 
@@ -454,7 +454,7 @@ pub(super) fn adopt(
             let old_id = fs.identity(&old).ok();
             // The same entry under both names: on Windows a change of case.
             let renamed = old_id == identity
-                && matches!(&identity, Some(id) if fs.locate(Path::new(&root.local_path), id) == Location::At(path.to_path_buf()));
+                && matches!(&identity, Some(id) if find(fs, Path::new(&root.local_path), id) == Location::At(path.to_path_buf()));
             // A different file there: only an online-only file is certainly
             // the original, anything else may be a copy or an editor's save.
             let replaced = old_id != identity
@@ -585,7 +585,7 @@ pub(super) fn settle_occupant(
         Some(own) if own == current => true,
         Some(own) => {
             let base = Path::new(&root.local_path);
-            match fs.locate(base, own) {
+            match find(fs, base, own) {
                 Location::Gone => true,
                 Location::Unverifiable => false,
                 Location::At(found) if relative_path(base, &found).is_err() || in_recycle_bin(&found) => {
@@ -687,7 +687,7 @@ pub(super) fn moved_on(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, pat
     }
     let base = Path::new(&root.local_path);
     Ok(db.get_file(&root.id, rel)?.and_then(|r| r.file_identity).is_some_and(|own| {
-        matches!(fs.locate(base, &own), Location::At(found)
+        matches!(find(fs, base, &own), Location::At(found)
             if relative_path(base, &found).is_ok() && !in_recycle_bin(&found))
     }))
 }
@@ -815,7 +815,7 @@ pub(super) fn repoint_synced(db: &LocalDb, fs: &dyn LocalFs, path: &Path) {
 fn lives_elsewhere(fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFile, path: &Path) -> bool {
     row.file_identity.as_deref().is_some_and(|own| {
         fs.identity(path).is_ok_and(|current| current != own)
-            && matches!(fs.locate(Path::new(&root.local_path), own), Location::At(found) if found != path)
+            && matches!(find(fs, Path::new(&root.local_path), own), Location::At(found) if found != path)
     })
 }
 
@@ -858,7 +858,7 @@ pub(super) fn move_row(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row
     };
     let abs = row_abs(db, root, to)?;
     let base = Path::new(&root.local_path);
-    let location = occupant.file_identity.as_deref().map_or(Location::Unverifiable, |id| fs.locate(base, id));
+    let location = occupant.file_identity.as_deref().map_or(Location::Unverifiable, |id| find(fs, base, id));
     match location {
         // Two files swapped names: park the occupant, it moves on next.
         Location::At(found) if found != abs && relative_path(base, &found).is_ok() => {
@@ -1145,13 +1145,154 @@ pub(super) fn may_delete(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, r
     if !fs.can_locate() {
         return true;
     }
+    let _gate = db.gate();
     // Moved away in the meantime: there is nothing at this path to delete.
     let Ok(Some(current)) = db.get_file(&root.id, &row.path) else { return false };
-    match verdict(db, fs, root, &current) {
+    let judged = match verdict(db, fs, root, &current) {
         Ok(Verdict::Gone) => true,
         Ok(Verdict::Moved(to)) => content_arrived(db, fs, root, &current, &to).unwrap_or(false),
         _ => false,
+    };
+    judged && !holds_online_file(db, fs, root, &current).unwrap_or_else(|e| {
+        warn!("cannot check '{}' before its deletion: {e:#}", current.path);
+        true
+    })
+}
+
+// ─── The safety net before a DELETE ──────────────────────────────────────────
+//
+// Whatever the rows say: a file that exists on the server only and is still in
+// the sync folder is not deleted there. It is looked for by the identity of the
+// row that is to go, so no wrong bookkeeping can talk the client into it.
+
+enum Online {
+    /// Online-only, in the sync folder, under this server path.
+    At(String),
+    /// Deleted, outside, in the recycle bin, or with its content on disk.
+    No,
+    Unknown,
+}
+
+fn online_file(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, identity: &[u8]) -> Result<Online> {
+    let base = Path::new(&root.local_path);
+    let found = match find(fs, base, identity) {
+        Location::At(found) => found,
+        Location::Gone => return Ok(Online::No),
+        Location::Unverifiable => return Ok(Online::Unknown),
+    };
+    if relative_path(base, &found).is_err() || in_recycle_bin(&found) || !fs.is_dehydrated(&found) {
+        return Ok(Online::No);
     }
+    Ok(Online::At(row_key(db, &root.id, base, &found)?))
+}
+
+/// Whether the server has the content `sent` for the row at `at` as well, so
+/// that removing it from `path` removes nothing.
+fn held_elsewhere(db: &LocalDb, root_id: &str, path: &str, at: &str, sent: Option<&[u8]>) -> Result<bool> {
+    Ok(at != path
+        && sent.is_some()
+        && db.get_file(root_id, at)?
+            .is_some_and(|r| r.sync_status == SyncStatus::Synced && r.server_hash.as_deref() == sent))
+}
+
+/// The row at `at` claims the very file that belongs to another one, which is
+/// to get it back: it lets go. The server keeps what it has for it, and the
+/// pull brings that back.
+fn release_claim(db: &LocalDb, root_id: &str, at: &str, identity: &[u8]) -> Result<()> {
+    if db.get_file(root_id, at)?.is_some_and(|r| r.file_identity.as_deref() == Some(identity)) {
+        let owed: Vec<MoveOp> = db.list_moves(root_id)?.into_iter().filter(|o| !o.remote_done).collect();
+        db.record_failed_server_change(root_id, &unfollow(&owed, at), "two local rows meant one file", 0)?;
+        db.delete_file_record(root_id, at)?;
+    }
+    Ok(())
+}
+
+fn warn_spared(path: &str, at: &str) {
+    warn!("not deleting '{path}' on the server: its online-only file is still here, as '{at}'");
+}
+
+/// Whether deleting `row` (a folder: anything in it) would take the content of
+/// an online-only file that is still in the sync folder.
+fn holds_online_file(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFile) -> Result<bool> {
+    let mut rows = if row.is_dir { db.list_rows_under(&root.id, &row.path)? } else { Vec::new() };
+    rows.push(row.clone());
+    let mut held = false;
+    for row in rows.iter().filter(|r| !r.is_dir && server_known(r)) {
+        let Some(identity) = row.file_identity.as_deref() else { continue };
+        let Online::At(at) = online_file(db, fs, root, identity)? else { continue };
+        if held_elsewhere(db, &root.id, &row.path, &at, row.server_hash.as_deref())? {
+            continue;
+        }
+        warn_spared(&row.path, &at);
+        if at != row.path {
+            release_claim(db, &root.id, &at, identity)?;
+        }
+        held = true;
+    }
+    Ok(held)
+}
+
+/// A name beside `path` that nothing here uses.
+fn unused_name(db: &LocalDb, root: &SyncRootEntry, path: &str) -> Result<String> {
+    let (dir, name) = parent_and_name(path);
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    let ops = db.list_moves(&root.id)?;
+    for n in 2..1000 {
+        let free = format!("{dir}/{stem} ({n}){ext}");
+        if db.get_file(&root.id, &free)?.is_none()
+            && !row_abs(db, root, &free)?.try_exists()?
+            && !ops.iter().any(|o| under(&o.from_path, &free) || under(&o.to_path, &free))
+        {
+            return Ok(free);
+        }
+    }
+    anyhow::bail!("no free name beside '{path}'")
+}
+
+/// What to do with the journaled delete `op` of a file.
+#[derive(PartialEq, Eq)]
+enum Delete {
+    Send,
+    /// Not sent; its file has a row again.
+    Spared,
+    Unknown,
+}
+
+/// The last check before a journaled DELETE. Its file, found again online-only,
+/// gets its row back with what the server has for it: at the path the server
+/// has it, or, when that row is another file's by now, under a free name the
+/// server moves it to first. From there it follows its file like any other.
+fn spare_replaced(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, op: &MoveOp) -> Result<Delete> {
+    let _gate = db.gate();
+    // Entries from before the identity was journaled are sent as they were.
+    let Some(file) = db.replaced_file(op.id)? else { return Ok(Delete::Send) };
+    if !fs.can_locate() {
+        return Ok(Delete::Send);
+    }
+    let at = match online_file(db, fs, root, &file.identity)? {
+        Online::At(at) => at,
+        Online::No => return Ok(Delete::Send),
+        Online::Unknown => return Ok(Delete::Unknown),
+    };
+    let path = op.from_path.as_str();
+    if held_elsewhere(db, &root.id, path, &at, file.server_hash.as_deref())? {
+        return Ok(Delete::Send);
+    }
+    warn_spared(path, &at);
+    release_claim(db, &root.id, &at, &file.identity)?;
+    let later = db.list_moves(&root.id)?.into_iter()
+        .any(|o| o.id > op.id && (under(&o.from_path, path) || under(&o.to_path, path)));
+    if !later && db.get_file(&root.id, path)?.is_none() {
+        let status = if at == path { SyncStatus::Synced } else { SyncStatus::Disappeared };
+        db.restore_replaced(&root.id, op, &file, path, status, false)?;
+    } else {
+        let free = unused_name(db, root, path)?;
+        db.restore_replaced(&root.id, op, &file, &free, SyncStatus::Disappeared, true)?;
+    }
+    Ok(Delete::Spared)
 }
 
 // ─── Carrying moves to the server ─────────────────────────────────────────────
@@ -1373,6 +1514,12 @@ const MAX_REFUSALS: u32 = 5;
 /// it has it.
 fn give_up(db: &LocalDb, root: &SyncRootEntry, op: &MoveOp, later: &[MoveOp]) -> Result<()> {
     let _gate = db.gate();
+    // A delete nobody could verify: the server keeps the file, and the pull
+    // brings it back.
+    if op.is_delete {
+        db.delete_move(op.id)?;
+        return db.record_failed_server_change(&root.id, &op.from_path, "a delete that could not be verified", 0);
+    }
     let owed: Vec<&MoveOp> = later.iter().filter(|o| !o.remote_done).collect();
     // The same file moves on later: let that move start where the server has it.
     let next = owed.iter().find(|o| o.from_path == op.to_path || (!o.is_delete && o.to_path == op.to_path));
@@ -1453,7 +1600,7 @@ pub(super) async fn execute_moves(
         let ops = db.list_moves(&root.id)?;
         let Some(i) = ops.iter().position(|o| !o.remote_done) else { break };
         let op = &ops[i];
-        if let Err(e) = execute_one(db, api, root, op, &ops[i + 1..]).await {
+        if let Err(e) = execute_one(db, api, fs, root, op, &ops[i + 1..]).await {
             // Offline and server errors are waited out. An entry the server
             // keeps refusing is given up, or it would hold the pull for ever.
             if e.is::<Refused>() && db.count_refusal(op.id) >= MAX_REFUSALS {
@@ -1569,13 +1716,24 @@ async fn server_folder_is_empty(api: &AuthedApi, root: &SyncRootEntry, dir: &str
 
 /// One journal entry. `Err` keeps it for the next cycle.
 async fn execute_one(
-    db: &Arc<LocalDb>, api: &AuthedApi, root: &SyncRootEntry, op: &MoveOp, later: &[MoveOp],
+    db: &Arc<LocalDb>, api: &AuthedApi, fs: &Arc<dyn LocalFs>, root: &SyncRootEntry, op: &MoveOp,
+    later: &[MoveOp],
 ) -> Result<()> {
     if op.is_delete {
         // The delete of a folder takes everything in it along.
         if op.is_dir && !server_folder_is_empty(api, root, &op.from_path).await? {
             info!("'{}' still holds files on the server, left as it is", op.from_path);
             return db.finish_move(op.id);
+        }
+        if !op.is_dir {
+            let (db_blk, fs, root_blk, entry) = (db.clone(), fs.clone(), root.clone(), op.clone());
+            match blocking(move || spare_replaced(&db_blk, &*fs, &root_blk, &entry)).await? {
+                Delete::Send => {}
+                Delete::Spared => return Ok(()),
+                Delete::Unknown => {
+                    return Err(Refused(format!("cannot tell whether '{}' is still here", op.from_path)).into());
+                }
+            }
         }
         // A refused delete keeps the server's newer file; the move that
         // follows then finds the destination occupied.

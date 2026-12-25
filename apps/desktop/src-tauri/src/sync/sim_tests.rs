@@ -8,9 +8,8 @@
 //! transfer of one upload or delete, and downloads of live feed entries (this
 //! user is the only writer, so there is nothing to fetch).
 //!
-//! Rename events come twice at times. With `SIM_STALE=1` a search by identity
-//! may also answer with a file's previous place, in the client step right after
-//! the move; not part of the standard run, which it fails (ADR-0100).
+//! Rename events come twice at times, and a search by identity may answer with a
+//! file's previous place, once, in the client step right after the move.
 //!
 //! While a page of the feed is applied, the user goes on working and watcher
 //! events keep arriving.
@@ -346,8 +345,6 @@ struct Case {
     /// Draws for late events and outdated searches, apart from `rng` so that a
     /// seed's scenario stays what it is.
     late:     Rng,
-    /// `SIM_STALE=1`: a search by identity may answer with the previous place.
-    stale:    bool,
     log:      Vec<String>,
 }
 
@@ -396,7 +393,7 @@ impl Case {
             _area: area, base, bin, db, fs, root, server, api,
             removes: ServerRemoves::default(), intended: BTreeMap::new(), events: VecDeque::new(),
             faults: Vec::new(), loose: ops.folder_rename, cursor: 0, ops, users: 0, retry: Vec::new(), names: 0, rng, log: Vec::new(),
-            late: Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1), stale: std::env::var_os("SIM_STALE").is_some(),
+            late: Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1),
         };
         let mut paths = FILES.to_vec();
         for _ in 0..2 + case.rng.below(4) {
@@ -477,7 +474,7 @@ impl Case {
     fn rename(&mut self, from: &str, to: &str) {
         std::fs::create_dir_all(self.abs(to).parent().unwrap()).unwrap();
         std::fs::rename(self.abs(from), self.abs(to)).unwrap();
-        if self.stale && self.late.chance(15) {
+        if self.late.chance(15) {
             let identity = self.fs.identity(&self.abs(to)).unwrap();
             self.fs.stale.lock().unwrap().insert(identity, self.abs(from));
         }

@@ -35,6 +35,19 @@ pub(crate) trait LocalFs: Send + Sync {
     fn retarget_placeholder(&self, path: &Path, rel: &str, mark_in_sync: bool) -> anyhow::Result<()>;
 }
 
+/// [`LocalFs::locate`], believed only when the file really is where it says:
+/// it may have moved on since the search saw it. Asked again then, and
+/// unverifiable if it keeps moving.
+pub(crate) fn find(fs: &dyn LocalFs, root_dir: &Path, identity: &[u8]) -> Location {
+    for _ in 0..3 {
+        match fs.locate(root_dir, identity) {
+            Location::At(found) if fs.identity(&found).ok().as_deref() != Some(identity) => {}
+            answer => return answer,
+        }
+    }
+    Location::Unverifiable
+}
+
 /// The real filesystem.
 pub(crate) struct SystemFs;
 

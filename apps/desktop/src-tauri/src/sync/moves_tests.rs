@@ -2463,3 +2463,104 @@ async fn a_replaced_files_stored_path_claims_no_other_row() {
     let identity = |rel: &str| w.db.get_file("root-1", rel).unwrap().and_then(|r| r.file_identity);
     assert_eq!(identity("/a.bin"), None);
 }
+
+// ── the safety net before a DELETE ───────────────────────────────────────────
+
+/// What Windows is told to download for the file now at `rel`.
+fn opens(w: &World, rel: &str) -> Option<String> {
+    let path = w.abs(rel);
+    let identity = w.fs.identity(&path).unwrap();
+    let file_id = identity.get(8..16).map_or(0, |b| i64::from_le_bytes(b.try_into().unwrap()));
+    let blob = w.fs.placeholder_path(&path).unwrap_or_default();
+    moves::hydration_target(&w.db, "srv-1", &blob, &path.to_string_lossy(), file_id).map(|(p, _)| p)
+}
+
+/// The row is dropped as replaced although its online-only file is right there.
+fn replaced_wrongly(w: &World, rel: &str) {
+    assert!(w.db.record_replaced("root-1", rel, 3, true, || Ok(true)).unwrap());
+}
+
+#[tokio::test]
+async fn a_wrongly_recorded_replacement_of_an_online_file_is_not_sent() {
+    for outdated_answer in [false, true] {
+        let mut w = World::new().await;
+        w.online("/a.bin");
+        let own = identity_of(&w, "/a.bin").unwrap();
+        replaced_wrongly(&w, "/a.bin");
+        if outdated_answer {
+            w.fs.stale.lock().unwrap().insert(own.clone(), w.abs("/gone.bin"));
+        }
+        let delete = w.no_delete().await;
+
+        w.cycle().await;
+
+        delete.assert_async().await;
+        let row = w.db.get_file("root-1", "/a.bin").unwrap().unwrap();
+        assert_eq!((row.sync_status, row.server_version), (SyncStatus::Synced, 3));
+        assert_eq!(row.file_identity, Some(own));
+        assert!(w.db.list_moves("root-1").unwrap().is_empty());
+        assert_eq!(opens(&w, "/a.bin").as_deref(), Some("/a.bin"));
+    }
+}
+
+/// The same with the file renamed, and another one moved to its old name: the
+/// server's copy makes room first and then follows the file.
+#[tokio::test]
+async fn a_spared_file_gives_way_on_the_server_and_follows_its_file() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    w.online("/c.bin");
+    w.mv("/a.bin", "/b.bin");
+    w.mv("/c.bin", "/a.bin");
+    replaced_wrongly(&w, "/a.bin");
+    w.db.record_move("root-1", "/c.bin", "/a.bin", false, true).unwrap();
+    let delete = w.no_delete().await;
+    let aside = w.move_mock("/a.bin", "/a (2).bin", 200).await;
+    let other = w.move_mock("/c.bin", "/a.bin", 200).await;
+    let follow = w.move_mock("/a (2).bin", "/b.bin", 200).await;
+
+    for _ in 0..3 {
+        w.cycle().await;
+    }
+
+    delete.assert_async().await;
+    for mock in [aside, other, follow] {
+        mock.assert_async().await;
+    }
+    assert!(w.db.list_moves("root-1").unwrap().is_empty());
+    for rel in ["/a.bin", "/b.bin"] {
+        let row = w.db.get_file("root-1", rel).unwrap().unwrap();
+        assert_eq!(row.sync_status, SyncStatus::Synced, "{rel}");
+        assert_eq!(row.file_identity, Some(w.fs.identity(&w.abs(rel)).unwrap()), "{rel}");
+    }
+    assert_eq!(opens(&w, "/b.bin").as_deref(), Some("/b.bin"));
+    assert_eq!(opens(&w, "/a.bin").as_deref(), Some("/a.bin"));
+}
+
+/// Two rows mean the same online-only file and one goes as replaced: nothing is
+/// deleted, the file opens as the row that was to go, and what the server has
+/// for the other one is fetched again.
+#[tokio::test]
+async fn deleting_one_of_two_rows_meaning_one_file_is_not_sent() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    w.online("/b.bin");
+    let own = identity_of(&w, "/a.bin").unwrap();
+    std::fs::remove_file(w.abs("/b.bin")).unwrap();
+    w.mv("/a.bin", "/b.bin");
+    w.db.set_file_identity("root-1", "/b.bin", &own).unwrap();
+    replaced_wrongly(&w, "/a.bin");
+    let delete = w.no_delete().await;
+    let follow = w.move_mock("/a.bin", "/b.bin", 200).await;
+
+    for _ in 0..3 {
+        w.cycle().await;
+    }
+
+    delete.assert_async().await;
+    follow.assert_async().await;
+    assert_eq!(identity_of(&w, "/b.bin"), Some(own));
+    assert_eq!(opens(&w, "/b.bin").as_deref(), Some("/b.bin"));
+    let again = w.db.list_all_failed_server_changes().unwrap();
+    assert_eq!(again.len(), 1, "{again:?}");
+}

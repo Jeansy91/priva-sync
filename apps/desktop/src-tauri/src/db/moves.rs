@@ -26,6 +26,16 @@ pub struct MoveOp {
     pub remote_done: bool,
 }
 
+/// The file a journaled delete removes, as its row knew it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replaced {
+    pub identity:       Vec<u8>,
+    pub server_hash:    Option<Vec<u8>>,
+    pub server_file_id: Option<String>,
+    pub size:           i64,
+    pub mtime:          i64,
+}
+
 /// A lock the thread holding it may take again. Where one decision uses another
 /// (a walk settling a file moves a folder, which records each move), both hold
 /// it.
@@ -187,8 +197,11 @@ impl LocalDb {
         let tx = conn.transaction()?;
         if journal {
             tx.execute(
-                "INSERT INTO local_moves (sync_root_id, from_path, to_path, is_delete, is_dir, version)
-                 VALUES (?1, ?2, '', 1, 0, ?3)",
+                "INSERT INTO local_moves (sync_root_id, from_path, to_path, is_delete, is_dir, version,
+                                          file_identity, server_hash, server_file_id, size, mtime)
+                 SELECT ?1, ?2, '', 1, 0, ?3, f.file_identity, f.server_hash, f.server_file_id,
+                        COALESCE(f.size, 0), COALESCE(f.mtime, 0)
+                 FROM (SELECT 1) LEFT JOIN local_files f ON f.sync_root_id = ?1 AND f.path = ?2",
                 params![root_id, path, version],
             )?;
         }
@@ -198,6 +211,57 @@ impl LocalDb {
         )?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// What the delete `id` removes; `None` when its file has no identity.
+    pub fn replaced_file(&self, id: i64) -> Result<Option<Replaced>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT file_identity, server_hash, server_file_id, size, mtime FROM local_moves
+                 WHERE id = ?1 AND file_identity IS NOT NULL",
+                params![id],
+                |r| {
+                    Ok(Replaced {
+                        identity:       r.get(0)?,
+                        server_hash:    r.get(1)?,
+                        server_file_id: r.get(2)?,
+                        size:           r.get(3)?,
+                        mtime:          r.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Give the file of the delete `op` its row again, at `path`, and drop the
+    /// delete. With `move_there` the server still has to move the file from
+    /// where it has it to `path`, and the entry becomes that move.
+    pub fn restore_replaced(
+        &self, root_id: &str, op: &MoveOp, file: &Replaced, path: &str, status: SyncStatus, move_there: bool,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO local_files
+               (sync_root_id, path, size, mtime, content_hash, sync_status, server_hash,
+                server_version, file_identity, server_file_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4, COALESCE(?5, X''), ?6, ?5, ?7, ?8, ?9, unixepoch())",
+            params![
+                root_id, path, file.size, file.mtime, file.server_hash, status,
+                op.version, file.identity, file.server_file_id,
+            ],
+        )?;
+        if move_there {
+            tx.execute(
+                "UPDATE local_moves SET to_path = ?2, is_delete = 0 WHERE id = ?1",
+                params![op.id, path],
+            )?;
+        } else {
+            tx.execute("DELETE FROM local_moves WHERE id = ?1", params![op.id])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Owe the server the removal of a folder whose content was merged into
