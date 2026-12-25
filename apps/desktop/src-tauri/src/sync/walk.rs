@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 use anyhow::Result;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::cloud_files;
 use crate::db::{LocalDb, SyncRootEntry};
@@ -626,11 +626,31 @@ const IDENTITY_BATCH: usize = 500;
 impl WalkScope<'_> {
     /// Note the identity of the entry behind the row `rel` — unless it is the
     /// entry of some other row, whose identity belongs there.
+    /// A placeholder without the in-sync mark may have been written to with its
+    /// size and time kept: [`moves::mark_synced`] reads it and tells.
+    fn check_unmarked(&self, path: &Path, rel: &str) {
+        if self.fs.lost_in_sync(path) {
+            if let Err(e) = moves::mark_synced(self.db, self.fs, &self.root.id, path, rel) {
+                debug!("cannot check '{rel}': {e:#}");
+            }
+        }
+    }
+
     fn record_identity(&self, rel: &str, path: &Path) {
+        if let Ok(identity) = self.fs.identity(path) {
+            self.record_identity_of(rel, path, Some(&identity));
+        }
+    }
+
+    /// [`Self::record_identity`] for the file the row was just written from:
+    /// `identity` as read then.
+    fn record_identity_of(&self, rel: &str, path: &Path, identity: Option<&[u8]>) {
+        let Some(identity) = identity.map(<[u8]>::to_vec) else { return };
         if moves::holds_another_rows_file(self.db, self.fs, self.root, path, rel).unwrap_or(true) {
             return;
         }
-        if let Ok(identity) = self.fs.identity(path) {
+        // The check looked at the path again.
+        if moves::still_there(self.fs, path, &identity) {
             // The batch only fills gaps; a row whose file was replaced takes
             // the new identity at once.
             let has = self.db.get_file(&self.root.id, rel).ok().flatten().and_then(|r| r.file_identity);
@@ -879,10 +899,14 @@ fn reconcile_one_file_entry(
             && known.file_identity.is_some()
             && fs.identity(local_path).ok() == known.file_identity
         {
+            if !dehydrated {
+                scope.check_unmarked(local_path, &rel);
+            }
             return Ok(!dehydrated);
         }
     }
 
+    let seen = moves::look(fs, local_path);
     // Another file may have taken the row's path without anyone seeing it.
     if !moves::settle_occupant(db, fs, root, local_path, &rel)? {
         return Ok(true);
@@ -916,6 +940,12 @@ fn reconcile_one_file_entry(
         }
     }
 
+    // Another file by now than the one judged above: left to the next walk.
+    if moves::look(fs, local_path) != seen {
+        return Ok(true);
+    }
+    // Of the file as it is, not of the directory entry read before.
+    let Ok(meta) = local_path.metadata() else { return Ok(true) };
     let size  = meta.len() as i64;
     let mtime = meta.modified()
         .unwrap_or(UNIX_EPOCH)
@@ -931,8 +961,9 @@ fn reconcile_one_file_entry(
             && !moves::is_other_file(fs, &known, local_path)
         {
             if known.file_identity.is_none() {
-                scope.record_identity(&rel, local_path);
+                scope.record_identity_of(&rel, local_path, seen.as_ref().and_then(|s| s.identity()));
             }
+            scope.check_unmarked(local_path, &rel);
             return Ok(true);
         }
     }
@@ -951,19 +982,24 @@ fn reconcile_one_file_entry(
         }
     };
 
+    let _gate = db.gate();
+    // The hash, size and time are those of one file, or of none.
+    if moves::look(fs, local_path) != seen {
+        return Ok(true);
+    }
     if let Ok(Some(known)) = db.get_file(&root.id, &rel) {
         if known.server_hash.as_deref() == Some(hash.as_slice()) {
             let _ = db.upsert_file(
                 &root.id, &rel, size, mtime, &hash, SyncStatus::Synced,
                 known.server_hash.as_deref(),
             );
-            scope.record_identity(&rel, local_path);
+            scope.record_identity_of(&rel, local_path, seen.as_ref().and_then(|s| s.identity()));
             return Ok(true);
         }
     }
 
     db.upsert_file(&root.id, &rel, size, mtime, &hash, SyncStatus::Pending, None)?;
-    scope.record_identity(&rel, local_path);
+    scope.record_identity_of(&rel, local_path, seen.as_ref().and_then(|s| s.identity()));
     Ok(true)
 }
 

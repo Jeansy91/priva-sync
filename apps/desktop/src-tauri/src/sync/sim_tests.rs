@@ -379,6 +379,8 @@ struct Case {
     /// Draws for late events and outdated searches, apart from `rng` so that a
     /// seed's scenario stays what it is.
     late:     Rng,
+    /// Draws for edits that keep a file's size and time, apart as well.
+    keep:     Rng,
     /// Draws for users acting within a step of the client.
     race:     Rng,
     /// The file and its target of the race that is armed.
@@ -439,7 +441,7 @@ impl Case {
             _area: area, base, bin, db, fs, root, server, api,
             removes: Default::default(), intended: BTreeMap::new(), events: VecDeque::new(),
             faults: Vec::new(), loose: ops.folder_rename || ops.in_flight, cursor: 0, ops, users: 0, retry: Vec::new(), names: 0, rng, log: Vec::new(),
-            late: Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1),
+            late: Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1), keep: Rng(seed.wrapping_mul(0x9FB2_1C65_1E98_DF25) | 1),
             race: Rng(seed.wrapping_mul(0x8CB9_2BA7_2F3D_8DD7) | 1), racing: None, raced: Vec::new(), legacy: Vec::new(), struck: false,
             requests: Some(requests), flight: Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407) | 1),
         };
@@ -496,6 +498,7 @@ impl Case {
         }
         let blob = if stale { format!("{rel}.save-1234.part") } else { rel.to_string() };
         self.fs.placeholder(&path, &blob, online);
+        self.fs.note_marked(&crate::identity::read(&path).unwrap(), &path);
         self.intended.insert(rel.to_string(), content.to_vec());
         if legacy || stale {
             self.log.push(format!("  (legacy row {legacy}, stored temporary name {stale})"));
@@ -601,7 +604,7 @@ impl Case {
             }
             5 => {
                 let Some(a) = self.rng.pick(&files) else { return };
-                let content = self.content();
+                let mut content = self.content();
                 let identity = self.fs.identity(&self.abs(&a)).unwrap();
                 // Opening it hydrates it; the end of the run checks what it gets.
                 if self.fs.dehydrated.lock().unwrap().contains(&identity) {
@@ -610,7 +613,14 @@ impl Case {
                     }
                     self.fs.dehydrated.lock().unwrap().remove(&identity);
                 }
-                if self.rng.chance(30) {
+                // A program that keeps the file's size and time (the time of
+                // every file here is the same).
+                let safe_save = self.rng.chance(30);
+                if !safe_save && self.keep.chance(25) {
+                    let size = self.intended.get(&a).map_or(content.len(), Vec::len);
+                    content.resize(size, b'.');
+                    self.log.push(format!("user: edit keeping size and time {a} {}", String::from_utf8_lossy(&content)));
+                } else if safe_save {
                     self.log.push(format!("user: safe-save {a} {}", String::from_utf8_lossy(&content)));
                     self.discard(&a);
                 } else {
@@ -865,6 +875,10 @@ impl Case {
         let held = moves::held_paths(&self.db, "root-1").unwrap();
         batch.retain(|f| !moves::is_held(&held, &f.path));
         for file in batch {
+            // As `upload_one` does it.
+            if !file.is_dir && file.sync_status != SyncStatus::PendingDelete && moves::now_held(&self.db, "root-1", &file.path) {
+                continue;
+            }
             let path = self.abs(&file.path);
             if file.sync_status == SyncStatus::PendingDelete || !path.exists() {
                 if !moves::may_delete(&self.db, &*self.fs, &self.root, &file) {
@@ -933,11 +947,13 @@ impl Case {
                     let now = moves::record_upload(&self.db, "root-1", &file.path, &sent, &hash, version).unwrap();
                     // A placeholder keeps the path it stores; only a plain
                     // file becomes one with this path.
-                    if let Some(path) = now.and_then(|now| at(self, &now.path)) {
+                    if let Some((now, path)) = now.and_then(|now| at(self, &now.path).map(|p| (now, p))) {
                         if self.fs.placeholder_path(&path).is_none() {
                             let online = self.fs.is_dehydrated(&path);
                             self.fs.placeholder(&path, &file.path, online);
                         }
+                        // As `upload_one` does it.
+                        moves::mark_synced(&self.db, &*self.fs, "root-1", &path, &now.path).unwrap();
                     }
                 }
                 Err((version, server_hash)) => {

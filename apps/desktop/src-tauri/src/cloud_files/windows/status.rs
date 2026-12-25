@@ -7,7 +7,9 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::CloudFilters::{
+    CfGetPlaceholderInfo, CF_PLACEHOLDER_BASIC_INFO, CF_PLACEHOLDER_INFO_BASIC,
     CfGetPlaceholderStateFromAttributeTag, CfSetInSyncState, CfSetPinState,
     CF_PLACEHOLDER_STATE_INVALID, CF_PLACEHOLDER_STATE_IN_SYNC, CF_PLACEHOLDER_STATE_PLACEHOLDER,
     CF_IN_SYNC_STATE_IN_SYNC, CF_IN_SYNC_STATE_NOT_IN_SYNC,
@@ -15,8 +17,9 @@ use windows::Win32::Storage::CloudFilters::{
     CF_SET_IN_SYNC_FLAG_NONE, CF_SET_PIN_FLAG_NONE,
 };
 use windows::Win32::Storage::FileSystem::{
-    FindClose, FindFirstFileW, GetFileAttributesW, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-    WIN32_FIND_DATAW,
+    CreateFileW, FindClose, FindFirstFileW, GetFileAttributesW, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING, WIN32_FIND_DATAW,
 };
 
 use super::{to_hstring, with_handle};
@@ -71,6 +74,51 @@ pub fn is_in_sync(path: &Path) -> bool {
     let state = unsafe { CfGetPlaceholderStateFromAttributeTag(data.dwFileAttributes, data.dwReserved0) };
     let wanted = CF_PLACEHOLDER_STATE_PLACEHOLDER.0 | CF_PLACEHOLDER_STATE_IN_SYNC.0;
     state != CF_PLACEHOLDER_STATE_INVALID && state.0 & wanted == wanted
+}
+
+/// Whether the placeholder behind `handle` is marked in sync; `None` when the
+/// entry is no placeholder or cannot be asked. Windows takes the mark away when
+/// a file is written to or renamed.
+pub(super) fn in_sync_of(handle: HANDLE) -> Option<bool> {
+    // The fixed part is followed by the stored identity, at most 4 KiB.
+    let mut buffer = [0u64; (std::mem::size_of::<CF_PLACEHOLDER_BASIC_INFO>() + 4096) / 8 + 1];
+    unsafe {
+        CfGetPlaceholderInfo(
+            handle,
+            CF_PLACEHOLDER_INFO_BASIC,
+            buffer.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buffer) as u32,
+            None,
+        )
+    }
+    .ok()?;
+    // SAFETY: filled by the call above; the buffer is aligned for it.
+    let info = unsafe { &*buffer.as_ptr().cast::<CF_PLACEHOLDER_BASIC_INFO>() };
+    Some(info.InSyncState == CF_IN_SYNC_STATE_IN_SYNC)
+}
+
+/// Whether the file at `path` is a placeholder that has lost its in-sync mark:
+/// a hint that it was written to. `false` when that cannot be told.
+pub fn lost_in_sync(path: &Path) -> bool {
+    if is_in_sync(path) {
+        return false;
+    }
+    let Ok(path_w) = to_hstring(path) else { return false };
+    let opened = unsafe {
+        CreateFileW(
+            PCWSTR(path_w.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    };
+    let Ok(handle) = opened else { return false };
+    let state = in_sync_of(handle);
+    unsafe { let _ = CloseHandle(handle); }
+    state == Some(false)
 }
 
 pub fn is_dehydrated(path: &Path) -> bool {

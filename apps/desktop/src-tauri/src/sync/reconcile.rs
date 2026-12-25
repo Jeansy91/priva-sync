@@ -1190,6 +1190,29 @@ pub(super) fn mirror_server_rename(
     long_paths:  bool,
     before:      impl FnOnce(&str),
 ) -> Option<(String, String)> {
+    let mut marks = Vec::new();
+    let applied = mirror_gated(
+        db, fs, root, matcher, (old, new), earlier, prefix_move, long_paths, before, &mut marks,
+    );
+    moves::mark_all(db, fs, &root.id, marks);
+    applied
+}
+
+/// [`mirror_server_rename`] up to the in-sync marks, which wait for the gate to
+/// be free: a renamed file has lost its mark, and is read before it gets it back.
+#[allow(clippy::too_many_arguments)]
+fn mirror_gated(
+    db:          &crate::db::LocalDb,
+    fs:          &dyn LocalFs,
+    root:        &SyncRootEntry,
+    matcher:     &IgnoreMatcher,
+    (old, new):  (&str, &str),
+    earlier:     usize,
+    prefix_move: bool,
+    long_paths:  bool,
+    before:      impl FnOnce(&str),
+    marks:       &mut Vec<(std::path::PathBuf, String)>,
+) -> Option<(String, String)> {
     // Checked and renamed under one gate: the watcher runs alongside.
     let _gate = db.gate();
     if !root.read_only && !another_page(db, &root.id) {
@@ -1274,8 +1297,10 @@ pub(super) fn mirror_server_rename(
                 }
                 let in_sync = moves::may_mark_in_sync(fs, &row, &abs);
                 fs.retarget_placeholder(&abs, &row.path, false)?;
-                if in_sync {
+                if in_sync && row.is_dir {
                     moves::mark_in_place(db, fs, &root.id, &abs, &row)?;
+                } else if in_sync {
+                    marks.push((abs, row.path.clone()));
                 }
                 Ok(())
             });

@@ -525,8 +525,11 @@ pub(crate) fn refresh_identity(db: &LocalDb, root_id: &str, rel: &str, path: &Pa
 
 /// Compute the BLAKE3 hash of a file by streaming it through a 64 KiB buffer.
 pub fn hash_file(path: &Path) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
+    hash_reader(std::fs::File::open(path)?)
+}
+
+/// [`hash_file`] of what is open already.
+pub(crate) fn hash_reader(mut file: impl std::io::Read) -> Result<Vec<u8>> {
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {

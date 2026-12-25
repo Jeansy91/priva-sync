@@ -67,6 +67,19 @@ impl Exclusive {
         self.0.metadata()
     }
 
+    /// Whether this is a placeholder marked in sync: then nothing has been
+    /// written to it since.
+    pub fn in_sync(&self) -> bool {
+        super::status::in_sync_of(self.handle()) == Some(true)
+    }
+
+    /// The content, read from the start through this very handle.
+    pub fn reader(&self) -> std::io::Result<&File> {
+        use std::io::Seek;
+        (&self.0).rewind()?;
+        Ok(&self.0)
+    }
+
     /// Mark the placeholder in sync; a plain file becomes one, storing `server_path`.
     pub fn mark_in_sync(&self, server_path: &str) -> Result<()> {
         let identity = server_path.as_bytes();

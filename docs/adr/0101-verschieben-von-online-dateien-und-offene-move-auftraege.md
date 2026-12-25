@@ -357,6 +357,33 @@ Zwischen Prüfen und Handeln kann der Benutzer eine andere Datei unter denselben
 - Antwortet der Server auf einen Move wiederholt mit 5xx, während andere Anfragen gelingen, werden bei vorhandenem Zielordner die Dateien einzeln verschoben, sonst wird der Auftrag verlustfrei aufgegeben. Bei einem allgemeinen Ausfall wird nichts aufgegeben.
 - Ein 409 für einen Ordner-Move führt ebenfalls zum Verschieben einzeln, wenn der Ordner hier alles enthält, was der Server am Ziel hat.
 
+## Nachtrag: der Benutzer handelt, während der Client eine Datei beurteilt
+
+- Walk, Watcher und `settle_occupant` sehen sich die Datei einmal an (Identität, Größe, Änderungszeit) und noch einmal, bevor sie eine Zeile schreiben. Weicht etwas ab, wird nichts geschrieben; Watcher-Ereignis oder nächster Walk beurteilen den Pfad neu. Eine Identität wird nur geschrieben, wenn ihre Datei noch am Pfad steht. Die Dateien werden dafür nicht exklusiv geöffnet. Das Fenster zwischen letztem Ansehen und Schreiben bleibt.
+- Die Antwort auf einen Upload setzt eine Zeile, die das Journal inzwischen verschoben hat, nur dann auf synchron, wenn sie für die gesendete Datei steht.
+- Hat der Server den Inhalt einer verschobenen Datei schon am Ziel, übernimmt die Zeile dort deren Identität, bevor der alte Pfad gelöscht wird.
+- Eine nie gesendete Zeile, an deren Pfad eine Online-Datei liegt, wird verworfen statt auf synchron gesetzt: Die nächste Löschmeldung des Servers zu dem Pfad würde sonst diese Datei entfernen.
+- Vor jedem Upload wird erneut geprüft, ob inzwischen ein Move den Pfad zurückhält. Wird ein Ordner umbenannt, während gerade ein Upload unter seinem alten Namen läuft, nimmt der Server die neue Datei weiterhin mit.
+
+## Nachtrag: in sync heißt nicht Größe und Zeit
+
+Manche Programme schreiben in eine Datei und lassen Größe und Änderungszeit, wie
+sie waren. Windows nimmt dabei nur die In-Sync-Marke weg. Wer dann nach Größe und
+Zeit neu markiert, leert beim „Speicherplatz freigeben“ den neuen Inhalt, und
+zurück kommt der alte.
+
+- Ohne In-Sync-Marke wird vor dem Markieren und vor dem Leeren der Inhalt über
+  dasselbe Handle gehasht und mit dem `server_hash` der Zeile verglichen. Nur bei
+  Gleichheit wird markiert oder geleert; sonst wird die Zeile „pending“ und die
+  Änderung hochgeladen. Ohne `server_hash` geschieht nichts.
+- Walk und Watcher lesen eine nach Größe und Zeit unveränderte Datei ebenfalls,
+  wenn ihrem Platzhalter die Marke fehlt.
+- Gehasht wird ohne das Gate; unter dem Gate wird die Zeile erneut geprüft.
+- Auch nach Umbenennen, Upload und Download fehlt die Marke zunächst. Dann wird
+  einmal gehasht.
+- Eine Datei, die kein Platzhalter ist, wird so nicht bemerkt. Geleert wird sie
+  aber auch nicht ungelesen.
+
 ## Referenzen
 
 - [ADR-0063](0063-verschieben-an-der-dateiidentitaet-erkennen.md)

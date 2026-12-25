@@ -55,7 +55,7 @@ pub use connect::connect;
 pub use exclusive::Exclusive;
 pub use placeholder::{ensure_placeholder, convert_to_placeholder, hydrate_file, dehydrate_file, mark_excluded,
                       placeholder_identity, set_placeholder_identity};
-pub use status::{mark_in_sync, mark_syncing, is_dehydrated, is_in_sync, set_pinned, set_unpinned};
+pub use status::{mark_in_sync, mark_syncing, is_dehydrated, is_in_sync, lost_in_sync, set_pinned, set_unpinned};
 
 // ─── Connection handle ────────────────────────────────────────────────────────
 

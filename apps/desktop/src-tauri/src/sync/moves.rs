@@ -119,6 +119,34 @@ fn is_other_rows_file(db: &LocalDb, fs: &dyn LocalFs, root_id: &str, path: &Path
         .is_some_and(|rows| rows.iter().any(|r| r.path != own))
 }
 
+/// What stands at a path, as far as a row is written from it.
+#[derive(PartialEq)]
+pub(super) struct Look {
+    identity: Option<Vec<u8>>,
+    size:     u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+/// Taken before a file is judged or hashed, and again before the row is
+/// written: the user may put another file there in between. What happens after
+/// the second look is told by the watcher, or found by the next walk.
+pub(super) fn look(fs: &dyn LocalFs, path: &Path) -> Option<Look> {
+    let meta = path.metadata().ok()?;
+    Some(Look { identity: fs.identity(path).ok(), size: meta.len(), modified: meta.modified().ok() })
+}
+
+impl Look {
+    /// The identity read then: what a row written from this look carries.
+    pub(super) fn identity(&self) -> Option<&[u8]> {
+        self.identity.as_deref()
+    }
+}
+
+/// Whether the file whose identity is `identity` still stands at `path`.
+pub(super) fn still_there(fs: &dyn LocalFs, path: &Path, identity: &[u8]) -> bool {
+    fs.identity(path).is_ok_and(|now| now == identity)
+}
+
 /// Whether the file at `path` is certainly not the one `row` was made for.
 pub(super) fn is_other_file(fs: &dyn LocalFs, row: &LocalFile, path: &Path) -> bool {
     row.file_identity.as_deref().is_some_and(|own| fs.identity(path).is_ok_and(|current| current != own))
@@ -453,23 +481,72 @@ pub(super) fn may_mark_in_sync(fs: &dyn LocalFs, row: &LocalFile, abs: &Path) ->
 /// the server has it. Checked and marked on one exclusive handle: Windows may
 /// drop the bytes of a marked file at any time, so a file the user puts there
 /// meanwhile must never get the mark.
+///
+/// Without the mark, size and time do not tell that the content is the server's:
+/// some programs keep both when they write. It is read then, and an edit found
+/// that way is staged for upload.
 pub(super) fn mark_synced(db: &LocalDb, fs: &dyn LocalFs, root_id: &str, path: &Path, rel: &str) -> Result<()> {
-    let _gate = db.gate();
-    let Some(row) = db.get_file(root_id, rel)? else { return Ok(()) };
-    if row.is_dir || row.sync_status != SyncStatus::Synced {
-        return Ok(());
-    }
-    // Marked already: nothing to do, and nothing to open. Windows takes the
-    // mark away when the file is written to.
-    if fs.is_in_sync(path) {
+    let in_sync_row = || -> Result<Option<LocalFile>> {
+        Ok(db.get_file(root_id, rel)?.filter(|r| !r.is_dir && r.sync_status == SyncStatus::Synced))
+    };
+    // Marked already: nothing to do, and nothing to open.
+    if in_sync_row()?.is_none() || fs.is_in_sync(path) {
         return Ok(());
     }
     let mut held = fs.hold(path)?;
-    let own = row.file_identity.as_deref().is_none_or(|own| own == held.identity());
-    if own && (fs.is_dehydrated(path) || (row.size == held.size() && row.mtime == held.mtime())) {
-        held.mark_in_sync(&row.path)?;
+    // Read without the gate: a large file takes long.
+    let read = match in_sync_row()? {
+        Some(row) if !fs.is_dehydrated(path) => content_to_compare(&row, &mut *held)?,
+        _ => None,
+    };
+    let _gate = db.gate();
+    let Some(row) = in_sync_row()? else { return Ok(()) };
+    if row.file_identity.as_deref().is_some_and(|own| own != held.identity()) {
+        return Ok(());
+    }
+    if fs.is_dehydrated(path) {
+        return held.mark_in_sync(&row.path);
+    }
+    if row.size == held.size() && row.mtime == held.mtime() {
+        match server_has_bytes(&row, &*held, read.as_deref()) {
+            Some(true) => held.mark_in_sync(&row.path)?,
+            Some(false) => stage_unnoticed_edit(db, root_id, &row.path, &*held)?,
+            None => {}
+        }
     }
     Ok(())
+}
+
+/// The hash of a held file, where it is needed: it has no in-sync mark, and its
+/// row would call it in sync by size and time.
+fn content_to_compare(row: &LocalFile, held: &mut dyn Held) -> Result<Option<Vec<u8>>> {
+    let asked = !held.in_sync() && row.size == held.size() && row.mtime == held.mtime();
+    Ok(if asked { Some(held.hash()?) } else { None })
+}
+
+/// Whether the server has exactly the bytes of a held file whose size and time
+/// are its row's; `None` when nothing tells.
+fn server_has_bytes(row: &LocalFile, held: &dyn Held, read: Option<&[u8]>) -> Option<bool> {
+    if held.in_sync() {
+        return Some(true);
+    }
+    let server = row.server_hash.as_deref().filter(|h| !h.is_empty())?;
+    Some(read? == server)
+}
+
+fn stage_unnoticed_edit(db: &LocalDb, root_id: &str, rel: &str, held: &dyn Held) -> Result<()> {
+    info!("'{rel}' was written to with its size and time kept: to be uploaded");
+    db.set_staged_metadata(root_id, rel, held.size(), held.mtime())?;
+    db.set_status(root_id, rel, SyncStatus::Pending)
+}
+
+/// [`mark_synced`] for each, a failure noted and left to the next start.
+pub(super) fn mark_all(db: &LocalDb, fs: &dyn LocalFs, root_id: &str, marks: Vec<(PathBuf, String)>) {
+    for (path, rel) in marks {
+        if let Err(e) = mark_synced(db, fs, root_id, &path, &rel) {
+            warn_once(&path, || warn!("cannot mark '{rel}' in sync: {e:#}"));
+        }
+    }
 }
 
 /// [`mark_synced`] for a row, or a folder, which has no bytes to lose.
@@ -515,6 +592,10 @@ pub(super) fn take_identity(
         && db.list_rows_by_identity(root_id, identity)?.iter().any(|r| r.path != rel && server_known(r))
     {
         warn!("'{rel}' stands where another row's online-only file is: that file stays the other row's");
+        return Ok(false);
+    }
+    // Read for an earlier look: not to be written for what is there by now.
+    if !still_there(fs, path, identity) {
         return Ok(false);
     }
     db.set_file_identity(root_id, rel, identity)?;
@@ -756,6 +837,9 @@ pub(super) fn settle_occupant(
             // Local bytes may go over the row once a walk has looked for its
             // old file and found it nowhere.
             let may = !other || (db.walk_confirmed(&root.id, rel)? && !fs.is_dehydrated(path));
+            if !still_there(fs, path, &current) {
+                return Ok(false);
+            }
             if may {
                 check_content(db, fs, root, &row, path, rel)?;
                 take_identity(db, fs, &root.id, rel, path, &current)?;
@@ -788,6 +872,10 @@ pub(super) fn settle_occupant(
             }
         }
     };
+    // Another file by now: nothing decided here is about it. The next look.
+    if !still_there(fs, path, &current) {
+        return Ok(false);
+    }
     // Held or not, the file here may name the row it came from. A walk must
     // not end without that, or it would confirm that row's file as gone.
     if !may && fs.is_dehydrated(path) {
@@ -952,7 +1040,7 @@ pub(super) fn claim_online_only(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootE
 /// exactly them for the row of this very file. Freeing anything else leaves a
 /// placeholder nothing can fill.
 fn safe_to_free(
-    db: &LocalDb, root: &SyncRootEntry, path: &Path, held: &dyn Held,
+    db: &LocalDb, root: &SyncRootEntry, path: &Path, held: &dyn Held, read: Option<&[u8]>,
 ) -> Result<bool> {
     let _gate = db.gate();
     let rel = row_key(db, &root.id, Path::new(&root.local_path), path)?;
@@ -964,14 +1052,21 @@ fn safe_to_free(
     {
         return Ok(false);
     }
-    Ok(db.get_file(&root.id, &rel)?.is_some_and(|row| {
-        !row.is_dir
-            && row.sync_status == SyncStatus::Synced
-            && row.server_hash.is_some()
-            && row.file_identity.as_deref() == Some(identity)
-            && row.size == held.size()
-            && row.mtime == held.mtime()
-    }))
+    let Some(row) = db.get_file(&root.id, &rel)? else { return Ok(false) };
+    let its = !row.is_dir
+        && row.sync_status == SyncStatus::Synced
+        && row.server_hash.is_some()
+        && row.file_identity.as_deref() == Some(identity)
+        && row.size == held.size()
+        && row.mtime == held.mtime();
+    if !its {
+        return Ok(false);
+    }
+    let server = server_has_bytes(&row, held, read);
+    if server == Some(false) {
+        stage_unnoticed_edit(db, &root.id, &rel, held)?;
+    }
+    Ok(server == Some(true))
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1008,31 +1103,39 @@ pub(super) fn free_up_with(
         }
         let mut stays = holding.contains(at);
         if !is_dir && !fs.is_dehydrated(at) {
-            // Nothing is recorded between the last look and the bytes going.
-            let _gate = db.gate();
             let rel = row_key(db, &root.id, Path::new(&root.local_path), at);
             if !unsettled {
+                let _gate = db.gate();
                 repoint_synced(db, fs, at);
             }
             // Looked at and freed on one handle: the user may put another
             // file under this name at any moment.
             let held = fs.hold(at);
             match (held, rel) {
-                (Ok(mut held), Ok(rel))
-                    if !unsettled && safe_to_free(db, root, at, &*held).unwrap_or(false) =>
-                {
-                    if let Err(e) = held.free(&rel) {
-                        warn!("cannot free up '{}': {e:#}", at.display());
-                        kept.failed += 1;
+                (Ok(mut held), Ok(rel)) => {
+                    // Read without the gate: a large file takes long.
+                    let read = match db.get_file(&root.id, &rel) {
+                        Ok(Some(row)) if !unsettled && row.sync_status == SyncStatus::Synced => {
+                            content_to_compare(&row, &mut *held).unwrap_or(None)
+                        }
+                        _ => None,
+                    };
+                    // Nothing is recorded between the last look and the bytes going.
+                    let _gate = db.gate();
+                    let settled = !unsettled && db.list_vacated(&root.id).is_ok_and(|rows| rows.is_empty());
+                    if settled && safe_to_free(db, root, at, &*held, read.as_deref()).unwrap_or(false) {
+                        if let Err(e) = held.free(&rel) {
+                            warn!("cannot free up '{}': {e:#}", at.display());
+                            kept.failed += 1;
+                            stays = true;
+                        }
+                    } else {
+                        warn!("not freeing up '{}': its content is not known to be on the server", at.display());
+                        kept.unsynced += 1;
                         stays = true;
                     }
                 }
-                (Ok(_), _) => {
-                    warn!("not freeing up '{}': its content is not known to be on the server", at.display());
-                    kept.unsynced += 1;
-                    stays = true;
-                }
-                (Err(e), _) => {
+                (Ok(_), Err(e)) | (Err(e), _) => {
                     warn!("cannot free up '{}': {e:#}", at.display());
                     kept.failed += 1;
                     stays = true;
@@ -1360,6 +1463,19 @@ fn content_arrived(
         && super::hash_file(&abs).is_ok_and(|h| h == sent))
 }
 
+/// The server has `row`'s content at `to`: its old path goes. Where the file at
+/// `to` is the row's own, it goes on as the file of the row there, or nothing
+/// would follow it from then on.
+fn retire_arrived(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFile, to: &str) -> Result<()> {
+    db.set_status(&root.id, &row.path, SyncStatus::PendingDelete)?;
+    if let Some(own) = row.file_identity.as_deref() {
+        if still_there(fs, &row_abs(db, root, to)?, own) {
+            db.set_file_identity(&root.id, to, own)?;
+        }
+    }
+    Ok(())
+}
+
 /// Settle every row that is missing from its path. Returns whether a full walk
 /// is needed to decide some of them.
 pub(super) fn resolve_vacated(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry) -> Result<bool> {
@@ -1395,17 +1511,21 @@ pub(super) fn resolve_vacated(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEnt
                             && is_other_rows_file(db, fs, &root.id, &abs, &row.path)
                     } => true,
                 Verdict::Present => {
-                    let status = if row.is_dir || fs.is_dehydrated(&row_abs(db, root, &row.path)?) {
-                        SyncStatus::Synced
+                    let online = !row.is_dir && fs.is_dehydrated(&row_abs(db, root, &row.path)?);
+                    if online && !server_known(&row) {
+                        // Never sent, and an online-only file is there now: not
+                        // this row's. Shown in sync, the next word from the
+                        // server about the path would remove that file.
+                        db.delete_file_record(&root.id, &row.path)?;
                     } else {
-                        SyncStatus::Pending
-                    };
-                    db.set_status(&root.id, &row.path, status)?;
+                        let status = if row.is_dir || online { SyncStatus::Synced } else { SyncStatus::Pending };
+                        db.set_status(&root.id, &row.path, status)?;
+                    }
                     false
                 }
                 Verdict::Moved(to) => {
                     if content_arrived(db, fs, root, &row, &to)? {
-                        db.set_status(&root.id, &row.path, SyncStatus::PendingDelete)?;
+                        retire_arrived(db, fs, root, &row, &to)?;
                         false
                     } else if move_row(db, fs, root, &row, &to)? {
                         moved = true;
@@ -1416,7 +1536,12 @@ pub(super) fn resolve_vacated(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEnt
                 }
                 Verdict::ChildMoves(children) => {
                     for (from, to) in children {
-                        if let Some(child) = db.get_file(&root.id, &from)? {
+                        let Some(child) = db.get_file(&root.id, &from)? else { continue };
+                        // As for a single file: moving it again would only mark
+                        // the target to be uploaded again, every time.
+                        if content_arrived(db, fs, root, &child, &to)? {
+                            retire_arrived(db, fs, root, &child, &to)?;
+                        } else {
                             moved |= move_row(db, fs, root, &child, &to)?;
                         }
                     }
@@ -1702,7 +1827,14 @@ pub(super) fn record_upload(
     }
     let Some(row) = db.get_file(root_id, &now)? else { return Ok(None) };
     // In sync only if the file there is still the one sent, as it was staged.
-    let clean = super::predicates::should_persist_upload_result(db, root_id, &now)
+    // A row the journal has taken elsewhere may be another file's than the one
+    // sent: that of a file renamed away while the new one was not staged yet.
+    let anothers = now != path
+        && sent.identity.is_some()
+        && row.file_identity.is_some()
+        && row.file_identity != sent.identity;
+    let clean = !anothers
+        && super::predicates::should_persist_upload_result(db, root_id, &now)
         && arrived_at(db, root_id, path, sent)?.as_deref() == Some(now.as_str())
         && (sent.staged.is_none() || sent.staged == Some((row.size, row.mtime)));
     if clean {
@@ -2036,6 +2168,12 @@ pub(super) fn is_held(held: &[String], path: &str) -> bool {
     held.iter().any(|h| under(path, h))
 }
 
+/// Whether a move noticed since a batch was picked holds `path` back: the
+/// server has yet to hear of it, and would carry what is sent there now along.
+pub(super) fn now_held(db: &LocalDb, root_id: &str, path: &str) -> bool {
+    held_paths(db, root_id).map_or(true, |held| is_held(&held, path))
+}
+
 /// Whether the server still has to hear of a move. Pulling before that would
 /// apply server state to rows that already stand at their new paths.
 pub(super) fn has_remote_work(db: &LocalDb, root_id: &str) -> bool {
@@ -2181,6 +2319,9 @@ pub(super) async fn execute_moves(
 /// stale path through it. A finished entry blocks neither pull nor uploads and
 /// is retried once per cycle.
 pub(super) fn retarget_finished(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry) -> Result<()> {
+    // Marked once the gate is free again: a renamed file has lost its mark, and
+    // is read before it gets it back.
+    let mut marks: Vec<(PathBuf, String)> = Vec::new();
     for entry in db.list_moves(&root.id)? {
         // No move is recorded between reading where the rows are and dropping
         // the entry that leads there.
@@ -2216,8 +2357,11 @@ pub(super) fn retarget_finished(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootE
             }
             let in_sync = may_mark_in_sync(fs, &row, &abs);
             let repointed = fs.retarget_placeholder(&abs, &row.path, false).and_then(|()| {
-                if in_sync { mark_in_place(db, fs, &root.id, &abs, &row) } else { Ok(()) }
+                if in_sync && row.is_dir { mark_in_place(db, fs, &root.id, &abs, &row) } else { Ok(()) }
             });
+            if in_sync && !row.is_dir && repointed.is_ok() {
+                marks.push((abs.clone(), row.path.clone()));
+            }
             if let Err(e) = repointed {
                 warn_once(&abs, || {
                     warn!("cannot update the placeholder identity of '{}': {e:#}", row.path)
@@ -2229,6 +2373,7 @@ pub(super) fn retarget_finished(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootE
             db.delete_move(op.id)?;
         }
     }
+    mark_all(db, fs, &root.id, marks);
     Ok(())
 }
 

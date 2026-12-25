@@ -359,6 +359,7 @@ pub(super) fn stage_upload_with(
     if !is_row_file(base, path, &rel) {
         return Ok(None);
     }
+    let seen = moves::look(fs, path);
     if !moves::settle_occupant(db, fs, root, path, &rel)? {
         return Ok(None);
     }
@@ -390,6 +391,16 @@ pub(super) fn stage_upload_with(
         if known.sync_status == SyncStatus::Synced && known.size == size && known.mtime == mtime
             && !moves::is_other_file(fs, &known, path)
         {
+            // Written to with size and time kept? Windows takes the mark away
+            // then.
+            if fs.lost_in_sync(path) {
+                if let Err(e) = moves::mark_synced(db, fs, &root.id, path, &rel) {
+                    tracing::debug!("cannot check '{rel}': {e:#}");
+                }
+                if db.get_file(&root.id, &rel)?.is_some_and(|r| r.sync_status == SyncStatus::Pending) {
+                    return Ok(Some(rel));
+                }
+            }
             return Ok(None);
         }
         // Already staged and the file has moved on since — it is still being
@@ -429,14 +440,21 @@ pub(super) fn stage_upload_with(
 
     let hash = hash_file(path)?;
 
+    let _gate = db.gate();
+    // Another file by now than the one judged and read: its own event follows.
+    if moves::look(fs, path) != seen {
+        return Ok(None);
+    }
     // Re-read rather than reuse the row above: hashing a large file takes
     // long enough for a download to have landed meanwhile, and that write
     // is exactly what this check is meant to notice.
     if let Ok(Some(known)) = db.get_file(&root.id, &rel) {
         if known.server_hash.as_deref() == Some(hash.as_slice()) {
             // The same bytes in a new file: the row is that one now.
-            if moves::is_other_file(fs, &known, path) {
-                moves::take_identity(db, fs, &root.id, &rel, path, &fs.identity(path)?)?;
+            if let Some(identity) = seen.as_ref().and_then(|s| s.identity()) {
+                if known.file_identity.as_deref().is_some_and(|own| own != identity) {
+                    moves::take_identity(db, fs, &root.id, &rel, path, identity)?;
+                }
             }
             return Ok(None);
         }
@@ -446,8 +464,9 @@ pub(super) fn stage_upload_with(
     // Lazily fill the identity that later lets a disappeared row be
     // recognised as this file's move source (ADR-0063). Best-effort: a
     // filesystem that gives none just leaves today's behaviour in place.
-    if let Ok(identity) = crate::identity::read(path) {
-        let _ = moves::take_identity(db, fs, &root.id, &rel, path, &identity);
+    // The identity of the file judged and hashed, not one read afresh.
+    if let Some(identity) = seen.as_ref().and_then(|s| s.identity()) {
+        let _ = moves::take_identity(db, fs, &root.id, &rel, path, identity);
     }
     Ok(Some(rel))
 }

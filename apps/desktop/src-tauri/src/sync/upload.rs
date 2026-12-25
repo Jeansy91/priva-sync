@@ -63,6 +63,11 @@ pub(super) async fn upload_one(
         root_is_mount,
     } = *scope;
 
+    // Sent on the next cycle, after the move.
+    if moves::now_held(db, root_id, &file.path) {
+        return;
+    }
+
     // What goes out is the file at the path now; another may be there by the
     // time the server answers.
     let sent = moves::in_flight(db, root_id, &file.path, crate::identity::read(local_path).ok());

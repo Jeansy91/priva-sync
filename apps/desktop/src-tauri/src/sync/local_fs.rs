@@ -32,6 +32,10 @@ pub(crate) trait LocalFs: Send + Sync {
     /// Whether the file is a placeholder marked in sync, told without opening
     /// it. `false` when that cannot be told.
     fn is_in_sync(&self, path: &Path) -> bool;
+    /// Whether the file is a placeholder that has lost its in-sync mark, as
+    /// Windows takes it away on a write or a rename. `false` when that cannot
+    /// be told.
+    fn lost_in_sync(&self, path: &Path) -> bool;
     /// The server path stored in a placeholder's identity blob.
     fn placeholder_path(&self, path: &Path) -> Option<String>;
     /// Point a placeholder's identity blob at `rel`; no-op for anything else.
@@ -48,6 +52,10 @@ pub(crate) trait Held {
     fn size(&self) -> i64;
     /// Seconds since 1970.
     fn mtime(&self) -> i64;
+    /// Whether it is marked in sync: then nothing has been written to it since.
+    fn in_sync(&self) -> bool;
+    /// The hash of its content, read through this very hold.
+    fn hash(&mut self) -> anyhow::Result<Vec<u8>>;
     /// Make it a placeholder for `rel` marked in sync, which lets Windows drop
     /// its bytes: only for a file the server has as it is.
     fn mark_in_sync(&mut self, rel: &str) -> anyhow::Result<()>;
@@ -68,6 +76,8 @@ struct SystemHeld {
     mtime:    i64,
     #[cfg(windows)]
     file:     cloud_files::Exclusive,
+    #[cfg(not(windows))]
+    path:     PathBuf,
 }
 
 impl Held for SystemHeld {
@@ -79,6 +89,18 @@ impl Held for SystemHeld {
     }
     fn mtime(&self) -> i64 {
         self.mtime
+    }
+    fn in_sync(&self) -> bool {
+        #[cfg(windows)]
+        return self.file.in_sync();
+        #[cfg(not(windows))]
+        false
+    }
+    fn hash(&mut self) -> anyhow::Result<Vec<u8>> {
+        #[cfg(windows)]
+        return super::hash_reader(self.file.reader()?);
+        #[cfg(not(windows))]
+        super::hash_file(&self.path)
     }
     fn mark_in_sync(&mut self, rel: &str) -> anyhow::Result<()> {
         #[cfg(windows)]
@@ -144,6 +166,9 @@ impl LocalFs for SystemFs {
     fn is_in_sync(&self, path: &Path) -> bool {
         cloud_files::is_in_sync(path)
     }
+    fn lost_in_sync(&self, path: &Path) -> bool {
+        cloud_files::lost_in_sync(path)
+    }
     fn placeholder_path(&self, path: &Path) -> Option<String> {
         cloud_files::placeholder_identity(path)
     }
@@ -169,6 +194,7 @@ impl LocalFs for SystemFs {
                 identity: crate::identity::read(path)?,
                 size:     meta.len() as i64,
                 mtime:    seconds(&meta),
+                path:     path.to_path_buf(),
             }))
         }
     }
@@ -192,6 +218,9 @@ impl LocalFs for NoLocate {
     fn is_in_sync(&self, _path: &Path) -> bool {
         false
     }
+    fn lost_in_sync(&self, _path: &Path) -> bool {
+        false
+    }
     fn placeholder_path(&self, _path: &Path) -> Option<String> {
         None
     }
@@ -202,6 +231,10 @@ impl LocalFs for NoLocate {
         SystemFs.hold(path)
     }
 }
+
+/// Path and content of a file as it was marked in sync.
+#[cfg(test)]
+type AsMarked = (PathBuf, Vec<u8>);
 
 /// A stand-in for Windows on any host: files are found by searching `area` for
 /// their inode, and "placeholder" state travels with the identity, as it does
@@ -215,6 +248,9 @@ pub(crate) struct FakeFs {
     pub blobs:      std::sync::Mutex<std::collections::HashMap<Vec<u8>, String>>,
     /// Whether the last re-pointing of an entry marked it in sync.
     pub marked:     std::sync::Mutex<std::collections::HashMap<Vec<u8>, bool>>,
+    /// Where each file was, and with what content, when it was marked: a write
+    /// or a rename takes the mark away.
+    as_marked:      std::sync::Mutex<std::collections::HashMap<Vec<u8>, AsMarked>>,
     /// Make re-pointing fail, as a refused Cloud Files call would.
     pub refuse:     std::sync::atomic::AtomicBool,
     /// Where the next search for an identity wrongly finds it, once.
@@ -235,6 +271,7 @@ struct FakeHeld<'a> {
     identity: Vec<u8>,
     size:     i64,
     mtime:    i64,
+    path:     PathBuf,
 }
 
 #[cfg(test)]
@@ -248,9 +285,15 @@ impl Held for FakeHeld<'_> {
     fn mtime(&self) -> i64 {
         self.mtime
     }
+    fn in_sync(&self) -> bool {
+        self.fs.is_in_sync(&self.path)
+    }
+    fn hash(&mut self) -> anyhow::Result<Vec<u8>> {
+        super::hash_file(&self.path)
+    }
     fn mark_in_sync(&mut self, rel: &str) -> anyhow::Result<()> {
         anyhow::ensure!(!self.fs.refuse.load(std::sync::atomic::Ordering::Relaxed), "refused");
-        self.fs.marked.lock().unwrap().insert(self.identity.clone(), true);
+        self.fs.note_marked(&self.identity, &self.path);
         self.fs.blobs.lock().unwrap().entry(self.identity.clone()).or_insert_with(|| rel.to_string());
         Ok(())
     }
@@ -289,6 +332,7 @@ impl FakeFs {
             dehydrated: Default::default(),
             blobs:      Default::default(),
             marked:     Default::default(),
+            as_marked:  Default::default(),
             refuse:     Default::default(),
             stale:      Default::default(),
             race:       Default::default(),
@@ -298,6 +342,12 @@ impl FakeFs {
             identity_reads: Default::default(),
         }
     }
+    pub fn note_marked(&self, identity: &[u8], path: &Path) {
+        self.marked.lock().unwrap().insert(identity.to_vec(), true);
+        let content = std::fs::read(path).unwrap_or_default();
+        self.as_marked.lock().unwrap().insert(identity.to_vec(), (path.to_path_buf(), content));
+    }
+
     /// Make `path` a placeholder for `rel`, dehydrated or not.
     pub fn placeholder(&self, path: &Path, rel: &str, dehydrated: bool) {
         let id = crate::identity::read(path).unwrap();
@@ -343,7 +393,16 @@ impl LocalFs for FakeFs {
         crate::identity::read(path).is_ok_and(|id| self.dehydrated.lock().unwrap().contains(&id))
     }
     fn is_in_sync(&self, path: &Path) -> bool {
-        crate::identity::read(path).is_ok_and(|id| self.marked.lock().unwrap().get(&id) == Some(&true))
+        crate::identity::read(path).is_ok_and(|id| {
+            self.marked.lock().unwrap().get(&id) == Some(&true)
+                && self.as_marked.lock().unwrap().get(&id).is_none_or(|(at, content)| {
+                    at == path && std::fs::read(path).is_ok_and(|now| now == *content)
+                })
+        })
+    }
+    fn lost_in_sync(&self, path: &Path) -> bool {
+        crate::identity::read(path).is_ok_and(|id| self.blobs.lock().unwrap().contains_key(&id))
+            && !self.is_in_sync(path)
     }
     fn placeholder_path(&self, path: &Path) -> Option<String> {
         let id = crate::identity::read(path).ok()?;
@@ -352,7 +411,12 @@ impl LocalFs for FakeFs {
     fn retarget_placeholder(&self, path: &Path, rel: &str, mark_in_sync: bool) -> anyhow::Result<()> {
         anyhow::ensure!(!self.refuse.load(std::sync::atomic::Ordering::Relaxed), "refused");
         let id = self.identity(path)?;
-        self.marked.lock().unwrap().insert(id.clone(), mark_in_sync);
+        // As Windows: re-pointing without the flag leaves the mark as it is.
+        if mark_in_sync {
+            self.note_marked(&id, path);
+        } else {
+            self.marked.lock().unwrap().entry(id.clone()).or_insert(false);
+        }
         if let Some(blob) = self.blobs.lock().unwrap().get_mut(&id) {
             *blob = rel.to_string();
         }
@@ -364,6 +428,7 @@ impl LocalFs for FakeFs {
         // As on Windows: nothing replaces the file while it is held.
         self.holding.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.holds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(Box::new(FakeHeld { fs: self, identity, size: meta.len() as i64, mtime: seconds(&meta) }))
+        let path = path.to_path_buf();
+        Ok(Box::new(FakeHeld { fs: self, identity, size: meta.len() as i64, mtime: seconds(&meta), path }))
     }
 }

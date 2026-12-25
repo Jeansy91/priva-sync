@@ -85,6 +85,8 @@ impl World {
             self.db.set_file_identity("root-1", rel, &self.fs.identity(&path).unwrap()).unwrap();
         }
         self.fs.placeholder(&path, rel, dehydrated);
+        // As a placeholder of a synced row is.
+        self.fs.note_marked(&self.fs.identity(&path).unwrap(), &path);
     }
 
     fn online(&self, rel: &str) {
@@ -1098,7 +1100,9 @@ async fn a_nested_deletion_found_by_the_walk_is_judged_before_it_is_a_delete() {
 impl World {
     fn marked(&self, rel: &str) -> Option<bool> {
         let id = self.fs.identity(&self.abs(rel)).unwrap();
-        self.fs.marked.lock().unwrap().get(&id).copied()
+        // Gone with a write or a rename, as Windows takes it away.
+        let ever = self.fs.marked.lock().unwrap().contains_key(&id);
+        ever.then(|| super::local_fs::LocalFs::is_in_sync(&*self.fs, &self.abs(rel)))
     }
 }
 
@@ -3224,6 +3228,131 @@ async fn a_file_marked_in_sync_is_not_opened_to_mark_it_again() {
     assert_eq!(holds(), 2);
 }
 
+/// A new file goes over the row of the file that was renamed away unseen; the
+/// rename is applied while the new content is on its way.
+#[tokio::test]
+async fn an_upload_answer_does_not_put_the_row_of_another_file_in_sync() {
+    let w = World::new().await;
+    w.hydrated("/a.bin");
+    let old = w.fs.identity(&w.abs("/a.bin")).unwrap();
+    w.mv("/a.bin", "/c.bin");
+    std::fs::write(w.abs("/a.bin"), "new content").unwrap();
+    let meta = w.abs("/a.bin").metadata().unwrap();
+    let mtime = meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    w.db.set_staged_metadata("root-1", "/a.bin", meta.len() as i64, mtime).unwrap();
+    w.db.set_status("root-1", "/a.bin", SyncStatus::Pending).unwrap();
+    let sent = sent_for(&w, "/a.bin");
+    moves::apply_move(&w.db, &*w.fs, &w.root, "/a.bin", "/c.bin").unwrap();
+
+    let recorded = upload_answer(&w, "/a.bin", &sent).unwrap();
+
+    assert_eq!((recorded.path.as_str(), recorded.clean), ("/c.bin", false));
+    let row = w.db.get_file("root-1", "/c.bin").unwrap().unwrap();
+    assert_eq!((row.sync_status, row.file_identity), (SyncStatus::Pending, Some(old)));
+}
+
+/// A file moved over another one out of a folder that was then renamed: the
+/// folder's row must not undo, every time, that the server has it there.
+#[tokio::test]
+async fn a_file_moved_over_another_out_of_a_vanished_folder_is_deleted_at_its_old_path() {
+    let mut w = World::new().await;
+    w.folder("/d", true);
+    w.folder("/e", false);
+    w.hydrated("/d/a.txt");
+    w.hydrated("/e/a.txt");
+    let row = w.db.get_file("root-1", "/e/a.txt").unwrap().unwrap();
+    let identity = row.file_identity.clone().unwrap();
+    w.mv("/e/a.txt", "/d/a.txt");
+    w.mv("/e", "/f");
+    // Uploaded over the old file meanwhile.
+    w.db.upsert_synced_with_version("root-1", "/d/a.txt", row.size, row.mtime, &row.content_hash, 2).unwrap();
+    w.db.set_file_identity("root-1", "/d/a.txt", &identity).unwrap();
+    w.db.mark_disappeared("root-1", "/e/a.txt").unwrap();
+    w.db.mark_disappeared("root-1", "/e").unwrap();
+    let _stat = w.stat_mock(&["/e/a.txt"], &[]).await;
+    let deleted = w.delete_mock("/e/a.txt").await;
+
+    for _ in 0..3 {
+        w.cycle().await;
+    }
+
+    deleted.assert_async().await;
+    assert!(w.db.get_file("root-1", "/e/a.txt").unwrap().is_none());
+    assert_eq!(w.db.get_file("root-1", "/d/a.txt").unwrap().unwrap().sync_status, SyncStatus::Synced);
+}
+
+/// `/from` replaces `/to` after the given number of looks at the disk.
+fn replaced_after(w: &World, reads: usize, from: &str, to: &str) {
+    *w.fs.race.lock().unwrap() = Some(super::local_fs::Race {
+        reads,
+        from: w.abs(from),
+        to:   w.abs(to),
+        bin:  w.tmp.path().join("bin"),
+        done: false,
+    });
+}
+
+#[tokio::test]
+async fn a_file_replaced_while_it_is_staged_is_not_written_half_as_one_and_half_as_the_other() {
+    for by_walk in [false, true] {
+        for reads in 1..20 {
+            let w = World::new().await;
+            w.hydrated("/a.bin");
+            std::fs::write(w.abs("/a.bin"), "edited").unwrap();
+            std::fs::write(w.abs("/new"), "put there by the user").unwrap();
+            replaced_after(&w, reads, "/new", "/a.bin");
+
+            if by_walk { w.walk() } else { w.came("/a.bin") }
+
+            let row = w.db.get_file("root-1", "/a.bin").unwrap().unwrap();
+            if row.sync_status == SyncStatus::Pending && !row.content_hash.is_empty() {
+                let is = |content: &str| {
+                    row.content_hash == blake3::hash(content.as_bytes()).as_bytes() && row.size == content.len() as i64
+                };
+                assert!(is("edited") || is("put there by the user"), "walk {by_walk}, after {reads} reads");
+            }
+        }
+    }
+}
+
+/// A copy of an online-only file, replaced by that very file: it must go on
+/// under the row there, or nothing follows it any more.
+#[tokio::test]
+async fn an_online_file_that_replaced_its_own_copy_is_followed_at_the_new_path() {
+    let mut w = World::new().await;
+    w.online("/a (2).txt");
+    let row = w.db.get_file("root-1", "/a (2).txt").unwrap().unwrap();
+    let own = row.file_identity.clone().unwrap();
+    w.mv("/a (2).txt", "/a.txt");
+    // The row of the copy that was there before.
+    w.db.upsert_synced_with_version("root-1", "/a.txt", row.size, row.mtime, &row.content_hash, 0).unwrap();
+    w.db.set_file_identity("root-1", "/a.txt", b"of a file that is gone").unwrap();
+    w.db.mark_disappeared("root-1", "/a (2).txt").unwrap();
+    let _stat = w.stat_mock(&["/a (2).txt"], &[]).await;
+    let _deleted = w.delete_mock("/a (2).txt").await;
+
+    w.cycle().await;
+
+    assert_eq!(w.db.get_file("root-1", "/a.txt").unwrap().unwrap().file_identity, Some(own));
+}
+
+#[tokio::test]
+async fn a_never_sent_row_under_an_online_only_file_does_not_become_in_sync() {
+    let w = World::new().await;
+    w.online("/x.txt");
+    std::fs::write(w.abs("/c.txt"), "new").unwrap();
+    w.came("/c.txt");
+    // Staged while the file was being replaced, so without an identity.
+    w.db.clear_file_identity("root-1", "/c.txt").unwrap();
+    // The online file replaces the new one, and only the removal is reported.
+    w.mv("/x.txt", "/c.txt");
+    w.db.mark_disappeared("root-1", "/c.txt").unwrap();
+
+    w.cycle().await;
+
+    assert!(w.db.get_file("root-1", "/c.txt").unwrap().is_none_or(|r| r.sync_status != SyncStatus::Synced));
+}
+
 // ── what happens to a file while it is uploaded ──────────────────────────────
 
 /// A file the server does not have yet, staged.
@@ -3420,4 +3549,73 @@ async fn a_refused_folder_move_whose_content_is_all_here_is_merged_not_renamed()
     conflict.assert_async().await;
     file.assert_async().await;
     assert!(w.db.get_file("root-1", "/e/x.bin").unwrap().is_some());
+}
+
+// ── written to with size and time kept ───────────────────────────────────────
+
+impl World {
+    /// As a program that keeps the file's size and time writes into it: only
+    /// the in-sync mark goes. Returns the new bytes.
+    fn edit_keeping_size_and_time(&self, rel: &str) -> Vec<u8> {
+        let path = self.abs(rel);
+        let time = path.metadata().unwrap().modified().unwrap();
+        let mut content = std::fs::read(&path).unwrap();
+        content.fill(b'x');
+        std::fs::write(&path, &content).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        content
+    }
+
+    /// Kept, not called in sync, and staged for upload.
+    fn assert_to_be_uploaded(&self, rel: &str, content: &[u8]) {
+        assert_eq!(std::fs::read(self.abs(rel)).unwrap(), content);
+        assert!(!self.fs.is_dehydrated(&self.abs(rel)));
+        assert!(!self.fs.is_in_sync(&self.abs(rel)));
+        assert_eq!(self.db.get_file("root-1", rel).unwrap().unwrap().sync_status, SyncStatus::Pending);
+    }
+}
+
+#[tokio::test]
+async fn freeing_up_keeps_and_stages_a_file_written_to_with_size_and_time_kept() {
+    let w = World::new().await;
+    w.hydrated("/container.bin");
+    let content = w.edit_keeping_size_and_time("/container.bin");
+
+    let kept = moves::free_up_with(&w.db, &*w.fs, Path::new(&w.root.local_path), |_, _| Ok(()));
+
+    assert_eq!((kept.unsynced, kept.failed), (1, 0));
+    w.assert_to_be_uploaded("/container.bin", &content);
+}
+
+#[tokio::test]
+async fn a_file_written_to_with_size_and_time_kept_is_not_marked_in_sync_again() {
+    let w = World::new().await;
+    w.hydrated("/container.bin");
+    let content = w.edit_keeping_size_and_time("/container.bin");
+
+    moves::mark_synced(&w.db, &*w.fs, "root-1", &w.abs("/container.bin"), "/container.bin").unwrap();
+
+    w.assert_to_be_uploaded("/container.bin", &content);
+}
+
+#[tokio::test]
+async fn the_walk_stages_a_file_written_to_with_size_and_time_kept() {
+    let w = World::new().await;
+    w.hydrated("/container.bin");
+    let content = w.edit_keeping_size_and_time("/container.bin");
+
+    w.walk();
+
+    w.assert_to_be_uploaded("/container.bin", &content);
+}
+
+#[tokio::test]
+async fn a_watcher_event_stages_a_file_written_to_with_size_and_time_kept() {
+    let w = World::new().await;
+    w.hydrated("/container.bin");
+    let content = w.edit_keeping_size_and_time("/container.bin");
+
+    w.came("/container.bin");
+
+    w.assert_to_be_uploaded("/container.bin", &content);
 }
