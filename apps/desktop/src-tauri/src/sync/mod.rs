@@ -372,23 +372,31 @@ impl SyncEngine {
         path: &str,
         current_hash: Option<&[u8]>,
     ) -> Result<LocalChange> {
-        let Some(f) = self.db.get_file(&root.id, path)? else {
-            return Ok(LocalChange::None);
-        };
-        match current_hash {
-            Some(hash) => {
-                let unchanged = f.server_hash.as_deref() == Some(hash);
-                Ok(if unchanged {
-                    LocalChange::None
-                } else {
-                    LocalChange::Modified
-                })
-            }
-            None => Ok(match f.sync_status {
-                SyncStatus::PendingDelete => LocalChange::Deleted,
-                _ => LocalChange::None,
-            }),
+        local_change_of(&self.db, &root.id, path, current_hash)
+    }
+}
+
+/// [`SyncEngine::is_locally_modified`].
+pub(super) fn local_change_of(
+    db: &LocalDb, root_id: &str, path: &str, current_hash: Option<&[u8]>,
+) -> Result<LocalChange> {
+    let Some(f) = db.get_file(root_id, path)? else {
+        // Bytes no row knows of are the user's own: never written over.
+        return Ok(current_hash.map_or(LocalChange::None, |_| LocalChange::Modified));
+    };
+    match current_hash {
+        Some(hash) => {
+            let unchanged = f.server_hash.as_deref() == Some(hash);
+            Ok(if unchanged {
+                LocalChange::None
+            } else {
+                LocalChange::Modified
+            })
         }
+        None => Ok(match f.sync_status {
+            SyncStatus::PendingDelete => LocalChange::Deleted,
+            _ => LocalChange::None,
+        }),
     }
 }
 
@@ -525,11 +533,8 @@ pub(crate) fn refresh_identity(db: &LocalDb, root_id: &str, rel: &str, path: &Pa
 
 /// Compute the BLAKE3 hash of a file by streaming it through a 64 KiB buffer.
 pub fn hash_file(path: &Path) -> Result<Vec<u8>> {
-    hash_reader(std::fs::File::open(path)?)
-}
-
-/// [`hash_file`] of what is open already.
-pub(crate) fn hash_reader(mut file: impl std::io::Read) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {

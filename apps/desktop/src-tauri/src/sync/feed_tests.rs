@@ -14,6 +14,7 @@ use mockito::{Matcher, ServerGuard};
 
 use super::predicates::detect_renames;
 use super::reconcile::{apply_tombstone, settled_by_rename};
+use super::local_fs::SystemFs;
 use super::reconcile_incoming_delete::{settle_incoming_deletes, Taken};
 use super::ServerRemoves;
 use crate::api::{AuthedApi, PrefixMoveEvent, ServerFileEntry};
@@ -146,7 +147,7 @@ impl World {
                 }
             }
         }
-        let (_, still_there) = settle_incoming_deletes(&self.db, &self.api, &self.removes, &self.root)
+        let (_, still_there) = settle_incoming_deletes(&self.db, &SystemFs, &self.api, &self.removes, &self.root)
             .await
             .unwrap();
         for entry in &still_there {
@@ -394,7 +395,7 @@ async fn an_unanswered_check_leaves_the_delete_staged() {
     let (api, _api_db) = crate::api::authed_for("http://127.0.0.1:9".into(), "token");
     w.api = api;
 
-    assert!(settle_incoming_deletes(&w.db, &w.api, &w.removes, &w.root).await.is_err());
+    assert!(settle_incoming_deletes(&w.db, &SystemFs, &w.api, &w.removes, &w.root).await.is_err());
     assert!(w.abs("/d.txt").exists());
     assert_eq!(w.db.list_pending_incoming_deletes("r1").unwrap().len(), 1);
 }
@@ -417,6 +418,6 @@ async fn a_local_move_onto_a_staged_path_is_not_flushed_away() {
     apply_tombstone(&w.db, "r1", &gone("/old.txt", "id-new"), Some(&Taken::default())).unwrap();
     assert!(w.db.list_pending_incoming_deletes("r1").unwrap().is_empty());
     w.db.mark_pending_incoming_delete("r1", "/old.txt").unwrap();
-    settle_incoming_deletes(&w.db, &w.api, &w.removes, &w.root).await.unwrap();
+    settle_incoming_deletes(&w.db, &SystemFs, &w.api, &w.removes, &w.root).await.unwrap();
     assert!(w.abs("/old.txt").exists(), "held until the server has the move");
 }

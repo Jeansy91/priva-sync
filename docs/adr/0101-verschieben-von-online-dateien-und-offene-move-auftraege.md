@@ -372,17 +372,53 @@ sie waren. Windows nimmt dabei nur die In-Sync-Marke weg. Wer dann nach Größe 
 Zeit neu markiert, leert beim „Speicherplatz freigeben“ den neuen Inhalt, und
 zurück kommt der alte.
 
-- Ohne In-Sync-Marke wird vor dem Markieren und vor dem Leeren der Inhalt über
-  dasselbe Handle gehasht und mit dem `server_hash` der Zeile verglichen. Nur bei
-  Gleichheit wird markiert oder geleert; sonst wird die Zeile „pending“ und die
-  Änderung hochgeladen. Ohne `server_hash` geschieht nichts.
+- Ohne In-Sync-Marke wird vor dem Markieren und vor dem Leeren der Inhalt
+  gehasht und mit dem `server_hash` der Zeile verglichen. Nur bei Gleichheit wird
+  markiert oder geleert; sonst wird die Zeile „pending“ und die Änderung
+  hochgeladen. Ohne `server_hash` geschieht nichts.
+- Gehasht wird ohne exklusives Handle und ohne Gate: Bei mehreren Gigabyte darf
+  kein anderes Programm so lange ausgesperrt sein. Vorher werden Identität,
+  Größe und `ChangeTime` (Unix: `ctime`) gemerkt und unter dem kurzen exklusiven
+  Handle verglichen. Jedes Schreiben ändert `ChangeTime`, auch eines, das die
+  Änderungszeit zurücksetzt. Weicht etwas ab, geschieht nichts.
 - Walk und Watcher lesen eine nach Größe und Zeit unveränderte Datei ebenfalls,
   wenn ihrem Platzhalter die Marke fehlt.
-- Gehasht wird ohne das Gate; unter dem Gate wird die Zeile erneut geprüft.
+- Unter dem Gate wird die Zeile erneut geprüft.
 - Auch nach Umbenennen, Upload und Download fehlt die Marke zunächst. Dann wird
   einmal gehasht.
 - Eine Datei, die kein Platzhalter ist, wird so nicht bemerkt. Geleert wird sie
   aber auch nicht ungelesen.
+
+## Nachtrag: der Server überschreibt und löscht nur, was unverändert ist
+
+- Vor dem Löschen: Lokale Bytes ohne In-Sync-Marke, oder mit anderer Größe oder
+  Zeit als in der Zeile, werden gehasht (ohne Gate) und mit `server_hash`
+  verglichen. Mit Marke wird nicht gelesen, damit Massenlöschungen schnell
+  bleiben.
+- Eine veränderte Datei bleibt liegen und wird als neue hochgeladen. Unter einem
+  gelöschten Ordner wird sie wie bisher eine nie hochgeladene Datei neben den
+  Ordner in eine `.conflict`-Kopie gerettet, ebenso eine Datei ohne Zeile.
+  Scheitert die Kopie, bleibt der Ordner.
+- Vor dem Überschreiben: Was beurteilt wurde, muss beim Schreiben noch dasselbe
+  sein (Stempel wie oben), sonst wird die Änderung später erneut angewendet.
+  Lokale Bytes ohne Zeile gelten als lokale Änderung (Konfliktweg).
+- Ein Walk hebt ein vorgemerktes Löschen nicht auf, wenn die Datei unverändert
+  ist. Sonst ging es verloren, solange die Seite noch lief oder die
+  Massenlöschung auf Bestätigung wartete.
+- Bewusst verworfen wird nur die Änderung in einer schreibgeschützten Freigabe
+  (ADR-0011).
+
+## Bekannte Grenzen
+
+- Verschwindet ein Ordner, der keine eigene Ordnerzeile hat, bemerkt der Walk die
+  Zeilen darunter nicht; sie bleiben „synced“. Es geht kein Inhalt verloren, der
+  Server behält eine Kopie. Im Walk wird das nicht geändert: Zeilen auf Verdacht
+  als verschwunden vorzumerken, könnte Dateien am Server löschen.
+- Vereinzelt behält der Server nach überlappenden Aktionen eine Kopie einer
+  Datei, die lokal woanders liegt.
+- Zwischen dem letzten Blick und dem Schreiben oder Löschen bleibt ein sehr
+  kurzes Fenster. Ein Programm, das auch `ChangeTime` zurücksetzt, wird nicht
+  bemerkt.
 
 ## Referenzen
 

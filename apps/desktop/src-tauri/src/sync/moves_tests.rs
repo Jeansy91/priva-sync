@@ -3619,3 +3619,178 @@ async fn a_watcher_event_stages_a_file_written_to_with_size_and_time_kept() {
 
     w.assert_to_be_uploaded("/container.bin", &content);
 }
+
+#[tokio::test]
+async fn a_write_after_the_hash_keeps_the_file_from_being_marked_or_freed() {
+    let w = World::new().await;
+    w.hydrated("/container.bin");
+    let path = w.abs("/container.bin");
+    // No mark, the server's bytes: as after a rename there and back.
+    let id = w.fs.identity(&path).unwrap();
+    w.fs.marked.lock().unwrap().insert(id, false);
+
+    for free in [false, true] {
+        let written = path.clone();
+        let time = path.metadata().unwrap().modified().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        *w.fs.after_hash.lock().unwrap() = Some(Box::new(move || {
+            std::fs::write(&written, vec![b'x'; before.len()]).unwrap();
+            std::fs::File::options().write(true).open(&written).unwrap().set_modified(time).unwrap();
+        }));
+
+        if free {
+            let kept = moves::free_up_with(&w.db, &*w.fs, Path::new(&w.root.local_path), |_, _| Ok(()));
+            assert_eq!(kept.unsynced, 1);
+        } else {
+            moves::mark_synced(&w.db, &*w.fs, "root-1", &path, "/container.bin").unwrap();
+        }
+
+        assert!(w.fs.after_hash.lock().unwrap().is_none(), "not hashed");
+        assert!(!w.fs.is_dehydrated(&path));
+        assert!(!w.fs.is_in_sync(&path));
+        // The server's bytes again for the second round.
+        std::fs::write(&path, "content of /container.bin").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+    }
+}
+
+// ── the server deletes or changes what was written to unnoticed ──────────────
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Edit { None, KeepingSizeAndTime, Ordinary }
+
+impl World {
+    fn edit(&self, rel: &str, edit: Edit) -> Vec<u8> {
+        match edit {
+            Edit::None => std::fs::read(self.abs(rel)).unwrap(),
+            Edit::KeepingSizeAndTime => self.edit_keeping_size_and_time(rel),
+            Edit::Ordinary => {
+                std::fs::write(self.abs(rel), "something longer, written by the user").unwrap();
+                std::fs::read(self.abs(rel)).unwrap()
+            }
+        }
+    }
+
+    /// The pull: the feed's tombstone, and the end of the cycle.
+    async fn server_deletes(&mut self, rel: &str) -> super::reconcile_incoming_delete::FlushOutcome {
+        self.db.mark_pending_incoming_delete("root-1", rel).unwrap();
+        let _stat = self.server.mock("POST", "/api/v1/sync-roots/srv-1/files/stat")
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({"results": [{"path": rel, "found": false}]}).to_string())
+            .create_async().await;
+        super::reconcile_incoming_delete::settle_incoming_deletes(
+            &self.db, &*self.fs, &self.api, &self.removes, &self.root,
+        ).await.unwrap().0
+    }
+}
+
+#[tokio::test]
+async fn a_server_delete_takes_only_what_was_not_written_to() {
+    for edit in [Edit::None, Edit::KeepingSizeAndTime, Edit::Ordinary] {
+        for walked in [false, true] {
+            let mut w = World::new().await;
+            w.hydrated("/a.bin");
+            let content = w.edit("/a.bin", edit);
+            if walked {
+                w.walk();
+            }
+
+            w.server_deletes("/a.bin").await;
+
+            if edit == Edit::None {
+                assert!(!w.abs("/a.bin").exists(), "{edit:?} {walked}");
+                assert!(w.db.get_file("root-1", "/a.bin").unwrap().is_none());
+            } else {
+                assert_eq!(std::fs::read(w.abs("/a.bin")).unwrap(), content, "{edit:?} {walked}");
+                let row = w.db.get_file("root-1", "/a.bin").unwrap().unwrap();
+                // As a new file: nothing of the deleted one is left on the row.
+                assert_eq!((row.sync_status, row.server_hash), (SyncStatus::Pending, None), "{edit:?} {walked}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_server_delete_of_a_folder_keeps_what_was_written_to() {
+    for edit in [Edit::None, Edit::KeepingSizeAndTime, Edit::Ordinary] {
+        for tracked in [true, false] {
+            if !tracked && edit != Edit::None {
+                continue;
+            }
+            let mut w = World::new().await;
+            w.folder("/docs", true);
+            w.hydrated("/docs/a.bin");
+            if !tracked {
+                // A file nobody has noticed yet.
+                std::fs::write(w.abs("/docs/new.txt"), "not yet staged").unwrap();
+            }
+            let content = w.edit("/docs/a.bin", edit);
+
+            let outcome = w.server_deletes("/docs").await;
+
+            assert!(!w.abs("/docs").exists(), "{edit:?}");
+            let kept: Vec<_> = outcome.rescued.iter()
+                .map(|(rel, copy)| (rel.as_str(), std::fs::read(copy).unwrap()))
+                .collect();
+            let expected = match (tracked, edit) {
+                (false, _) => vec![("/docs/new.txt", b"not yet staged".to_vec())],
+                (true, Edit::None) => vec![],
+                (true, _) => vec![("/docs/a.bin", content)],
+            };
+            assert_eq!(kept, expected, "{edit:?} {tracked}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn server_content_does_not_go_over_what_was_written_meanwhile() {
+    use super::reconcile::{ensure_unchanged, seen_file};
+    for edit in [Edit::None, Edit::KeepingSizeAndTime, Edit::Ordinary] {
+        let w = World::new().await;
+        w.hydrated("/a.bin");
+        let path = w.abs("/a.bin");
+        let seen = seen_file(&*w.fs, &path);
+
+        w.edit("/a.bin", edit);
+
+        assert_eq!(ensure_unchanged(&*w.fs, &path, &seen).is_ok(), edit == Edit::None, "{edit:?}");
+    }
+    // And one that was not there when the change was judged.
+    let w = World::new().await;
+    let path = w.abs("/new.bin");
+    let seen = seen_file(&*w.fs, &path);
+    std::fs::write(&path, "the user's").unwrap();
+    assert!(ensure_unchanged(&*w.fs, &path, &seen).is_err());
+}
+
+#[tokio::test]
+async fn a_server_change_over_an_edited_or_unknown_file_is_a_conflict() {
+    use super::LocalChange;
+    for edit in [Edit::None, Edit::KeepingSizeAndTime, Edit::Ordinary] {
+        let w = World::new().await;
+        w.hydrated("/a.bin");
+        w.edit("/a.bin", edit);
+        let hash = super::hash_file(&w.abs("/a.bin")).unwrap();
+
+        let change = super::local_change_of(&w.db, "root-1", "/a.bin", Some(&hash)).unwrap();
+
+        let expected = if edit == Edit::None { LocalChange::None } else { LocalChange::Modified };
+        assert_eq!(change, expected, "{edit:?}");
+    }
+    let w = World::new().await;
+    let change = super::local_change_of(&w.db, "root-1", "/unknown.bin", Some(b"hash")).unwrap();
+    assert_eq!(change, LocalChange::Modified);
+}
+
+#[tokio::test]
+async fn a_walk_leaves_a_staged_server_delete_staged() {
+    let mut w = World::new().await;
+    w.hydrated("/a.bin");
+    w.db.mark_pending_incoming_delete("root-1", "/a.bin").unwrap();
+
+    // Before the flush, as during a long pull or while the user is asked.
+    w.walk();
+    w.server_deletes("/a.bin").await;
+
+    assert!(!w.abs("/a.bin").exists());
+}

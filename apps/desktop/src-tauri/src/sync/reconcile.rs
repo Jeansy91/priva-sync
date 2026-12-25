@@ -13,7 +13,7 @@ use tauri::Emitter;
 
 use crate::cloud_files::{self, PlaceholderInfo};
 use crate::db::SyncRootEntry;
-use super::local_fs::{LocalFs, SystemFs};
+use super::local_fs::{LocalFs, Stamp, SystemFs};
 use crate::db::LocalDb;
 use super::{mark_server_initiated_remove, moves, refresh_identity, LocalChange, SyncEngine, adopt_server_files, apply_server_dir_entry, hash_file, TransferOp, CHANGES_PAGE_LIMIT, RETRY_STAT_BATCH_SIZE};
 use super::engine_placeholders::record_dirty_dirs;
@@ -248,7 +248,7 @@ impl SyncEngine {
         }
 
         let (outcome, still_there) = settle_incoming_deletes(
-            &self.db, &self.api, &self.server_initiated_removes, root,
+            &self.db, &SystemFs, &self.api, &self.server_initiated_removes, root,
         )
         .await?;
         for entry in &still_there {
@@ -652,6 +652,8 @@ impl SyncEngine {
             }
         }
 
+        // What is judged here; nothing is written once it is something else.
+        let seen = seen_file(&SystemFs, &local_path);
         let local_hash = if !entry.is_deleted && !entry.is_dir && local_path.exists()
             && !is_placeholder_only
         {
@@ -723,7 +725,7 @@ impl SyncEngine {
                         entry.path,
                     ),
                 );
-                self.download_server_entry(root, entry, &local_path).await
+                self.download_server_entry(root, entry, &local_path, &seen).await
             }
             ServerChangeAction::AlreadyInSync => {
                 // Already in sync — just make sure the DB reflects it. The
@@ -748,7 +750,7 @@ impl SyncEngine {
                 }
                 Ok(())
             }
-            ServerChangeAction::Download => self.download_server_entry(root, entry, &local_path).await,
+            ServerChangeAction::Download => self.download_server_entry(root, entry, &local_path, &seen).await,
         }
     }
 
@@ -760,6 +762,7 @@ impl SyncEngine {
         root: &SyncRootEntry,
         entry: &crate::api::ServerFileEntry,
         local_path: &Path,
+        seen: &Option<Stamp>,
     ) -> Result<()> {
         // On Windows (CF API): always create a placeholder first so the file
         // appears in File Explorer immediately, even before it is downloaded.
@@ -785,6 +788,7 @@ impl SyncEngine {
                 if !local_path.exists() && self.db.get_file(&root.id, &entry.path)?.is_some() {
                     info!("placeholder created again for '{}'", entry.path);
                 }
+                ensure_unchanged(&SystemFs, local_path, seen)?;
                 let outcome = cloud_files::ensure_placeholder(
                     local_path,
                     &PlaceholderInfo {
@@ -829,7 +833,7 @@ impl SyncEngine {
             if outcome == cloud_files::PlaceholderOutcome::NeedsFullDownload {
                 let ep = entry.path.clone();
                 let lp = local_path.to_path_buf();
-                with_retry(&ep, || self.download_file(root, &ep, &lp, ExpectedContent::from_entry(entry))).await?;
+                with_retry(&ep, || self.download_file(root, &ep, &lp, ExpectedContent::from_entry(entry), seen)).await?;
                 return Ok(());
             }
 
@@ -878,7 +882,7 @@ impl SyncEngine {
         } else {
             let ep = entry.path.clone();
             let lp = local_path.to_path_buf();
-            with_retry(&ep, || self.download_file(root, &ep, &lp, ExpectedContent::from_entry(entry))).await?;
+            with_retry(&ep, || self.download_file(root, &ep, &lp, ExpectedContent::from_entry(entry), seen)).await?;
         }
         Ok(())
     }
@@ -889,6 +893,7 @@ impl SyncEngine {
         server_path: &str,
         local_path: &Path,
         expected: ExpectedContent<'_>,
+        seen: &Option<Stamp>,
     ) -> Result<()> {
         // A snapshot rather than the locked client: the transfer can run for
         // minutes, and nothing else should have to wait behind it for the API
@@ -905,6 +910,7 @@ impl SyncEngine {
         let (hash, size) = (staged.hash.clone(), staged.size);
         // A move may have come up during the transfer.
         write_gated(&self.db, &SystemFs, root, local_path, server_path, move || {
+            ensure_unchanged(&SystemFs, local_path, seen)?;
             staged.publish(local_path)?;
 
             let mtime = local_path.metadata()?
@@ -979,6 +985,18 @@ impl SyncEngine {
 /// the server, undoing the move locally. The cursor keeps the rest for later.
 pub(super) fn another_page(db: &crate::db::LocalDb, root_id: &str) -> bool {
     !moves::has_remote_work(db, root_id)
+}
+
+/// The stamp of the bytes at `path`; `None` when there are none.
+pub(super) fn seen_file(fs: &dyn LocalFs, path: &Path) -> Option<Stamp> {
+    (path.is_file() && !fs.is_dehydrated(path)).then(|| fs.stamp(path).ok()).flatten()
+}
+
+/// Server content goes only over what was judged: a download takes long, and
+/// the user writes meanwhile. The change is applied again later.
+pub(super) fn ensure_unchanged(fs: &dyn LocalFs, path: &Path, seen: &Option<Stamp>) -> Result<()> {
+    anyhow::ensure!(seen_file(fs, path) == *seen, "'{}' has been written to meanwhile", path.display());
+    Ok(())
 }
 
 /// Whether a live entry may be applied to the file at `path`. Not while

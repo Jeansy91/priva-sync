@@ -27,7 +27,7 @@ use crate::api::{AuthedApi, FileStatEntry, MoveOutcome};
 use crate::db::{LocalDb, LocalFile, MoveOp, SyncRootEntry, SyncStatus};
 
 use super::ignore::IgnoreMatcher;
-use super::local_fs::{Held, find, LocalFs, Location};
+use super::local_fs::{Held, find, LocalFs, Location, Stamp};
 use super::paths::{relative_path, resolve_row_path, row_key};
 
 /// What became of the file of a row that is missing from its path.
@@ -490,15 +490,9 @@ pub(super) fn mark_synced(db: &LocalDb, fs: &dyn LocalFs, root_id: &str, path: &
         Ok(db.get_file(root_id, rel)?.filter(|r| !r.is_dir && r.sync_status == SyncStatus::Synced))
     };
     // Marked already: nothing to do, and nothing to open.
-    if in_sync_row()?.is_none() || fs.is_in_sync(path) {
-        return Ok(());
-    }
+    let Some(row) = in_sync_row()?.filter(|_| !fs.is_in_sync(path)) else { return Ok(()) };
+    let read = read_to_compare(fs, &row, path)?;
     let mut held = fs.hold(path)?;
-    // Read without the gate: a large file takes long.
-    let read = match in_sync_row()? {
-        Some(row) if !fs.is_dehydrated(path) => content_to_compare(&row, &mut *held)?,
-        _ => None,
-    };
     let _gate = db.gate();
     let Some(row) = in_sync_row()? else { return Ok(()) };
     if row.file_identity.as_deref().is_some_and(|own| own != held.identity()) {
@@ -508,7 +502,7 @@ pub(super) fn mark_synced(db: &LocalDb, fs: &dyn LocalFs, root_id: &str, path: &
         return held.mark_in_sync(&row.path);
     }
     if row.size == held.size() && row.mtime == held.mtime() {
-        match server_has_bytes(&row, &*held, read.as_deref()) {
+        match server_has_bytes(&row, &*held, read.as_ref())? {
             Some(true) => held.mark_in_sync(&row.path)?,
             Some(false) => stage_unnoticed_edit(db, root_id, &row.path, &*held)?,
             None => {}
@@ -517,21 +511,56 @@ pub(super) fn mark_synced(db: &LocalDb, fs: &dyn LocalFs, root_id: &str, path: &
     Ok(())
 }
 
-/// The hash of a held file, where it is needed: it has no in-sync mark, and its
-/// row would call it in sync by size and time.
-fn content_to_compare(row: &LocalFile, held: &mut dyn Held) -> Result<Option<Vec<u8>>> {
-    let asked = !held.in_sync() && row.size == held.size() && row.mtime == held.mtime();
-    Ok(if asked { Some(held.hash()?) } else { None })
+/// The hash of a file and what it looked like before it was read. Read with
+/// nobody kept out; whoever acts on it checks the stamp again.
+pub(super) struct Read {
+    pub stamp: Stamp,
+    pub hash:  Vec<u8>,
+}
+
+pub(super) fn read_unheld(fs: &dyn LocalFs, path: &Path) -> Result<Read> {
+    let stamp = fs.stamp(path)?;
+    Ok(Read { stamp, hash: fs.hash(path)? })
+}
+
+/// [`read_unheld`] where it is needed: the file has its bytes, no in-sync mark,
+/// and its row would call it in sync by size and time.
+fn read_to_compare(fs: &dyn LocalFs, row: &LocalFile, path: &Path) -> Result<Option<Read>> {
+    let meta = path.metadata()?;
+    let mtime = meta.modified()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let asked = !fs.is_dehydrated(path) && !fs.is_in_sync(path)
+        && row.size == meta.len() as i64 && row.mtime == mtime;
+    Ok(if asked { Some(read_unheld(fs, path)?) } else { None })
 }
 
 /// Whether the server has exactly the bytes of a held file whose size and time
-/// are its row's; `None` when nothing tells.
-fn server_has_bytes(row: &LocalFile, held: &dyn Held, read: Option<&[u8]>) -> Option<bool> {
+/// are its row's; `None` when nothing tells, as after a write since `read`.
+fn server_has_bytes(row: &LocalFile, held: &dyn Held, read: Option<&Read>) -> Result<Option<bool>> {
     if held.in_sync() {
-        return Some(true);
+        return Ok(Some(true));
     }
-    let server = row.server_hash.as_deref().filter(|h| !h.is_empty())?;
-    Some(read? == server)
+    let Some(server) = row.server_hash.as_deref().filter(|h| !h.is_empty()) else { return Ok(None) };
+    let Some(read) = read else { return Ok(None) };
+    Ok((held.stamp()? == read.stamp).then(|| read.hash == server))
+}
+
+/// Whether dropping or replacing the bytes at `path`, where `row` stands, would
+/// lose something the server never had. `None` when only reading the file tells,
+/// and `read` is missing or older than the last write to it.
+pub(super) fn has_local_change(
+    fs: &dyn LocalFs, row: Option<&LocalFile>, path: &Path, read: Option<&Read>,
+) -> Result<Option<bool>> {
+    if fs.is_dehydrated(path) {
+        return Ok(Some(false));
+    }
+    let Some(row) = row else { return Ok(Some(true)) };
+    // Marked in sync, nothing has been written: deleting many stays cheap.
+    if fs.is_in_sync(path) && untouched(row, path) {
+        return Ok(Some(false));
+    }
+    let Some(server) = row.server_hash.as_deref().filter(|h| !h.is_empty()) else { return Ok(Some(true)) };
+    let Some(read) = read else { return Ok(None) };
+    Ok((fs.stamp(path)? == read.stamp).then(|| read.hash != server))
 }
 
 fn stage_unnoticed_edit(db: &LocalDb, root_id: &str, rel: &str, held: &dyn Held) -> Result<()> {
@@ -1040,7 +1069,7 @@ pub(super) fn claim_online_only(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootE
 /// exactly them for the row of this very file. Freeing anything else leaves a
 /// placeholder nothing can fill.
 fn safe_to_free(
-    db: &LocalDb, root: &SyncRootEntry, path: &Path, held: &dyn Held, read: Option<&[u8]>,
+    db: &LocalDb, root: &SyncRootEntry, path: &Path, held: &dyn Held, read: Option<&Read>,
 ) -> Result<bool> {
     let _gate = db.gate();
     let rel = row_key(db, &root.id, Path::new(&root.local_path), path)?;
@@ -1062,7 +1091,7 @@ fn safe_to_free(
     if !its {
         return Ok(false);
     }
-    let server = server_has_bytes(&row, held, read);
+    let server = server_has_bytes(&row, held, read)?;
     if server == Some(false) {
         stage_unnoticed_edit(db, &root.id, &rel, held)?;
     }
@@ -1108,22 +1137,22 @@ pub(super) fn free_up_with(
                 let _gate = db.gate();
                 repoint_synced(db, fs, at);
             }
+            // Read before it is held: a large file takes long.
+            let read = match rel.as_ref().ok().and_then(|rel| db.get_file(&root.id, rel).ok().flatten()) {
+                Some(row) if !unsettled && row.sync_status == SyncStatus::Synced => {
+                    read_to_compare(fs, &row, at).unwrap_or(None)
+                }
+                _ => None,
+            };
             // Looked at and freed on one handle: the user may put another
             // file under this name at any moment.
             let held = fs.hold(at);
             match (held, rel) {
                 (Ok(mut held), Ok(rel)) => {
-                    // Read without the gate: a large file takes long.
-                    let read = match db.get_file(&root.id, &rel) {
-                        Ok(Some(row)) if !unsettled && row.sync_status == SyncStatus::Synced => {
-                            content_to_compare(&row, &mut *held).unwrap_or(None)
-                        }
-                        _ => None,
-                    };
                     // Nothing is recorded between the last look and the bytes going.
                     let _gate = db.gate();
                     let settled = !unsettled && db.list_vacated(&root.id).is_ok_and(|rows| rows.is_empty());
-                    if settled && safe_to_free(db, root, at, &*held, read.as_deref()).unwrap_or(false) {
+                    if settled && safe_to_free(db, root, at, &*held, read.as_ref()).unwrap_or(false) {
                         if let Err(e) = held.free(&rel) {
                             warn!("cannot free up '{}': {e:#}", at.display());
                             kept.failed += 1;

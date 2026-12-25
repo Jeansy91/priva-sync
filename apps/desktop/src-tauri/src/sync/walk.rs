@@ -989,8 +989,14 @@ fn reconcile_one_file_entry(
     }
     if let Ok(Some(known)) = db.get_file(&root.id, &rel) {
         if known.server_hash.as_deref() == Some(hash.as_slice()) {
+            // A delete the server asks for stays staged until its flush: that
+            // waits for the end of the pull, or for the user's word.
+            let status = match known.sync_status {
+                SyncStatus::PendingIncomingDelete => SyncStatus::PendingIncomingDelete,
+                _ => SyncStatus::Synced,
+            };
             let _ = db.upsert_file(
-                &root.id, &rel, size, mtime, &hash, SyncStatus::Synced,
+                &root.id, &rel, size, mtime, &hash, status,
                 known.server_hash.as_deref(),
             );
             scope.record_identity_of(&rel, local_path, seen.as_ref().and_then(|s| s.identity()));

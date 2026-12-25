@@ -47,6 +47,9 @@ use super::reconcile::{
     take_unchanged_content, write_gated, PageOutdated,
 };
 use super::reconcile_incoming_delete::{settle_incoming_deletes, Taken};
+use super::download::StagedDownload;
+use super::failure::materialise_conflict;
+use super::{local_change_of, LocalChange};
 use super::resolve_disappeared::resolve_disappeared_for_root;
 use super::transfer_decide::upload_is_settled;
 use super::walk::reconcile_local_with;
@@ -330,6 +333,9 @@ struct Ops {
     /// for an answer. Held to contents only: what is moved meanwhile may end up
     /// under a free name next to the one the user gave it.
     in_flight:     bool,
+    /// Once the client is quiet, another client deletes or changes a file the
+    /// user may just have written to unnoticed.
+    other_client:  bool,
 }
 
 /// What became of a live entry.
@@ -381,6 +387,8 @@ struct Case {
     late:     Rng,
     /// Draws for edits that keep a file's size and time, apart as well.
     keep:     Rng,
+    /// Set once another client has acted: live entries may differ then.
+    others:   bool,
     /// Draws for users acting within a step of the client.
     race:     Rng,
     /// The file and its target of the race that is armed.
@@ -441,6 +449,7 @@ impl Case {
             _area: area, base, bin, db, fs, root, server, api,
             removes: Default::default(), intended: BTreeMap::new(), events: VecDeque::new(),
             faults: Vec::new(), loose: ops.folder_rename || ops.in_flight, cursor: 0, ops, users: 0, retry: Vec::new(), names: 0, rng, log: Vec::new(),
+            others: false,
             late: Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1), keep: Rng(seed.wrapping_mul(0x9FB2_1C65_1E98_DF25) | 1),
             race: Rng(seed.wrapping_mul(0x8CB9_2BA7_2F3D_8DD7) | 1), racing: None, raced: Vec::new(), legacy: Vec::new(), struck: false,
             requests: Some(requests), flight: Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407) | 1),
@@ -683,7 +692,7 @@ impl Case {
     /// Now and then a file replaces another while the client is in the middle
     /// of a step: its next look at the disk differs from the last one.
     fn arm_race(&mut self, to: Option<String>) {
-        if !self.race.chance(12) || self.fs.race.lock().unwrap().is_some() {
+        if self.others || !self.race.chance(12) || self.fs.race.lock().unwrap().is_some() {
             return;
         }
         let files = self.files();
@@ -1069,7 +1078,8 @@ impl Case {
         }
         self.meanwhile();
         let (db, api, removes, root) = (self.db.clone(), self.api.clone(), self.removes.clone(), self.root.clone());
-        self.while_asked(async move { settle_incoming_deletes(&db, &api, &removes, &root).await }).await.unwrap();
+        let fs = self.fs.clone();
+        self.while_asked(async move { settle_incoming_deletes(&db, &*fs, &api, &removes, &root).await }).await.unwrap();
     }
 
     /// `apply_server_change` for a file, up to where it would transfer bytes:
@@ -1125,10 +1135,112 @@ impl Case {
             if let Some(version) = entry.server_version {
                 self.db.set_server_version("root-1", &entry.path, version).unwrap();
             }
+        } else if local.is_some() && self.others {
+            self.apply_changed(entry, &path, local.as_deref());
         } else if local.is_some() {
             self.faults.push(format!("pull would treat {} as changed on the server", entry.path));
         }
+        if local.is_none() && self.others {
+            let hash = hex::decode(entry.content_hash.as_deref().unwrap()).unwrap();
+            self.db.upsert_synced_with_version("root-1", &entry.path, entry.size, 0, &hash, entry.server_version.unwrap()).unwrap();
+        }
         Applied::Done
+    }
+
+    /// The rest of `apply_server_change` for a changed file with local bytes:
+    /// a conflict for an edited one, a download over any other.
+    fn apply_changed(&mut self, entry: &ServerFileEntry, path: &std::path::Path, local: Option<&str>) {
+        let local = hex::decode(local.unwrap()).unwrap();
+        let content = {
+            let s = self.server.lock().unwrap();
+            s.rows[s.live(&entry.path).unwrap()].content.clone()
+        };
+        let change = local_change_of(&self.db, "root-1", &entry.path, Some(&local)).unwrap();
+        let winner = StagedDownload::staged_for_test(path, &content);
+        let persist = |hash: &[u8], size: i64| {
+            let version = entry.server_version.unwrap();
+            self.db.upsert_synced_with_version("root-1", &entry.path, size, 0, hash, version)
+        };
+        if change == LocalChange::Modified {
+            self.log.push(format!("  pull: conflict at {}", entry.path));
+            materialise_conflict(&self.db, "root-1", &entry.path, path, winner, None, persist, |_| {}).unwrap();
+        } else {
+            self.log.push(format!("  pull downloads {}", entry.path));
+            winner.publish(path).unwrap();
+            persist(blake3::hash(&content).as_bytes(), content.len() as i64).unwrap();
+        }
+        self.db.set_file_identity("root-1", &entry.path, &self.fs.identity(path).unwrap()).unwrap();
+        self.fs.note_marked(&crate::identity::read(path).unwrap(), path);
+    }
+
+    /// Another client deletes or changes a file while the user has written to
+    /// it, keeping size and time or not, or has left it alone. What the user
+    /// wrote stays; what was left alone follows the server.
+    async fn another_client(&mut self) -> Result<(), Failure> {
+        self.others = true;
+        self.fs.race.lock().unwrap().take();
+        let Some(rel) = self.keep.pick(&self.files()) else { return Ok(()) };
+        let path = self.abs(&rel);
+        let edit = self.keep.below(3);
+        let delete = self.keep.chance(50);
+        let identity = self.fs.identity(&path).unwrap();
+        let online = self.fs.dehydrated.lock().unwrap().contains(&identity);
+        let mut content = self.intended[&rel].clone();
+        if edit > 0 {
+            // Opening it hydrates it.
+            self.fs.dehydrated.lock().unwrap().remove(&identity);
+            let time = path.metadata().unwrap().modified().unwrap();
+            if edit == 1 {
+                content.fill(b'~');
+                std::fs::write(&path, &content).unwrap();
+                std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+            } else {
+                content.extend_from_slice(b" and more");
+                self.write(&rel, &content);
+            }
+        }
+        let theirs = b"written by another client".to_vec();
+        {
+            let mut s = self.server.lock().unwrap();
+            let Some(i) = s.live(&rel) else { return Ok(()) };
+            let seq = s.next();
+            let row = &mut s.rows[i];
+            row.seq = seq;
+            row.version += 1;
+            if delete {
+                row.deleted = true;
+            } else {
+                row.content = theirs.clone();
+            }
+        }
+        self.log.push(format!("another client {} {rel}, the user's edit: {edit}", if delete { "deletes" } else { "changes" }));
+        // The pull may come before anyone has noticed the edit.
+        let mut walk_first = self.keep.chance(50);
+        for _ in 0..8 {
+            if walk_first {
+                self.walk();
+            }
+            walk_first = true;
+            self.pull().await;
+            self.resolve().await;
+            self.upload().await;
+        }
+        let disk = self.disk();
+        let on_server: Vec<Vec<u8>> = self.server.lock().unwrap().rows.iter()
+            .filter(|r| !r.deleted && !r.is_dir).map(|r| r.content.clone()).collect();
+        if edit > 0 {
+            if !disk.values().any(|c| *c == content) {
+                return Err(format!("the edit of {rel} is gone"));
+            }
+            if delete && !on_server.contains(&content) {
+                return Err(format!("the edit of the deleted {rel} never reached the server"));
+            }
+        } else if delete && path.exists() {
+            return Err(format!("{rel} is still there"));
+        } else if !delete && !online && disk.get(&rel) != Some(&theirs) {
+            return Err(format!("{rel} has not got the server's content"));
+        }
+        Ok(())
     }
 
     /// The user and the watcher do not wait for a page to be applied.
@@ -1444,7 +1556,13 @@ impl Case {
 fn scenario(seed: u64, db: &Arc<LocalDb>, api: &AuthedApi, server: &Shared, runtime: &tokio::runtime::Runtime, ops: Ops) -> Result<(), Failure> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut case = Case::new(seed, db.clone(), api.clone(), server.clone(), ops);
-        let outcome = runtime.block_on(case.run(ops));
+        let outcome = runtime.block_on(async {
+            case.run(ops).await?;
+            if ops.other_client {
+                case.another_client().await?;
+            }
+            Ok::<_, Failure>(())
+        });
         outcome.map_err(|why| {
             let calls = server.lock().unwrap().calls.join("\n  ");
             format!("{why}\n  {}\n server:\n  {calls}", case.log.join("\n  "))
@@ -1528,7 +1646,12 @@ fn random_scenarios_by_events_alone_with_requests_in_flight_keep_every_content()
 
 #[test]
 fn random_scenarios_by_events_alone_with_folder_renames_and_requests_in_flight_keep_every_content() {
-    random_scenarios(Ops { folder_rename: true, events_only: true, in_flight: true });
+    random_scenarios(Ops { folder_rename: true, events_only: true, in_flight: true, ..Ops::default() });
+}
+
+#[test]
+fn what_another_client_does_never_takes_an_unnoticed_edit() {
+    random_scenarios(Ops { other_client: true, ..Ops::default() });
 }
 
 fn random_scenarios(ops: Ops) {

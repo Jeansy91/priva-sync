@@ -36,6 +36,17 @@ pub(crate) trait LocalFs: Send + Sync {
     /// Windows takes it away on a write or a rename. `false` when that cannot
     /// be told.
     fn lost_in_sync(&self, path: &Path) -> bool;
+    /// What tells a later look whether the file has been written to, asked
+    /// without keeping anyone out.
+    fn stamp(&self, path: &Path) -> io::Result<Stamp> {
+        let meta = path.metadata()?;
+        Ok(Stamp { identity: self.identity(path)?, size: meta.len() as i64, changed: changed(path, &meta)? })
+    }
+    /// The hash of the file at `path`, read with full sharing: a large file
+    /// takes long, and nobody is to wait for that.
+    fn hash(&self, path: &Path) -> anyhow::Result<Vec<u8>> {
+        super::hash_file(path)
+    }
     /// The server path stored in a placeholder's identity blob.
     fn placeholder_path(&self, path: &Path) -> Option<String>;
     /// Point a placeholder's identity blob at `rel`; no-op for anything else.
@@ -46,6 +57,26 @@ pub(crate) trait LocalFs: Send + Sync {
     fn hold<'a>(&'a self, path: &Path) -> anyhow::Result<Box<dyn Held + 'a>>;
 }
 
+/// A file as it was at one look. `changed` moves with every write, also one
+/// that keeps size and modification time: `ChangeTime` on Windows, `ctime` else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    pub identity: Vec<u8>,
+    pub size:     i64,
+    pub changed:  i64,
+}
+
+#[cfg(windows)]
+fn changed(path: &Path, _meta: &std::fs::Metadata) -> io::Result<i64> {
+    cloud_files::change_time(path)
+}
+
+#[cfg(not(windows))]
+fn changed(_path: &Path, meta: &std::fs::Metadata) -> io::Result<i64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec()))
+}
+
 /// A file [`LocalFs::hold`] keeps to itself.
 pub(crate) trait Held {
     fn identity(&self) -> &[u8];
@@ -54,8 +85,8 @@ pub(crate) trait Held {
     fn mtime(&self) -> i64;
     /// Whether it is marked in sync: then nothing has been written to it since.
     fn in_sync(&self) -> bool;
-    /// The hash of its content, read through this very hold.
-    fn hash(&mut self) -> anyhow::Result<Vec<u8>>;
+    /// [`LocalFs::stamp`] of the held file.
+    fn stamp(&self) -> io::Result<Stamp>;
     /// Make it a placeholder for `rel` marked in sync, which lets Windows drop
     /// its bytes: only for a file the server has as it is.
     fn mark_in_sync(&mut self, rel: &str) -> anyhow::Result<()>;
@@ -96,11 +127,12 @@ impl Held for SystemHeld {
         #[cfg(not(windows))]
         false
     }
-    fn hash(&mut self) -> anyhow::Result<Vec<u8>> {
+    fn stamp(&self) -> io::Result<Stamp> {
         #[cfg(windows)]
-        return super::hash_reader(self.file.reader()?);
+        let changed = self.file.change_time()?;
         #[cfg(not(windows))]
-        super::hash_file(&self.path)
+        let changed = changed(&self.path, &self.path.metadata()?)?;
+        Ok(Stamp { identity: self.identity.clone(), size: self.size, changed })
     }
     fn mark_in_sync(&mut self, rel: &str) -> anyhow::Result<()> {
         #[cfg(windows)]
@@ -263,6 +295,22 @@ pub(crate) struct FakeFs {
     holding:        std::sync::atomic::AtomicUsize,
     /// The files "free up space" dropped the bytes of.
     pub freed:      std::sync::Mutex<Vec<Vec<u8>>>,
+    /// What another program does right after a file has been hashed, once.
+    pub after_hash: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// The content stands for `ChangeTime`: the host's clock may not tick between
+/// two writes of a test.
+#[cfg(test)]
+fn fake_stamp(path: &Path) -> io::Result<Stamp> {
+    let content = std::fs::read(path)?;
+    let mut changed = [0; 8];
+    changed.copy_from_slice(&blake3::hash(&content).as_bytes()[..8]);
+    Ok(Stamp {
+        identity: crate::identity::read(path)?,
+        size:     content.len() as i64,
+        changed:  i64::from_le_bytes(changed),
+    })
 }
 
 #[cfg(test)]
@@ -288,8 +336,8 @@ impl Held for FakeHeld<'_> {
     fn in_sync(&self) -> bool {
         self.fs.is_in_sync(&self.path)
     }
-    fn hash(&mut self) -> anyhow::Result<Vec<u8>> {
-        super::hash_file(&self.path)
+    fn stamp(&self) -> io::Result<Stamp> {
+        fake_stamp(&self.path)
     }
     fn mark_in_sync(&mut self, rel: &str) -> anyhow::Result<()> {
         anyhow::ensure!(!self.fs.refuse.load(std::sync::atomic::Ordering::Relaxed), "refused");
@@ -338,6 +386,7 @@ impl FakeFs {
             race:       Default::default(),
             holding:    Default::default(),
             freed:      Default::default(),
+            after_hash: Default::default(),
             holds:      Default::default(),
             identity_reads: Default::default(),
         }
@@ -362,6 +411,18 @@ impl FakeFs {
 impl LocalFs for FakeFs {
     fn can_locate(&self) -> bool {
         true
+    }
+    fn stamp(&self, path: &Path) -> io::Result<Stamp> {
+        fake_stamp(path)
+    }
+    fn hash(&self, path: &Path) -> anyhow::Result<Vec<u8>> {
+        assert_eq!(self.holding.load(std::sync::atomic::Ordering::SeqCst), 0, "hashed while held");
+        let hash = super::hash_file(path);
+        let after = self.after_hash.lock().unwrap().take();
+        if let Some(after) = after {
+            after();
+        }
+        hash
     }
     fn identity(&self, path: &Path) -> io::Result<Vec<u8>> {
         self.identity_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

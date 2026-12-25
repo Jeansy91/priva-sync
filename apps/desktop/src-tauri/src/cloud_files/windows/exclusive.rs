@@ -73,11 +73,8 @@ impl Exclusive {
         super::status::in_sync_of(self.handle()) == Some(true)
     }
 
-    /// The content, read from the start through this very handle.
-    pub fn reader(&self) -> std::io::Result<&File> {
-        use std::io::Seek;
-        (&self.0).rewind()?;
-        Ok(&self.0)
+    pub fn change_time(&self) -> std::io::Result<i64> {
+        super::status::change_time_of(self.handle())
     }
 
     /// Mark the placeholder in sync; a plain file becomes one, storing `server_path`.

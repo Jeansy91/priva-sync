@@ -2,6 +2,8 @@
 //! shows the correct overlay icon, plus the dehydrated-check used by
 //! the eager-hydration sweep.
 
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -20,6 +22,7 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FindClose, FindFirstFileW, GetFileAttributesW, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING, WIN32_FIND_DATAW,
+    FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
 };
 
 use super::{to_hstring, with_handle};
@@ -74,6 +77,31 @@ pub fn is_in_sync(path: &Path) -> bool {
     let state = unsafe { CfGetPlaceholderStateFromAttributeTag(data.dwFileAttributes, data.dwReserved0) };
     let wanted = CF_PLACEHOLDER_STATE_PLACEHOLDER.0 | CF_PLACEHOLDER_STATE_IN_SYNC.0;
     state != CF_PLACEHOLDER_STATE_INVALID && state.0 & wanted == wanted
+}
+
+/// NTFS's time of the last change to the file behind `handle`, in 100 ns. Every
+/// write moves it, also one that puts the modification time back.
+pub(super) fn change_time_of(handle: HANDLE) -> std::io::Result<i64> {
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: the buffer is the structure the class names.
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    }?;
+    Ok(info.ChangeTime)
+}
+
+/// [`change_time_of`] for a path, keeping nobody out.
+pub fn change_time(path: &Path) -> std::io::Result<i64> {
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)?;
+    change_time_of(HANDLE(file.as_raw_handle()))
 }
 
 /// Whether the placeholder behind `handle` is marked in sync; `None` when the
