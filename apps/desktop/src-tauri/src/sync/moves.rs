@@ -15,7 +15,7 @@
 //!
 //! Free functions over `&LocalDb` and [`LocalFs`], so all of it runs in tests.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -429,6 +429,18 @@ fn untouched(row: &LocalFile, abs: &Path) -> bool {
 pub(super) fn may_mark_in_sync(fs: &dyn LocalFs, row: &LocalFile, abs: &Path) -> bool {
     row.sync_status == SyncStatus::Synced
         && (row.is_dir || fs.is_dehydrated(abs) || untouched(row, abs))
+}
+
+/// Set the in-sync mark again on the placeholder at `path`, when it is still
+/// the file of the row at `rel` as the server has it.
+pub(super) fn restore_in_sync(db: &LocalDb, root_id: &str, path: &Path, rel: &str) -> Result<()> {
+    let _gate = db.gate();
+    let Some(row) = db.get_file(root_id, rel)? else { return Ok(()) };
+    let own = row.file_identity.is_none() || row.file_identity == crate::identity::read(path).ok();
+    if own && may_mark_in_sync(&super::local_fs::SystemFs, &row, path) {
+        crate::cloud_files::mark_in_sync(path)?;
+    }
+    Ok(())
 }
 
 /// Placeholders nothing can be said about (left behind by older versions).
@@ -872,12 +884,23 @@ pub(super) fn free_up_with(
             warn!("not freeing up '{}': its content is not known to be on the server", at.display());
             kept.unsynced += 1;
             stays = true;
+        } else if !stays && is_dir {
+            // Unpinning a folder drops nothing by itself.
+            let _ = free(at, true);
         } else if !stays {
-            if !is_dir {
+            // Nothing is recorded between the last look and the bytes going.
+            let _gate = db.gate();
+            let held = !fs.is_dehydrated(at);
+            if held && !safe_to_free(db, fs, root, at).unwrap_or(false) {
+                kept.unsynced += 1;
+                stays = true;
+            } else {
                 repoint_synced(db, fs, at);
-            }
-            if let Err(e) = free(at, is_dir) {
-                if !is_dir {
+                let ready = match row_key(db, &root.id, Path::new(&root.local_path), at) {
+                    Ok(rel) if held => fs.ready_to_free(at, &rel),
+                    _ => Ok(()),
+                };
+                if let Err(e) = ready.and_then(|()| free(at, false)) {
                     warn!("cannot free up '{}': {e:#}", at.display());
                     kept.failed += 1;
                     stays = true;
@@ -1428,6 +1451,175 @@ fn spare_replaced(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, op: &Mov
     Ok(Delete::Spared)
 }
 
+// ─── Requests in flight ───────────────────────────────────────────────────────
+//
+// The watcher goes on recording while the server is asked: what was read before
+// a request says nothing about where things stand when its answer comes. Every
+// answer is applied under the gate, to the journal and rows as they are then.
+
+/// What a request about a path started from.
+pub(super) struct InFlight {
+    ops:      HashSet<i64>,
+    identity: Option<Vec<u8>>,
+    /// Where rows carried the identity already.
+    rows:     Vec<String>,
+    /// Size and mtime the row had staged.
+    staged:   Option<(i64, i64)>,
+}
+
+pub(super) fn in_flight(db: &LocalDb, root_id: &str, path: &str, identity: Option<Vec<u8>>) -> InFlight {
+    let _gate = db.gate();
+    let ops = db.list_moves(root_id).unwrap_or_default().iter().map(|o| o.id).collect();
+    let rows = identity.as_deref()
+        .and_then(|id| db.list_rows_by_identity(root_id, id).ok())
+        .unwrap_or_default()
+        .into_iter().map(|r| r.path).collect();
+    let staged = db.get_file(root_id, path).ok().flatten().map(|r| (r.size, r.mtime));
+    InFlight { ops, identity, rows, staged }
+}
+
+impl InFlight {
+    fn newer(&self, db: &LocalDb, root_id: &str) -> Result<Vec<MoveOp>> {
+        Ok(db.list_moves(root_id)?.into_iter().filter(|o| !self.ops.contains(&o.id)).collect())
+    }
+}
+
+/// The path of the row that the answer to a request about the file at `path`
+/// belongs to by now; `None` when there is none to be sure of. The caller holds
+/// the gate.
+pub(super) fn arrived_at(db: &LocalDb, root_id: &str, path: &str, sent: &InFlight) -> Result<Option<String>> {
+    let Some(now) = stands_at(&sent.newer(db, root_id)?, path) else { return Ok(None) };
+    if now == path {
+        // Gone to a row of its own without the journal: the server has never
+        // heard of this file, and another one may have the path.
+        if let Some(identity) = sent.identity.as_deref() {
+            let rows = db.list_rows_by_identity(root_id, identity)?;
+            if rows.iter().all(|r| r.path != path) && rows.iter().any(|r| !sent.rows.contains(&r.path)) {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(now))
+}
+
+/// Where the row for what the server has at `path` is after `newer`. `None`
+/// when it was deleted, or another file has been moved onto the path: the row
+/// there then stands for that one's server path.
+fn stands_at(newer: &[MoveOp], path: &str) -> Option<String> {
+    fate(newer, path).ok().filter(|now| unfollow(newer, now) == path)
+}
+
+/// Where an upload's answer went.
+pub(super) struct Recorded {
+    pub path:  String,
+    /// Nothing happened to it meanwhile: the row is in sync.
+    pub clean: bool,
+}
+
+/// Enter what the server answered to the upload of `path`. The server has the
+/// bytes there from now on, whatever has happened locally: the row standing for
+/// that path learns it in any case. `None` when there is no such row.
+pub(super) fn record_upload(
+    db: &LocalDb, root_id: &str, path: &str, sent: &InFlight, hash: &[u8], version: i64,
+) -> Result<Option<Recorded>> {
+    let _gate = db.gate();
+    let newer = sent.newer(db, root_id)?;
+    // Deleted while it was on its way: the delete means what has just arrived.
+    for (i, op) in newer.iter().enumerate() {
+        if op.is_delete && !op.is_dir && unfollow(&newer[..i], &op.from_path) == path {
+            db.set_move_version(op.id, version)?;
+        }
+    }
+    let Some(now) = stands_at(&newer, path) else { return Ok(None) };
+    let Some(row) = db.get_file(root_id, &now)? else { return Ok(None) };
+    // In sync only if the file there is still the one sent, as it was staged.
+    let clean = super::predicates::should_persist_upload_result(db, root_id, &now)
+        && arrived_at(db, root_id, path, sent)?.as_deref() == Some(now.as_str())
+        && (sent.staged.is_none() || sent.staged == Some((row.size, row.mtime)));
+    if clean {
+        db.set_synced_with_version(root_id, &now, hash, version)?;
+        if let Some(identity) = &sent.identity {
+            db.set_file_identity(root_id, &now, identity)?;
+        }
+    } else {
+        db.set_server_state(root_id, &now, hash, version)?;
+    }
+    Ok(Some(Recorded { path: now, clean }))
+}
+
+/// The server has answered the delete of `path`: drop its row, unless the path
+/// has been given to another file meanwhile.
+pub(super) fn forget_deleted(db: &LocalDb, root: &SyncRootEntry, path: &str, sent: &InFlight) -> Result<()> {
+    let _gate = db.gate();
+    if sent.newer(db, &root.id)?.iter().any(|o| !o.is_delete && under(path, &o.to_path)) {
+        return Ok(());
+    }
+    // A file there again: what the row knows of the server's copy is void.
+    if row_abs(db, root, path)?.try_exists()? {
+        db.reset_to_new(&root.id, path)
+    } else {
+        db.delete_file_record(&root.id, path)
+    }
+}
+
+/// Take over the version the server has for the row at `rel`, when what it
+/// answers is that very file with the content the row knows. A version lost on
+/// the way would otherwise keep the file from ever opening. The caller holds
+/// the gate.
+fn adopt_version(db: &LocalDb, root_id: &str, rel: &str, stat: &FileStatEntry) -> Result<bool> {
+    let Some(row) = db.get_file(root_id, rel)? else { return Ok(false) };
+    let same = stat.found
+        && !stat.is_deleted
+        && !row.is_dir
+        && stat.server_version >= 0
+        && row.server_version != stat.server_version
+        && db.server_file_id(root_id, rel)?.as_deref() == Some(stat.id.as_str())
+        && row.server_hash.is_some_and(|h| hex::encode(h) == stat.content_hash);
+    if same {
+        info!("'{rel}' is version {} on the server, not {}", stat.server_version, row.server_version);
+        db.set_server_version(root_id, rel, stat.server_version)?;
+    }
+    Ok(same)
+}
+
+/// [`adopt_version`] for the file the server has at `server_path`, asked for
+/// while opening it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn heal_version(db: &LocalDb, server_root_id: &str, server_path: &str, stat: &FileStatEntry) -> bool {
+    let _gate = db.gate();
+    let roots = db.list_sync_roots().unwrap_or_default();
+    let Some(root) = roots.iter().find(|r| r.server_root_id == server_root_id) else { return false };
+    let Ok(ops) = db.list_moves(&root.id) else { return false };
+    let owed: Vec<MoveOp> = ops.into_iter().filter(|o| !o.remote_done).collect();
+    adopt_version(db, &root.id, &follow(&owed, server_path), stat).unwrap_or(false)
+}
+
+/// After a folder move of our own has come back through the feed: bring rows
+/// below it that still carry an older version up to date.
+pub(super) async fn heal_moved_versions(
+    db: &LocalDb, api: &AuthedApi, root: &SyncRootEntry, dir: &str,
+) -> Result<()> {
+    let mut paths = Vec::new();
+    for row in db.list_rows_under(&root.id, dir)? {
+        if !row.is_dir && row.sync_status == SyncStatus::Synced && row.server_hash.is_some()
+            && db.server_file_id(&root.id, &row.path)?.is_some()
+        {
+            paths.push(row.path);
+        }
+    }
+    for chunk in paths.chunks(super::RETRY_STAT_BATCH_SIZE) {
+        let stats = stat(api, root, chunk).await?;
+        let _gate = db.gate();
+        if has_remote_work(db, &root.id) {
+            break;
+        }
+        for entry in &stats {
+            adopt_version(db, &root.id, &entry.path, entry)?;
+        }
+    }
+    Ok(())
+}
+
 // ─── Carrying moves to the server ─────────────────────────────────────────────
 
 /// Where `path` is after the moves in `ops`.
@@ -1645,8 +1837,9 @@ const MAX_REFUSALS: u32 = 5;
 
 /// Drop the journal entry `op`, losing nothing. The server keeps the file where
 /// it has it.
-fn give_up(db: &LocalDb, root: &SyncRootEntry, op: &MoveOp, later: &[MoveOp]) -> Result<()> {
+fn give_up(db: &LocalDb, root: &SyncRootEntry, op: &MoveOp) -> Result<()> {
     let _gate = db.gate();
+    let later = &later_than(db, &root.id, op)?;
     // A delete nobody could verify: the server keeps the file, and the pull
     // brings it back.
     if op.is_delete {
@@ -1733,13 +1926,13 @@ pub(super) async fn execute_moves(
         let ops = db.list_moves(&root.id)?;
         let Some(i) = ops.iter().position(|o| !o.remote_done) else { break };
         let op = &ops[i];
-        if let Err(e) = execute_one(db, api, fs, root, op, &ops[i + 1..]).await {
+        if let Err(e) = execute_one(db, api, fs, root, op).await {
             // Offline and server errors are waited out. An entry the server
             // keeps refusing is given up, or it would hold the pull for ever.
             if e.is::<Refused>() && db.count_refusal(op.id) >= MAX_REFUSALS {
                 warn!("server move '{}' → '{}' given up: {e:#}", op.from_path, op.to_path);
-                let (db, root, op, later) = (db.clone(), root.clone(), op.clone(), ops[i + 1..].to_vec());
-                blocking(move || give_up(&db, &root, &op, &later)).await?;
+                let (db, root, op) = (db.clone(), root.clone(), op.clone());
+                blocking(move || give_up(&db, &root, &op)).await?;
                 continue;
             }
             warn!("server move '{}' → '{}' has to be retried: {e:#}", op.from_path, op.to_path);
@@ -1757,8 +1950,13 @@ pub(super) async fn execute_moves(
 /// stale path through it. A finished entry blocks neither pull nor uploads and
 /// is retried once per cycle.
 pub(super) fn retarget_finished(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry) -> Result<()> {
-    let ops = db.list_moves(&root.id)?;
-    for (i, op) in ops.iter().enumerate() {
+    for entry in db.list_moves(&root.id)? {
+        // No move is recorded between reading where the rows are and dropping
+        // the entry that leads there.
+        let _gate = db.gate();
+        let ops = db.list_moves(&root.id)?;
+        let Some(i) = ops.iter().position(|o| o.id == entry.id) else { continue };
+        let op = &ops[i];
         if !op.remote_done {
             continue;
         }
@@ -1847,10 +2045,61 @@ async fn server_folder_is_empty(api: &AuthedApi, root: &SyncRootEntry, dir: &str
     Ok(true)
 }
 
+/// The journal after `op`, as it is now.
+fn later_than(db: &LocalDb, root_id: &str, op: &MoveOp) -> Result<Vec<MoveOp>> {
+    Ok(db.list_moves(root_id)?.into_iter().filter(|o| o.id > op.id).collect())
+}
+
+/// Where the entry `op` moves is by now (empty: replaced or deleted since), and
+/// its row there.
+fn moved_entry(db: &LocalDb, root_id: &str, op: &MoveOp) -> Result<(String, std::result::Result<Option<LocalFile>, i64>)> {
+    let _gate = db.gate();
+    let later = later_than(db, root_id, op)?;
+    match fate(&later, &op.to_path) {
+        // Another file moved onto it since: the row there is that one's.
+        Ok(current) if unfollow(&later, &current) != op.to_path => Ok((String::new(), Ok(None))),
+        Ok(current) => {
+            let row = db.get_file(root_id, &current)?;
+            Ok((current, Ok(row)))
+        }
+        Err(replaced) => Ok((String::new(), Err(replaced))),
+    }
+}
+
+/// The server has performed `op`: raise the versions of what it took along,
+/// wherever that is by now, and finish the entry.
+fn moved_on_server(db: &LocalDb, root_id: &str, op: &MoveOp) -> Result<()> {
+    let _gate = db.gate();
+    let later = later_than(db, root_id, op)?;
+    // Whether what is at `path` after the first `k` later moves came with `op`.
+    let carried = |k: usize, path: &str| under(&unfollow(&later[..k], path), &op.to_path);
+    // Where to look: the entry itself, and whatever was moved out of it since.
+    let mut places: Vec<String> = fate(&later, &op.to_path).into_iter().collect();
+    for (k, o) in later.iter().enumerate().filter(|(_, o)| !o.is_delete) {
+        if op.is_dir && carried(k, &o.from_path) {
+            places.push(follow(&later[k + 1..], &o.to_path));
+        }
+    }
+    let mut rows = BTreeSet::new();
+    for place in places {
+        let mut found = db.list_rows_under(root_id, &place)?;
+        found.extend(db.get_file(root_id, &place)?);
+        rows.extend(found.into_iter().map(|r| r.path).filter(|p| carried(later.len(), p)));
+    }
+    // Deletes recorded for them carry the version from before. A path deleted
+    // once is another file's from then on.
+    let mut gone = HashSet::new();
+    let deletes: Vec<i64> = later.iter().enumerate()
+        .filter(|(k, o)| o.is_delete && !o.is_dir && carried(*k, &o.from_path))
+        .filter(|(k, o)| gone.insert(unfollow(&later[..*k], &o.from_path)))
+        .map(|(_, o)| o.id)
+        .collect();
+    db.complete_move(op.id, &rows.into_iter().collect::<Vec<_>>(), &deletes)
+}
+
 /// One journal entry. `Err` keeps it for the next cycle.
 async fn execute_one(
     db: &Arc<LocalDb>, api: &AuthedApi, fs: &Arc<dyn LocalFs>, root: &SyncRootEntry, op: &MoveOp,
-    later: &[MoveOp],
 ) -> Result<()> {
     if op.is_delete {
         // The delete of a folder takes everything in it along.
@@ -1877,12 +2126,8 @@ async fn execute_one(
         return db.finish_move(op.id);
     }
 
-    let fate = fate(later, &op.to_path);
-    // Empty names no row, so nothing below touches another file's row.
-    let current = fate.clone().unwrap_or_default();
-    let row = db.get_file(&root.id, &current)?;
-    let mut version = match fate {
-        Ok(_) => row.as_ref().filter(|r| !r.is_dir).map_or(-1, |r| r.server_version),
+    let mut version = match moved_entry(db, &root.id, op)?.1 {
+        Ok(row) => row.filter(|r| !r.is_dir).map_or(-1, |r| r.server_version),
         Err(replaced) => replaced,
     };
     let mut source_gone = false;
@@ -1906,15 +2151,11 @@ async fn execute_one(
     match outcome {
         MoveOutcome::Moved => {
             info!("server move: {} → {}", op.from_path, op.to_path);
-            if !current.is_empty() {
-                db.bump_versions(&root.id, &current)?;
-            }
-            db.bump_journaled_deletes(&root.id, op.id)?;
-            db.finish_move(op.id)
+            moved_on_server(db, &root.id, op)
         }
         MoveOutcome::Rejected(status) => {
             warn!("server refuses the move '{}' → '{}' (HTTP {status})", op.from_path, op.to_path);
-            abandon_off_worker(db, root, op, &current).await
+            abandon_off_worker(db, root, op).await
         }
         outcome @ (MoveOutcome::Conflict { .. } | MoveOutcome::NotFound) => {
             if let MoveOutcome::Conflict { server_version, current_path, conflict_path } = &outcome {
@@ -1929,6 +2170,8 @@ async fn execute_one(
             let stats = stat(api, root, &[op.from_path.clone(), op.to_path.clone()]).await?;
             let (source, there) = (live(&stats, &op.from_path), live(&stats, &op.to_path));
             if matches!(outcome, MoveOutcome::NotFound) {
+                let (current, row) = moved_entry(db, &root.id, op)?;
+                let row = row.ok().flatten();
                 // Done already (the answer to an earlier attempt was lost),
                 // or the source is gone.
                 let done = there.is_some_and(|there| {
@@ -1938,13 +2181,9 @@ async fn execute_one(
                         })
                 });
                 if !done && !current.is_empty() {
-                    return abandon_off_worker(db, root, op, &current).await;
+                    return abandon_off_worker(db, root, op).await;
                 }
-                if !current.is_empty() {
-                    db.bump_versions(&root.id, &current)?;
-                }
-                db.bump_journaled_deletes(&root.id, op.id)?;
-                return db.finish_move(op.id);
+                return moved_on_server(db, &root.id, op);
             }
             // A deleted answer for the destination may hide a live file.
             let hidden = stats.iter().any(|s| s.path == op.to_path && s.found && s.is_deleted);
@@ -1958,34 +2197,37 @@ async fn execute_one(
                     && !op.is_dir
                     && *server_version >= 0
                     && current_path.nfc().eq(op.from_path.nfc())
-                    && source_is_ours(db, api, root, &op.from_path, &current).await?
+                    && source_is_ours(db, api, root, &op.from_path, &moved_entry(db, &root.id, op)?.0).await?
                 {
                     version = Some(*server_version);
                 }
             }
             match (version, there) {
-                (_, Some(_)) => set_aside(db, api, root, op, later).await,
+                (_, Some(_)) => set_aside(db, api, root, op).await,
                 // Edited by someone else: a rename keeps their edit.
                 (Some(version), None) => {
                     match send_move(api, root, &op.from_path, &op.to_path, version).await? {
                         // The pull brings the newer content to the new path.
                         MoveOutcome::Moved => db.finish_move(op.id),
-                        other if refused(&other) => set_aside(db, api, root, op, later).await,
+                        other if refused(&other) => set_aside(db, api, root, op).await,
                         other => Err(Refused(format!("retry answered {other:?}")).into()),
                     }
                 }
-                (None, None) if refused(&outcome) => set_aside(db, api, root, op, later).await,
+                (None, None) if refused(&outcome) => set_aside(db, api, root, op).await,
                 (None, None) => Err(Refused("conflict, but neither path is taken".into()).into()),
             }
         }
     }
 }
 
-async fn abandon_off_worker(
-    db: &Arc<LocalDb>, root: &SyncRootEntry, op: &MoveOp, current: &str,
-) -> Result<()> {
-    let (db, root, op, current) = (db.clone(), root.clone(), op.clone(), current.to_string());
-    blocking(move || abandon(&db, &root, &op, &current)).await
+async fn abandon_off_worker(db: &Arc<LocalDb>, root: &SyncRootEntry, op: &MoveOp) -> Result<()> {
+    let (db, root, op) = (db.clone(), root.clone(), op.clone());
+    blocking(move || {
+        let _gate = db.gate();
+        let current = moved_entry(&db, &root.id, &op)?.0;
+        abandon(&db, &root, &op, &current)
+    })
+    .await
 }
 
 /// The server will not perform this move. Local bytes go out as new files; an
@@ -2098,18 +2340,9 @@ fn redirect(op: &MoveOp, later: &[MoveOp], free: &str) -> (Vec<MoveOp>, Option<(
 /// Someone else occupies the destination. If a later operation moves our entry
 /// on anyway, skip the stop there; otherwise give ours a free name next to it.
 /// Theirs is fetched at the original one.
-async fn set_aside(
-    db: &Arc<LocalDb>, api: &AuthedApi, root: &SyncRootEntry, op: &MoveOp, later: &[MoveOp],
-) -> Result<()> {
-    // Finished entries owe nothing and are not part of the chain.
-    let later: Vec<MoveOp> = later.iter().filter(|o| !o.remote_done).cloned().collect();
-    let later = later.as_slice();
-    // The pull may already be past their entry: fetch it again.
-    let fetch_theirs =
-        || db.record_failed_server_change(&root.id, &op.to_path, "destination of a local move", 0);
-    if let Some((changed, removed)) = fold(op, later) {
-        db.rewrite_moves(&root.id, &changed, &removed, None)?;
-        fetch_theirs()?;
+async fn set_aside(db: &Arc<LocalDb>, api: &AuthedApi, root: &SyncRootEntry, op: &MoveOp) -> Result<()> {
+    let (db_blk, root_blk, entry) = (db.clone(), root.clone(), op.clone());
+    if blocking(move || fold_away(&db_blk, &root_blk, &entry)).await? {
         return Ok(());
     }
 
@@ -2120,41 +2353,63 @@ async fn set_aside(
     };
     for n in 2..100 {
         let free = format!("{dir}/{stem} ({n}){ext}");
-        if later.iter().any(|k| under(&k.from_path, &free) || under(&k.to_path, &free) && !k.is_delete) {
-            continue;
-        }
-        let (changed, local) = redirect(op, later, &free);
-        let local = local.filter(|(old, new)| old != new);
-        if let Some((_, new)) = &local {
-            let (db_blk, root_blk, new_blk) = (db.clone(), root.clone(), new.clone());
-            let taken = blocking(move || {
-                Ok(row_abs(&db_blk, &root_blk, &new_blk)?.try_exists()?
-                    || db_blk.get_file(&root_blk.id, &new_blk)?.is_some())
-            })
-            .await?;
-            if taken {
-                continue;
-            }
-        }
         // A name without any history: a deleted answer may hide a live file.
         if stat(api, root, std::slice::from_ref(&free)).await?.iter().any(|s| s.found) {
             continue;
         }
-        warn!("'{}' is taken on the server — keeping ours as '{free}'", op.to_path);
-        if let Some((old, new)) = &local {
-            let (old, new) = (row_abs(db, root, old)?, row_abs(db, root, new)?);
-            blocking(move || {
-                // Deleted locally in the meantime: only the journal and rows move.
-                if old.try_exists()? {
-                    std::fs::rename(&old, &new)?;
-                }
-                Ok(())
-            })
-            .await?;
+        let (db_blk, root_blk, entry) = (db.clone(), root.clone(), op.clone());
+        if blocking(move || take_name(&db_blk, &root_blk, &entry, &free)).await? {
+            return Ok(());
         }
-        db.rewrite_moves(&root.id, &changed, &[], local.as_ref().map(|(o, n)| (o.as_str(), n.as_str())))?;
-        fetch_theirs()?;
-        return Ok(());
     }
     Err(Refused(format!("no free name for '{}'", op.to_path)).into())
+}
+
+/// Finished entries owe nothing and are not part of the chain.
+fn owed_after(db: &LocalDb, root_id: &str, op: &MoveOp) -> Result<Vec<MoveOp>> {
+    Ok(later_than(db, root_id, op)?.into_iter().filter(|o| !o.remote_done).collect())
+}
+
+/// The pull may already be past their entry: fetch it again.
+fn fetch_theirs(db: &LocalDb, root_id: &str, op: &MoveOp) -> Result<()> {
+    db.record_failed_server_change(root_id, &op.to_path, "destination of a local move", 0)
+}
+
+fn fold_away(db: &LocalDb, root: &SyncRootEntry, op: &MoveOp) -> Result<bool> {
+    let _gate = db.gate();
+    let Some((changed, removed)) = fold(op, &owed_after(db, &root.id, op)?) else { return Ok(false) };
+    db.rewrite_moves(&root.id, &changed, &removed, None)?;
+    fetch_theirs(db, &root.id, op)?;
+    Ok(true)
+}
+
+/// Give the entry of `op` the name `free`, if nothing local stands in the way.
+fn take_name(db: &LocalDb, root: &SyncRootEntry, op: &MoveOp, free: &str) -> Result<bool> {
+    let _gate = db.gate();
+    let later = owed_after(db, &root.id, op)?;
+    if later.iter().any(|k| under(&k.from_path, free) || under(&k.to_path, free) && !k.is_delete) {
+        return Ok(false);
+    }
+    let (changed, local) = redirect(op, &later, free);
+    let local = local.filter(|(old, new)| old != new);
+    if let Some((_, new)) = &local {
+        if row_abs(db, root, new)?.try_exists()? || db.get_file(&root.id, new)?.is_some() {
+            return Ok(false);
+        }
+    }
+    warn!("'{}' is taken on the server — keeping ours as '{free}'", op.to_path);
+    if let Some((old, new)) = &local {
+        let (old, new) = (row_abs(db, root, old)?, row_abs(db, root, new)?);
+        // Deleted locally in the meantime, or another file has been put there
+        // and not been reported yet: only the journal and rows move.
+        let own = db.get_file(&root.id, local.as_ref().map_or("", |(old, _)| old.as_str()))?
+            .and_then(|r| r.file_identity)
+            .is_none_or(|id| crate::identity::read(&old).is_ok_and(|at| at == id));
+        if own && old.try_exists()? {
+            std::fs::rename(&old, &new)?;
+        }
+    }
+    db.rewrite_moves(&root.id, &changed, &[], local.as_ref().map(|(o, n)| (o.as_str(), n.as_str())))?;
+    fetch_theirs(db, &root.id, op)?;
+    Ok(true)
 }

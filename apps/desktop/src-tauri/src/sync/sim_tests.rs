@@ -40,7 +40,7 @@ use super::events::{record_rename, stage_delete, stage_dir_created_with, stage_u
 use super::ignore::IgnoreMatcher;
 use super::local_fs::{FakeFs, LocalFs};
 use super::moves;
-use super::predicates::{detect_renames, merge_prefix_moves, should_persist_upload_result};
+use super::predicates::{detect_renames, merge_prefix_moves};
 use super::reconcile::{
     another_page, apply_tombstone, earlier_in_page, may_apply_over, mirror_server_rename, refuses_rename, settle_move_echoes,
     settled_by_rename,
@@ -77,6 +77,8 @@ struct Server {
     /// Whether stat answers as servers did before they preferred the live row.
     old:    bool,
     calls:  Vec<String>,
+    /// Told of every answer that is ready; it goes out once the test says so.
+    hold:   Option<tokio::sync::mpsc::UnboundedSender<std::sync::mpsc::Sender<()>>>,
 }
 
 fn under(path: &str, dir: &str) -> bool {
@@ -271,6 +273,13 @@ fn serve(server: Shared) -> String {
                     let mut body = vec![0; length];
                     reader.read_exact(&mut body).ok()?;
                     let (status, reply) = answer(&server, &method, &target, if_match, &body);
+                    let hold = server.lock().unwrap().hold.clone();
+                    if let Some(hold) = hold {
+                        let (go, wait) = std::sync::mpsc::channel();
+                        if hold.send(go).is_ok() {
+                            let _ = wait.recv();
+                        }
+                    }
                     let text = format!(
                         "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{reply}",
                         reply.len()
@@ -317,6 +326,10 @@ struct Ops {
     folder_rename: bool,
     /// Nothing but what the watcher reports, as long as the client runs.
     events_only:   bool,
+    /// The user, the watcher and the context menu go on while the client waits
+    /// for an answer. Held to contents only: what is moved meanwhile may end up
+    /// under a free name next to the one the user gave it.
+    in_flight:     bool,
 }
 
 /// What became of a live entry.
@@ -337,6 +350,8 @@ fn entry_of(r: &Row) -> ServerFileEntry {
 }
 
 struct Case {
+    requests: Option<tokio::sync::mpsc::UnboundedReceiver<std::sync::mpsc::Sender<()>>>,
+    flight:   Rng,
     _area:    tempfile::TempDir,
     base:     PathBuf,
     bin:      PathBuf,
@@ -345,7 +360,7 @@ struct Case {
     root:     SyncRootEntry,
     server:   Shared,
     api:      AuthedApi,
-    removes:  ServerRemoves,
+    removes:  Arc<ServerRemoves>,
     /// What the user has made: file path to content.
     intended: BTreeMap<String, Vec<u8>>,
     events:   VecDeque<Event>,
@@ -407,12 +422,14 @@ impl Case {
         db.upsert_sync_root("root-1", "R", &root.local_path, "srv-1", "on_demand", false, "owned").unwrap();
                 let fs = Arc::new(FakeFs::new(area.path()));
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        *server.lock().unwrap() = Server { old: rng.chance(50), ..Server::default() };
+        let (hold, requests) = tokio::sync::mpsc::unbounded_channel();
+        *server.lock().unwrap() = Server { old: rng.chance(50), hold: ops.in_flight.then_some(hold), ..Server::default() };
         let mut case = Self {
             _area: area, base, bin, db, fs, root, server, api,
-            removes: ServerRemoves::default(), intended: BTreeMap::new(), events: VecDeque::new(),
-            faults: Vec::new(), loose: ops.folder_rename, cursor: 0, ops, users: 0, retry: Vec::new(), names: 0, rng, log: Vec::new(),
+            removes: Default::default(), intended: BTreeMap::new(), events: VecDeque::new(),
+            faults: Vec::new(), loose: ops.folder_rename || ops.in_flight, cursor: 0, ops, users: 0, retry: Vec::new(), names: 0, rng, log: Vec::new(),
             late: Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1),
+            requests: Some(requests), flight: Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407) | 1),
         };
         let mut paths = FILES.to_vec();
         for _ in 0..2 + case.rng.below(4) {
@@ -523,13 +540,16 @@ impl Case {
         let blob = self.fs.placeholder_path(&path).unwrap_or_default();
         let file_id = identity.get(8..16).map_or(0, |b| i64::from_le_bytes(b.try_into().unwrap()));
         let on_disk = path.to_string_lossy().into_owned();
-        let Some((server_path, _)) = moves::hydration_target(&self.db, "srv-1", &blob, &on_disk, file_id) else {
+        let Some((server_path, pinned)) = moves::hydration_target(&self.db, "srv-1", &blob, &on_disk, file_id) else {
             return Err(format!("{rel} (blob {blob}) has no hydration target"));
         };
         let s = self.server.lock().unwrap();
-        s.live(&server_path)
-            .map(|i| s.rows[i].content.clone())
-            .ok_or_else(|| format!("{rel} (blob {blob}) asks for {server_path}, which the server has not"))
+        let i = s.live(&server_path)
+            .ok_or_else(|| format!("{rel} (blob {blob}) asks for {server_path}, which the server has not"))?;
+        if let Some(pinned) = pinned.filter(|v| *v != s.rows[i].version) {
+            return Err(format!("{rel} is pinned to version {pinned}, the server answers {}", s.rows[i].version));
+        }
+        Ok(s.rows[i].content.clone())
     }
 
     fn user_op(&mut self, ops: Ops) {
@@ -702,10 +722,50 @@ impl Case {
         reconcile_local_with(&self.db, &*self.fs, &self.root).unwrap();
     }
 
+    /// What the user, the watcher and the context menu do while the client
+    /// waits for an answer.
+    fn in_between(&mut self) {
+        if !self.ops.in_flight || !self.flight.chance(25) {
+            return;
+        }
+        for _ in 0..1 + self.flight.below(4) {
+            if self.users > 0 && self.flight.chance(50) {
+                self.users -= 1;
+                self.log.push("  in flight:".into());
+                self.user_op(self.ops);
+            } else {
+                self.deliver();
+            }
+        }
+        if (self.loose || self.ops.events_only) && self.flight.chance(10) {
+            self.log.push("  free up".into());
+            self.free_up();
+        }
+    }
+
+    /// Await `request`, with [`Case::in_between`] before each answer.
+    async fn while_asked<T>(&mut self, request: impl std::future::Future<Output = T>) -> T {
+        let mut requests = self.requests.take().unwrap();
+        tokio::pin!(request);
+        let answer = loop {
+            tokio::select! {
+                biased;
+                Some(go) = requests.recv() => {
+                    self.in_between();
+                    let _ = go.send(());
+                }
+                answer = &mut request => break answer,
+            }
+        };
+        self.requests = Some(requests);
+        answer
+    }
+
     async fn resolve(&mut self) {
         self.log.push("resolve".into());
         let fs = self.fs.clone() as Arc<dyn LocalFs>;
-        if resolve_disappeared_for_root(&self.db, &fs, &self.api, &self.root).await.unwrap() {
+        let (db, api, root) = (self.db.clone(), self.api.clone(), self.root.clone());
+        if self.while_asked(async move { resolve_disappeared_for_root(&db, &fs, &api, &root).await }).await.unwrap() {
             self.walk();
         }
     }
@@ -725,13 +785,20 @@ impl Case {
                     continue;
                 }
                 let (p, v) = (&file.path, file.server_version);
-                match self.api.call(|snap| async move { snap.delete_file("srv-1", p, v, false).await }).await {
-                    Ok(_) => self.db.delete_file_record("root-1", &file.path).unwrap(),
+                let sent = moves::in_flight(&self.db, "root-1", &file.path, file.file_identity.clone());
+                let (api, asked) = (self.api.clone(), p.clone());
+                let answer = self.while_asked(async move {
+                    let asked = &asked;
+                    api.call(|snap| async move { snap.delete_file("srv-1", asked, v, false).await }).await
+                }).await;
+                match answer {
+                    Ok(_) => moves::forget_deleted(&self.db, &self.root, &file.path, &sent).unwrap(),
                     Err(e) => self.log.push(format!("delete {p} failed: {e}")),
                 }
                 continue;
             }
             if file.is_dir {
+                let sent = moves::in_flight(&self.db, "root-1", &file.path, self.fs.identity(&path).ok());
                 let id = {
                     let mut s = self.server.lock().unwrap();
                     match s.live(&file.path) {
@@ -739,8 +806,10 @@ impl Case {
                         None => s.insert(&file.path, &[], true, 0),
                     }
                 };
-                self.db.set_synced_with_version("root-1", &file.path, &[], 0).unwrap();
-                self.db.set_server_file_id("root-1", &file.path, &id).unwrap();
+                self.in_between();
+                if let Some(now) = moves::record_upload(&self.db, "root-1", &file.path, &sent, &[], 0).unwrap() {
+                    self.db.set_server_file_id("root-1", &now.path, &id).unwrap();
+                }
                 continue;
             }
             let meta = path.metadata().unwrap();
@@ -755,29 +824,40 @@ impl Case {
                 self.db.set_synced("root-1", &file.path, &hash).unwrap();
                 continue;
             }
+            let sent = moves::in_flight(&self.db, "root-1", &file.path, self.fs.identity(&path).ok());
+            let identity = self.fs.identity(&path).ok();
             let outcome = {
                 let mut s = self.server.lock().unwrap();
                 s.calls.push(format!("PUT {} {} If-Match {}", file.path, String::from_utf8_lossy(&content), file.server_version));
                 s.upload(&file.path, &content, file.server_version)
             };
+            self.in_between();
+            // The file the answer is about, wherever it is now.
+            let at = |case: &Case, rel: &str| {
+                let path = case.abs(rel);
+                (path.is_file() && case.fs.identity(&path).ok() == identity).then_some(path)
+            };
             match outcome {
                 Ok(version) => {
-                    if should_persist_upload_result(&self.db, "root-1", &file.path) {
-                        self.db.set_synced_with_version("root-1", &file.path, &hash, version).unwrap();
-                        let identity = self.fs.identity(&path).unwrap();
-                        // A placeholder keeps the path it stores; only a plain
-                        // file becomes one with this path.
+                    let now = moves::record_upload(&self.db, "root-1", &file.path, &sent, &hash, version).unwrap();
+                    // A placeholder keeps the path it stores; only a plain
+                    // file becomes one with this path.
+                    if let Some(path) = now.and_then(|now| at(self, &now.path)) {
                         if self.fs.placeholder_path(&path).is_none() {
                             let online = self.fs.is_dehydrated(&path);
                             self.fs.placeholder(&path, &file.path, online);
                         }
-                        self.db.set_file_identity("root-1", &file.path, &identity).unwrap();
                     }
                 }
-                Err((version, server_hash)) if server_hash == hex::encode(&hash) => {
-                    self.db.set_synced_with_version("root-1", &file.path, &hash, version).unwrap();
+                Err((version, server_hash)) => {
+                    let still = moves::arrived_at(&self.db, "root-1", &file.path, &sent).unwrap()
+                        == Some(file.path.clone());
+                    if still && server_hash == hex::encode(&hash) {
+                        self.db.set_synced_with_version("root-1", &file.path, &hash, version).unwrap();
+                    } else {
+                        self.log.push(format!("CONFLICT uploading {} (server at {version})", file.path));
+                    }
                 }
-                Err((version, _)) => self.log.push(format!("CONFLICT uploading {} (server at {version})", file.path)),
             }
         }
     }
@@ -881,7 +961,8 @@ impl Case {
             }
         }
         self.meanwhile();
-        settle_incoming_deletes(&self.db, &self.api, &self.removes, &self.root).await.unwrap();
+        let (db, api, removes, root) = (self.db.clone(), self.api.clone(), self.removes.clone(), self.root.clone());
+        self.while_asked(async move { settle_incoming_deletes(&db, &api, &removes, &root).await }).await.unwrap();
     }
 
     /// `apply_server_change` for a file, up to where it would transfer bytes:
@@ -1055,6 +1136,9 @@ impl Case {
         let (rows, _, moves) = self.state();
         let open: Vec<_> = rows.iter()
             .filter(|r| r.1 != SyncStatus::Synced || !self.abs(&r.0).exists())
+            // With requests in flight, a copy the server keeps of a file that
+            // has moved on may stay on the books: left over, not lost.
+            .filter(|r| !(self.ops.in_flight && r.1 == SyncStatus::Disappeared && !self.abs(&r.0).exists()))
             .collect();
         if !open.is_empty() || moves > 0 {
             return Err(format!("rows left open {open:?}, {moves} journal entries"));
@@ -1254,7 +1338,27 @@ fn random_scenarios_by_events_alone_end_as_the_user_left_them() {
 
 #[test]
 fn random_scenarios_by_events_alone_with_folder_renames_keep_every_content() {
-    random_scenarios(Ops { folder_rename: true, events_only: true });
+    random_scenarios(Ops { folder_rename: true, events_only: true, ..Ops::default() });
+}
+
+#[test]
+fn random_scenarios_with_requests_in_flight_keep_every_content() {
+    random_scenarios(Ops { in_flight: true, ..Ops::default() });
+}
+
+#[test]
+fn random_scenarios_with_folder_renames_and_requests_in_flight_keep_every_content() {
+    random_scenarios(Ops { folder_rename: true, in_flight: true, ..Ops::default() });
+}
+
+#[test]
+fn random_scenarios_by_events_alone_with_requests_in_flight_keep_every_content() {
+    random_scenarios(Ops { events_only: true, in_flight: true, ..Ops::default() });
+}
+
+#[test]
+fn random_scenarios_by_events_alone_with_folder_renames_and_requests_in_flight_keep_every_content() {
+    random_scenarios(Ops { folder_rename: true, events_only: true, in_flight: true });
 }
 
 fn random_scenarios(ops: Ops) {

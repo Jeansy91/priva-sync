@@ -9,6 +9,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
+use super::moves;
 use super::download::{stage_download, ExpectedContent};
 use super::failure::{
     leave_pending_on_auth_failure, materialise_conflict, record_failure,
@@ -19,7 +20,7 @@ use super::snapshot::{InUse, SnapshotError};
 use super::snapshot_store::SnapshotStore;
 use super::transfer_decide::{decide_upload_strategy, is_blocked_by_remote_quota};
 use super::{
-    refresh_identity, should_persist_upload_result, upload_file_chunked, ChunkedUploadRequest, TransferOp,
+    refresh_identity, upload_file_chunked, ChunkedUploadRequest, TransferOp,
     TransferRecord, DELTA_MAX_LITERAL_BYTES,
 };
 use crate::api::{is_auth_failure, AuthedApi};
@@ -64,7 +65,7 @@ pub(super) async fn upload_one(
 
     // What goes out is the file at the path now; another may be there by the
     // time the server answers.
-    let sent = crate::identity::read(local_path).ok();
+    let sent = moves::in_flight(db, root_id, &file.path, crate::identity::read(local_path).ok());
     let resumable_session = match db.chunked_upload_for(root_server_id, &file.path) {
         Ok(session) => session,
         Err(error) => {
@@ -154,12 +155,16 @@ pub(super) async fn upload_one(
                 snapshot.remove_on_drop();
             }
             info!("skip upload (hash match): {}", file.path);
-            let _ = db.set_synced(root_id, &file.path, &snapshot.hash);
-            let _ = cloud_files::convert_to_placeholder(local_path, &file.path, true);
-            refresh_identity(db, root_id, &file.path, local_path);
+            // Renamed while the snapshot was taken: the next cycle does it.
+            let _gate = db.gate();
+            if matches!(moves::arrived_at(db, root_id, &file.path, &sent), Ok(Some(now)) if now == file.path) {
+                let _ = db.set_synced(root_id, &file.path, &snapshot.hash);
+                log_convert(local_path, cloud_files::convert_to_placeholder(local_path, &file.path, true));
+                refresh_identity(db, root_id, &file.path, local_path);
+            }
         }
         Ok(mut snapshot) => {
-            let _ = cloud_files::convert_to_placeholder(local_path, &file.path, false);
+            log_convert(local_path, cloud_files::convert_to_placeholder(local_path, &file.path, false));
             let _ = cloud_files::mark_syncing(local_path);
 
             let path = file.path.clone();
@@ -296,40 +301,30 @@ pub(super) async fn upload_one(
 
             match outcome_result {
                 Ok(crate::api::UploadOutcome::Uploaded(resp)) => {
-                    // Pre-commit-recheck: if the watcher staged a delete
-                    // (e.g. rename-away) while this upload was in flight,
-                    // do NOT overwrite that intent with `synced` — the
-                    // next cycle's delete pass will reconcile the server.
-                    if !should_persist_upload_result(db, root_id, &file.path) {
-                        warn!(
-                            "upload of '{}' completed but local intent flipped to \
-                             pending_delete mid-flight — leaving delete in place \
-                             (server will be cleaned up next cycle)",
+                    // The watcher went on while the upload was in flight: the
+                    // answer goes to the row the file has by now, and not over
+                    // a delete staged meanwhile.
+                    let hash = hex::decode(&resp.content_hash).unwrap_or_default();
+                    let _gate = db.gate();
+                    match moves::record_upload(db, root_id, &file.path, &sent, &hash, resp.server_version) {
+                        Ok(Some(moves::Recorded { path: now, clean })) => {
+                            if clean && now == file.path {
+                                let _ = cloud_files::mark_in_sync(local_path);
+                            }
+                            if let Ok(mut v) = transfers.lock() {
+                                v.push(TransferRecord {
+                                    op: TransferOp::Uploaded,
+                                    path: now.clone(),
+                                    root_name: root_name.to_string(),
+                                });
+                            }
+                            info!("uploaded: {now} (server_version={})", resp.server_version);
+                        }
+                        Ok(None) => warn!(
+                            "upload of '{}' completed, but the file has been deleted since",
                             file.path,
-                        );
-                    } else {
-                        let hash = hex::decode(&resp.content_hash).unwrap_or_default();
-                        let _ = db.set_synced_with_version(
-                            root_id,
-                            &file.path,
-                            &hash,
-                            resp.server_version,
-                        );
-                        let _ = cloud_files::mark_in_sync(local_path);
-                        if let Some(identity) = &sent {
-                            let _ = db.set_file_identity(root_id, &file.path, identity);
-                        }
-                        if let Ok(mut v) = transfers.lock() {
-                            v.push(TransferRecord {
-                                op: TransferOp::Uploaded,
-                                path: file.path.clone(),
-                                root_name: root_name.to_string(),
-                            });
-                        }
-                        info!(
-                            "uploaded: {} (server_version={})",
-                            file.path, resp.server_version
-                        );
+                        ),
+                        Err(e) => warn!("cannot record the upload of '{}': {e:#}", file.path),
                     }
                 }
                 // Same bytes on both sides: only our server_version was
@@ -338,7 +333,7 @@ pub(super) async fn upload_one(
                     server_version,
                     ref server_hash,
                     ..
-                }) if settle_upload_conflict_if_identical(
+                }) if still_at(db, root_id, &path, &sent) && settle_upload_conflict_if_identical(
                     db,
                     root_id,
                     &path,
@@ -375,7 +370,13 @@ pub(super) async fn upload_one(
                                 .await
                         })
                         .await;
+                    // Publishing over a file that has taken the path meanwhile
+                    // would hand it this one's content.
+                    let _gate = db.gate();
                     match winner {
+                        Ok(_) if !still_at(db, root_id, &path, &sent) => {
+                            warn!("'{path}' has moved on, its conflict waits for the next cycle");
+                        }
                         Ok(winner) => {
                             if let Err(e) = materialise_conflict(
                                 db,
@@ -436,6 +437,18 @@ pub(super) async fn upload_one(
                 }
             }
         }
+    }
+}
+
+/// Whether the file a request about `path` started from is still the one there.
+fn still_at(db: &LocalDb, root_id: &str, path: &str, sent: &moves::InFlight) -> bool {
+    let _gate = db.gate();
+    matches!(moves::arrived_at(db, root_id, path, sent), Ok(Some(now)) if now == path)
+}
+
+pub(super) fn log_convert(path: &Path, outcome: cloud_files::ConvertOutcome) {
+    if let cloud_files::ConvertOutcome::Failed(e) = outcome {
+        warn!("cannot convert '{}' to a placeholder: {e:#}", path.display());
     }
 }
 

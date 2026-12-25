@@ -33,6 +33,10 @@ pub(crate) trait LocalFs: Send + Sync {
     fn placeholder_path(&self, path: &Path) -> Option<String>;
     /// Point a placeholder's identity blob at `rel`; no-op for anything else.
     fn retarget_placeholder(&self, path: &Path, rel: &str, mark_in_sync: bool) -> anyhow::Result<()>;
+    /// Make the file at `path` one whose bytes may be dropped: a placeholder
+    /// marked in sync. Only for a file the server has as it is. Windows clears
+    /// the mark on a rename, and a failed conversion leaves a plain file.
+    fn ready_to_free(&self, path: &Path, rel: &str) -> anyhow::Result<()>;
 }
 
 /// [`LocalFs::locate`], believed only when the file really is where it says:
@@ -82,6 +86,14 @@ impl LocalFs for SystemFs {
     fn retarget_placeholder(&self, path: &Path, rel: &str, mark_in_sync: bool) -> anyhow::Result<()> {
         cloud_files::set_placeholder_identity(path, rel, mark_in_sync)
     }
+    fn ready_to_free(&self, path: &Path, rel: &str) -> anyhow::Result<()> {
+        match cloud_files::convert_to_placeholder(path, rel, true) {
+            cloud_files::ConvertOutcome::Succeeded => Ok(()),
+            cloud_files::ConvertOutcome::AlreadyPlaceholder => cloud_files::mark_in_sync(path),
+            cloud_files::ConvertOutcome::NotUnderSyncRoot => anyhow::bail!("the sync folder is not ready"),
+            cloud_files::ConvertOutcome::Failed(e) => Err(e),
+        }
+    }
 }
 
 /// A filesystem that cannot find files by id, as on Linux and macOS.
@@ -103,6 +115,9 @@ impl LocalFs for NoLocate {
         None
     }
     fn retarget_placeholder(&self, _path: &Path, _rel: &str, _mark: bool) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn ready_to_free(&self, _path: &Path, _rel: &str) -> anyhow::Result<()> {
         Ok(())
     }
 }
@@ -181,6 +196,13 @@ impl LocalFs for FakeFs {
         if let Some(blob) = self.blobs.lock().unwrap().get_mut(&id) {
             *blob = rel.to_string();
         }
+        Ok(())
+    }
+    fn ready_to_free(&self, path: &Path, rel: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.refuse.load(std::sync::atomic::Ordering::Relaxed), "refused");
+        let id = self.identity(path)?;
+        self.marked.lock().unwrap().insert(id.clone(), true);
+        self.blobs.lock().unwrap().entry(id).or_insert_with(|| rel.to_string());
         Ok(())
     }
 }

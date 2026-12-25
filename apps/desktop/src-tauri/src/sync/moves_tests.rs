@@ -2760,3 +2760,235 @@ async fn only_the_first_event_of_a_pair_is_taken_for_our_own_move() {
     assert!(w.abs("/f/a.bin").exists() && !w.abs("/d").exists());
     assert!(w.db.get_file("root-1", "/f/a.bin").unwrap().is_some());
 }
+
+/// The watcher records `from` -> `to` while the answer to a request is pending.
+async fn renamed_while_asked(w: &mut World, move_of: (&str, &str), (from, to): (&str, &str), is_dir: bool) -> Mock {
+    let (db, src, dst) = (w.db.clone(), w.abs(from), w.abs(to));
+    let (from, to) = (from.to_string(), to.to_string());
+    w.server
+        .mock("PATCH", FILES)
+        .match_body(Matcher::Json(serde_json::json!({"op": "move", "from": move_of.0, "to": move_of.1})))
+        .with_body_from_request(move |_| {
+            std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            std::fs::rename(&src, &dst).unwrap();
+            assert!(db.record_move("root-1", &from, &to, is_dir, true).unwrap());
+            Vec::new()
+        })
+        .expect(1)
+        .create_async()
+        .await
+}
+
+#[tokio::test]
+async fn a_folder_renamed_back_while_its_move_is_in_flight_keeps_the_versions() {
+    let mut w = World::new().await;
+    w.folder("/d", true);
+    w.hydrated("/d/a.bin");
+    let there = renamed_while_asked(&mut w, ("/d", "/f"), ("/f", "/d"), true).await;
+    let back = w.move_mock("/f", "/d", 200).await;
+
+    w.mv("/d", "/f");
+    w.gone("/d");
+    w.cycle().await;
+
+    there.assert_async().await;
+    back.assert_async().await;
+    // Raised once by each of the two moves.
+    assert_eq!(w.db.get_file("root-1", "/d/a.bin").unwrap().unwrap().server_version, 5);
+}
+
+#[tokio::test]
+async fn a_file_leaving_a_folder_while_its_move_is_in_flight_keeps_its_version() {
+    let mut w = World::new().await;
+    w.folder("/d", true);
+    w.hydrated("/d/a.bin");
+    let folder = renamed_while_asked(&mut w, ("/d", "/f"), ("/f/a.bin", "/x.bin"), false).await;
+    // The second move asks with the version the first one left.
+    let out = w.server.mock("PATCH", FILES)
+        .match_body(Matcher::Json(serde_json::json!({"op": "move", "from": "/f/a.bin", "to": "/x.bin"})))
+        .match_header("if-match", "4")
+        .expect(1)
+        .create_async()
+        .await;
+
+    w.mv("/d", "/f");
+    w.gone("/d");
+    w.cycle().await;
+
+    folder.assert_async().await;
+    out.assert_async().await;
+    assert_eq!(w.db.get_file("root-1", "/x.bin").unwrap().unwrap().server_version, 5);
+}
+
+#[tokio::test]
+async fn a_file_put_at_the_old_place_meanwhile_is_not_renamed_for_an_occupied_name() {
+    let mut w = World::new().await;
+    w.hydrated("/a.bin");
+    let (moved, away) = (w.abs("/b.bin"), w.abs("/c.bin"));
+    let conflict = w.server.mock("PATCH", FILES)
+        .match_body(Matcher::Json(serde_json::json!({"op": "move", "from": "/a.bin", "to": "/b.bin"})))
+        .with_status(409)
+        .with_body_from_request(move |_| {
+            // Not reported yet.
+            std::fs::rename(&moved, &away).unwrap();
+            std::fs::write(&moved, "another file").unwrap();
+            br#"{"server_version":3}"#.to_vec()
+        })
+        .create_async().await;
+    let _stat = w.stat_mock(&["/a.bin", "/b.bin"], &[("/b.bin", "theirs")]).await;
+    let _list = w.lists("/b.bin", "theirs").await;
+    let _free = w.stat_mock(&["/b (2).bin"], &[]).await;
+    let onwards = w.move_mock("/a.bin", "/b (2).bin", 200).await;
+
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    w.cycle().await;
+
+    conflict.assert_async().await;
+    onwards.assert_async().await;
+    assert_eq!(std::fs::read(w.abs("/b.bin")).unwrap(), b"another file");
+    assert!(!w.abs("/b (2).bin").exists());
+}
+
+fn sent_for(w: &World, path: &str) -> moves::InFlight {
+    moves::in_flight(&w.db, "root-1", path, w.fs.identity(&w.abs(path)).ok())
+}
+
+#[tokio::test]
+async fn an_upload_answer_follows_a_rename_recorded_meanwhile() {
+    let w = World::new().await;
+    w.hydrated("/a.bin");
+    w.hydrated("/b.bin");
+    let sent = sent_for(&w, "/a.bin");
+    // Swapped while the upload of /a.bin was on its way.
+    for (from, to) in [("/a.bin", "/t.bin"), ("/b.bin", "/a.bin"), ("/t.bin", "/b.bin")] {
+        w.mv(from, to);
+        assert!(w.db.record_move("root-1", from, to, false, true).unwrap());
+    }
+    let other = w.db.get_file("root-1", "/a.bin").unwrap().unwrap();
+
+    let recorded = moves::record_upload(&w.db, "root-1", "/a.bin", &sent, b"sent", 4).unwrap().unwrap();
+
+    assert_eq!(recorded.path, "/b.bin");
+    assert_eq!(w.db.get_file("root-1", "/b.bin").unwrap().unwrap().server_version, 4);
+    let untouched = w.db.get_file("root-1", "/a.bin").unwrap().unwrap();
+    assert_eq!((untouched.server_version, untouched.server_hash), (other.server_version, other.server_hash));
+}
+
+#[tokio::test]
+async fn an_edit_staged_while_an_upload_is_on_its_way_stays_to_be_sent() {
+    let w = World::new().await;
+    w.hydrated("/a.bin");
+    let sent = sent_for(&w, "/a.bin");
+    std::fs::write(w.abs("/a.bin"), "a newer edit").unwrap();
+    w.came("/a.bin");
+
+    let recorded = moves::record_upload(&w.db, "root-1", "/a.bin", &sent, b"sent", 4).unwrap().unwrap();
+
+    assert!(!recorded.clean);
+    let row = w.db.get_file("root-1", "/a.bin").unwrap().unwrap();
+    assert_eq!((row.sync_status, row.server_version), (SyncStatus::Pending, 4));
+}
+
+#[tokio::test]
+async fn a_delete_answer_spares_the_file_moved_to_that_path_meanwhile() {
+    let w = World::new().await;
+    w.hydrated("/a.bin");
+    w.hydrated("/b.bin");
+    let sent = sent_for(&w, "/a.bin");
+    std::fs::remove_file(w.abs("/a.bin")).unwrap();
+    w.db.delete_file_record("root-1", "/a.bin").unwrap();
+    w.mv("/b.bin", "/a.bin");
+    assert!(w.db.record_move("root-1", "/b.bin", "/a.bin", false, true).unwrap());
+
+    moves::forget_deleted(&w.db, &w.root, "/a.bin", &sent).unwrap();
+
+    assert!(w.db.get_file("root-1", "/a.bin").unwrap().is_some());
+    // A row without a file goes, whatever its status.
+    w.db.upsert_file("root-1", "/gone.bin", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
+    moves::forget_deleted(&w.db, &w.root, "/gone.bin", &sent).unwrap();
+    assert!(w.db.get_file("root-1", "/gone.bin").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_lost_version_is_taken_over_only_for_the_same_file_and_content() {
+    let w = World::new().await;
+    w.online("/a.bin");
+    w.db.set_server_file_id("root-1", "/a.bin", "id-a").unwrap();
+    let hash = hex::encode(w.db.get_file("root-1", "/a.bin").unwrap().unwrap().server_hash.unwrap());
+    let answer = |id: &str, hash: &str| serde_json::from_value::<crate::api::FileStatEntry>(serde_json::json!({
+        "path": "/a.bin", "found": true, "id": id, "content_hash": hash, "server_version": 7,
+    })).unwrap();
+    let version = || w.db.get_file("root-1", "/a.bin").unwrap().unwrap().server_version;
+
+    assert!(!moves::heal_version(&w.db, "srv-1", "/a.bin", &answer("id-b", &hash)));
+    assert!(!moves::heal_version(&w.db, "srv-1", "/a.bin", &answer("id-a", "00")));
+    assert_eq!(version(), 3);
+    assert!(moves::heal_version(&w.db, "srv-1", "/a.bin", &answer("id-a", &hash)));
+    assert_eq!(version(), 7);
+}
+
+#[tokio::test]
+async fn free_up_marks_a_file_in_sync_again_before_dropping_its_bytes() {
+    let w = World::new().await;
+    w.hydrated("/a.bin");
+    let id = w.fs.identity(&w.abs("/a.bin")).unwrap();
+    // As after a rename there and back: Windows has cleared the mark.
+    w.fs.marked.lock().unwrap().insert(id.clone(), false);
+
+    let kept = moves::free_up_with(&w.db, &*w.fs, Path::new(&w.root.local_path), |_, is_dir| {
+        anyhow::ensure!(is_dir || w.fs.marked.lock().unwrap().get(&id) == Some(&true), "not in sync");
+        Ok(())
+    });
+
+    assert_eq!((kept.unsynced, kept.failed), (0, 0));
+}
+
+#[tokio::test]
+async fn an_own_folder_move_coming_back_makes_up_for_a_lost_version() {
+    let mut w = World::new().await;
+    w.folder("/f", true);
+    w.online("/f/a.bin");
+    w.db.set_server_file_id("root-1", "/f/a.bin", "id-a").unwrap();
+    let hash = hex::encode(w.db.get_file("root-1", "/f/a.bin").unwrap().unwrap().server_hash.unwrap());
+    let _stat = w.server.mock("POST", "/api/v1/sync-roots/srv-1/files/stat")
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::json!({ "results": [
+            {"path": "/f/a.bin", "found": true, "id": "id-a", "content_hash": hash, "server_version": 4},
+        ]}).to_string())
+        .create_async().await;
+
+    moves::heal_moved_versions(&w.db, &w.api, &w.root, "/f").await.unwrap();
+
+    assert_eq!(w.db.get_file("root-1", "/f/a.bin").unwrap().unwrap().server_version, 4);
+}
+
+#[tokio::test]
+async fn a_delete_staged_during_an_upload_does_not_hide_what_the_server_now_has() {
+    let w = World::new().await;
+    w.hydrated("/a.bin");
+    let sent = sent_for(&w, "/a.bin");
+    w.db.mark_pending_delete("root-1", "/a.bin").unwrap();
+
+    let recorded = moves::record_upload(&w.db, "root-1", "/a.bin", &sent, b"sent", 4).unwrap().unwrap();
+
+    assert!(!recorded.clean);
+    let row = w.db.get_file("root-1", "/a.bin").unwrap().unwrap();
+    assert_eq!((row.sync_status, row.server_version), (SyncStatus::PendingDelete, 4));
+    assert_eq!(row.server_hash.as_deref(), Some(&b"sent"[..]));
+}
+
+#[tokio::test]
+async fn an_upload_answer_passes_by_a_file_moved_onto_the_path_meanwhile() {
+    let w = World::new().await;
+    w.hydrated("/a.bin");
+    w.hydrated("/b.bin");
+    let sent = sent_for(&w, "/a.bin");
+    w.mv("/b.bin", "/a.bin");
+    assert!(w.db.record_move("root-1", "/b.bin", "/a.bin", false, true).unwrap());
+
+    let recorded = moves::record_upload(&w.db, "root-1", "/a.bin", &sent, b"sent", 0).unwrap();
+
+    assert!(recorded.is_none());
+    assert_eq!(w.db.get_file("root-1", "/a.bin").unwrap().unwrap().server_version, 3);
+}

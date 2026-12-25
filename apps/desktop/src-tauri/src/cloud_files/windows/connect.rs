@@ -157,7 +157,16 @@ unsafe extern "system" fn fetch_data_callback(
 
     match result {
         Ok((data, is_partial, server_version)) => {
-            if !cloud_files::hydration_version_matches(placeholder_version, server_version) {
+            // A move recorded meanwhile may have put another file at the path
+            // asked for.
+            let again = crate::sync::hydration_target(
+                &ctx.db, &ctx.server_root_id, &blob, &on_disk, info.FileId,
+            );
+            let moved = again.is_none_or(|(path, _)| path != server_path);
+            let healed = !moved
+                && !cloud_files::hydration_version_matches(placeholder_version, server_version)
+                && server_version.is_some_and(|v| heal_by_stat(ctx, &server_path, v));
+            if moved || !healed && !cloud_files::hydration_version_matches(placeholder_version, server_version) {
                 warn!(
                     "hydration of '{server_path}' aborted: placeholder is version {placeholder_version:?}, server answered {server_version:?}"
                 );
@@ -196,6 +205,23 @@ unsafe extern "system" fn fetch_data_callback(
                           required_offset, required_length, STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE);
         }
     }
+}
+
+/// The server is at `version`: when it still is the file and content the row
+/// knows, the row takes the version over and the read goes on.
+fn heal_by_stat(ctx: &HydrationCtx, server_path: &str, version: i64) -> bool {
+    let paths = [server_path.to_string()];
+    let stats = ctx.rt.block_on(ctx.api.call_client(|c| {
+        let paths = &paths;
+        async move { c.read().await.stat_files(&ctx.server_root_id, ctx.is_mount, paths).await }
+    }));
+    stats.ok().is_some_and(|stats| {
+        stats.iter().any(|s| {
+            s.path == server_path
+                && s.server_version == version
+                && crate::sync::heal_version(&ctx.db, &ctx.server_root_id, server_path, s)
+        })
+    })
 }
 
 unsafe extern "system" fn cancel_fetch_callback(

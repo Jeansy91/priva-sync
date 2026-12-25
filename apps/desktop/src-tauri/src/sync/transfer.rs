@@ -211,6 +211,8 @@ impl SyncEngine {
                 continue;
             }
 
+            let identity = crate::identity::read(&local_path).ok();
+            let sent = moves::in_flight(&self.db, &root.id, &file.path, identity);
             match hash_file(&local_path) {
                 Ok(current_hash) => {
                     // server_hash is what the server last acknowledged
@@ -220,7 +222,14 @@ impl SyncEngine {
                         .map(|sh| sh == current_hash.as_slice())
                         .unwrap_or(false);
 
-                    if already_synced {
+                    // Not when it was renamed while being read: the row at this
+                    // path may be another file's by now.
+                    let _gate = self.db.gate();
+                    let here = matches!(
+                        moves::arrived_at(&self.db, &root.id, &file.path, &sent),
+                        Ok(Some(now)) if now == file.path
+                    );
+                    if already_synced && here {
                         if let Err(error) = self.snapshot_store.discard_session(
                             &self.db,
                             &root.server_root_id,
@@ -233,8 +242,10 @@ impl SyncEngine {
                         let _ = self.db.set_synced(&root.id, &file.path, &current_hash);
                         // Convert to an in-sync placeholder so the Status column
                         // shows "Available on this device" instead of no info.
-                        let _ = cloud_files::convert_to_placeholder(&local_path, &file.path, true);
-                    } else {
+                        super::upload::log_convert(
+                            &local_path, cloud_files::convert_to_placeholder(&local_path, &file.path, true),
+                        );
+                    } else if !already_synced {
                         // Carry the hash that was just computed, not the one
                         // the database happens to hold: the upload states it
                         // to the server, which has no other way to verify what
@@ -543,22 +554,26 @@ impl SyncEngine {
                         // Leerer Ordner: kein File-Upload, sondern POST /directories.
                         let path = file.path.clone();
                         let (rsid, p) = (&root_server_id, &path);
+                        let identity = crate::identity::read(&local_path).ok();
+                        let sent = moves::in_flight(&db, &root_id, &file.path, identity);
                         match with_retry_throttled(&sem, &path, || {
                             announce();
                             api.call(|snap| async move { snap.create_directory(rsid, p, root_is_mount).await })
                         }).await {
                             Ok(server_id) => {
                                 // Synced ohne Server-Hash — Dirs haben keinen Inhalt.
-                                let _ = db.set_synced_with_version(
-                                    &root_id, &file.path, &[], 0,
-                                );
+                                let _gate = db.gate();
+                                let now = moves::record_upload(&db, &root_id, &file.path, &sent, &[], 0)
+                                    .ok()
+                                    .flatten()
+                                    .map(|r| r.path);
                                 // Persist the server file id right away so a later
                                 // move of this (possibly empty) directory is
                                 // recognised as a rename instead of delete+create —
                                 // without it an empty-dir move toasts as "gelöscht"
                                 //. Skipped when the endpoint returned no id.
-                                if !server_id.is_empty() {
-                                    let _ = db.set_server_file_id(&root_id, &file.path, &server_id);
+                                if let Some(now) = now.filter(|_| !server_id.is_empty()) {
+                                    let _ = db.set_server_file_id(&root_id, &now, &server_id);
                                 }
                                 if let Ok(mut v) = transfers.lock() {
                                     v.push(TransferRecord {
@@ -598,12 +613,13 @@ impl SyncEngine {
                         let path = file.path.clone();
                         let known_version = file.server_version;
                         let (rsid, p) = (&root_server_id, &path);
+                        let sent = moves::in_flight(&db, &root_id, &file.path, file.file_identity.clone());
                         match with_retry_throttled(&sem, &path, || {
                             announce();
                             api.call(|snap| async move { snap.delete_file(rsid, p, known_version, root_is_mount).await })
                         }).await {
                             Ok(crate::api::DeleteOutcome::Deleted) => {
-                                let _ = db.delete_file_record(&root_id, &file.path);
+                                let _ = moves::forget_deleted(&db, &task_root, &file.path, &sent);
                                 // A row the server never held (retired rename
                                 // source) deleted nothing visible.
                                 if delete_reached_server(&file) {
@@ -629,7 +645,7 @@ impl SyncEngine {
                                      — keeping the server's copy, dropping the local delete",
                                     file.path,
                                 );
-                                let _ = db.delete_file_record(&root_id, &file.path);
+                                let _ = moves::forget_deleted(&db, &task_root, &file.path, &sent);
                                 app.emit("sync_conflict", serde_json::json!({
                                     "path":   file.path,
                                     "reason": "delete_version_conflict",

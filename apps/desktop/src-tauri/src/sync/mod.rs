@@ -27,7 +27,7 @@ pub mod mount_commands;
 mod local_fs;
 mod moves;
 #[cfg(windows)]
-pub(crate) use moves::hydration_target;
+pub(crate) use moves::{heal_version, hydration_target};
 pub(crate) use moves::free_up;
 #[cfg(windows)]
 use moves::claim_online_only_files;
@@ -58,7 +58,7 @@ pub(crate) use chunked::{upload_file_chunked, ChunkedUploadRequest};
 pub(crate) use predicates::{
     delete_reached_server, match_disappeared_to_staged, mount_read_only_changes,
     root_accepts_local_mutations, root_still_on_server, should_attempt_server_move,
-    should_mark_disappeared, should_persist_upload_result, sync_root_name_changes, MoveMatch,
+    should_mark_disappeared, sync_root_name_changes, MoveMatch,
 };
 
 // Re-export for the test module + other crates that referenced the old paths.

@@ -5,11 +5,12 @@
 
 use crate::db::SyncStatus;
 use std::path::{Path, PathBuf};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::cloud_files::{self, ConvertOutcome};
 use crate::db::{LocalDb, SyncRootEntry};
 
+use super::moves::restore_in_sync;
 use super::SyncEngine;
 use super::paths::{is_row_file, relative_path, row_key};
 
@@ -389,7 +390,12 @@ fn convert_chunk(
             stats.files_processed += 1;
             match cloud_files::convert_to_placeholder(&path, &rel, *status == SyncStatus::Synced) {
                 ConvertOutcome::Succeeded          => stats.files_succeeded += 1,
-                ConvertOutcome::AlreadyPlaceholder => stats.files_already += 1,
+                ConvertOutcome::AlreadyPlaceholder => {
+                    stats.files_already += 1;
+                    if let Err(e) = restore_in_sync(db, &root.id, &path, &rel) {
+                        debug!("cannot mark '{rel}' in sync: {e:#}");
+                    }
+                }
                 ConvertOutcome::NotUnderSyncRoot   => stats.files_not_under_root += 1,
                 ConvertOutcome::Failed(e) => {
                     stats.files_failed += 1;

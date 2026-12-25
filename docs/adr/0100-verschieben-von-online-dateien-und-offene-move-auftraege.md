@@ -181,6 +181,19 @@ solange die Datei unter einem anderen Namen im selben Sync Root liegt.
   Je Seite deckt jeder Vermerk nur ein Ereignis, ein weiteres gleiches gilt als
   fremd. Ordner-Ereignisse, die dieselben Pfade berühren, werden dafür in der
   Reihenfolge des Feeds angewendet.
+- **Während eine Anfrage läuft, geht es lokal weiter.** Was vor einem Move,
+  Upload oder Löschen gelesen wurde, sagt nichts darüber, wo die Dateien bei der
+  Antwort stehen. Jede Antwort wird deshalb unter der Sperre auf das Journal und
+  die Zeilen angewendet, wie sie dann sind: Die Versionserhöhung trifft alles,
+  was mit dem Move mitkam, wo immer es inzwischen liegt, in einer Transaktion mit
+  dem Abschluss des Auftrags. Ein während des Uploads vorgemerkter Stand bleibt
+  offen, eine inzwischen an den Pfad verschobene Datei bleibt stehen.
+- **Verlorene Versionen heilen.** Antwortet der Server beim Öffnen mit anderer
+  Version, oder kommt ein eigener Ordner-Move zurück, übernimmt die Zeile die
+  Version nur bei gleicher Datei-Id und gleichem Hash.
+- **„Speicherplatz freigeben“ stellt den Platzhalter her.** Windows löscht das
+  In-Sync-Bit beim Umbenennen, und eine Konvertierung kann scheitern. Nach der
+  Prüfung wird beides nachgeholt, ebenso beim Start.
 - **Tombstones sind nur ein Hinweis.** Ein Move hinterlässt im Feed am
   verlassenen Pfad einen Tombstone mit neuer Id; steht dort inzwischen eine
   andere Datei, träfe er sie. Maßgeblich ist die Reihenfolge des Feeds: Ein
@@ -278,6 +291,11 @@ richtig, mit ihr 2 Fehlschläge (offene Zeilen, kein Inhalt verloren).
 Seit das Modell Umbenennungen auch wie Windows meldet und alte Ordnernamen
 sofort neu benutzt: ohne Ordner-Umbenennung alle richtig, mit ihr 3 von 20.000
 (offene Zeilen, kein Inhalt verloren), nur mit Ereignissen alle richtig.
+
+Vier weitere Läufe lassen Benutzer, Watcher und Menü auch zwischen Anfrage und
+Antwort handeln. Sie sind nur an den Inhalten gemessen: Nichts geht verloren, es
+kann aber unter einem freien Namen wie „name (2)“ liegen, und eine Zeile für eine
+übrig gebliebene Kopie am Server darf offen bleiben.
 
 **Ordner umbenannt, alter Name sofort neu benutzt.** Windows meldet eine
 Umbenennung als Entfernen und neuen Eintrag, nie als Paar. Die Identität eines

@@ -308,6 +308,15 @@ impl SyncEngine {
         if !self.apply_renames(root, &plan, moves).await {
             return Ok(false);
         }
+        // Folder moves of our own coming back: a version the answer to one did
+        // not reach is made up for here.
+        for event in moves {
+            if self.db.move_echoes(&root.id, &event.old_prefix, &event.new_prefix).unwrap_or(0) > 0 {
+                if let Err(e) = moves::heal_moved_versions(&self.db, &self.api, root, &event.new_prefix).await {
+                    warn!("cannot check the versions under '{}': {e:#}", event.new_prefix);
+                }
+            }
+        }
         // After the renames: a folder move brings the rows to where they are meant.
         taken.note(&self.db, &root.id, changes, moves)?;
 

@@ -35,4 +35,5 @@ contextmenu:
   keepOnDevice: Immer auf diesem Gerät behalten
   freeUpSpace: Speicherplatz freigeben
   notFreed: "%{count} Datei(en) wurden nicht freigegeben, weil sie noch nicht vollständig synchronisiert sind."
+  freeRefused: "%{count} Datei(en) wurden nicht freigegeben, weil Windows es abgelehnt hat. Sie bleiben auf diesem Gerät."
   synchronize: Synchronisieren

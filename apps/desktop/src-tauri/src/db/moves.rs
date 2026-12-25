@@ -304,8 +304,27 @@ impl LocalDb {
     }
 
     pub fn finish_move(&self, id: i64) -> Result<()> {
+        self.complete_move(id, &[], &[])
+    }
+
+    /// [`LocalDb::finish_move`] for a move the server has just performed: it
+    /// raised the version of the files at `rows`, which the journaled
+    /// `deletes` name as well. One transaction, so that a retry after a crash
+    /// cannot raise them twice.
+    pub fn complete_move(&self, id: i64, rows: &[String], deletes: &[i64]) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        for path in rows {
+            tx.execute(
+                "UPDATE local_files SET server_version = server_version + 1
+                 WHERE server_version >= 0 AND path = ?2
+                   AND sync_root_id = (SELECT sync_root_id FROM local_moves WHERE id = ?1)",
+                params![id, path],
+            )?;
+        }
+        for delete in deletes {
+            tx.execute("UPDATE local_moves SET version = version + 1 WHERE id = ?1", params![delete])?;
+        }
         // The server reports a directory move back through the changes feed.
         tx.execute(
             "INSERT INTO local_move_echoes (sync_root_id, from_path, to_path)
@@ -315,6 +334,27 @@ impl LocalDb {
         )?;
         tx.execute("UPDATE local_moves SET remote_done = 1 WHERE id = ?1", params![id])?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// What the server has for the row, leaving open what is to happen with it:
+    /// only a `synced` row becomes `pending`.
+    pub fn set_server_state(&self, root_id: &str, path: &str, hash: &[u8], version: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE local_files
+             SET server_hash = ?3, server_version = ?4,
+                 sync_status = CASE WHEN sync_status = 'synced' THEN 'pending' ELSE sync_status END
+             WHERE sync_root_id = ?1 AND path = ?2",
+            params![root_id, path, hash, version],
+        )?;
+        Ok(())
+    }
+
+    /// The version a journaled delete sends.
+    pub fn set_move_version(&self, id: i64, version: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE local_moves SET version = ?2 WHERE id = ?1", params![id, version])?;
         Ok(())
     }
 
@@ -458,38 +498,6 @@ impl LocalDb {
                AND (path = ?2 OR path LIKE ?3 ESCAPE '\\')",
             params![root_id, path, subtree],
         )?;
-        Ok(())
-    }
-
-    /// The same for the deletes journaled after move `id` for the file it
-    /// moved: they carry the version from before it.
-    pub fn bump_journaled_deletes(&self, root_id: &str, id: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        // Follow the file through the later moves to the delete naming it.
-        let later: Vec<(i64, String, String, bool, bool)> = conn
-            .prepare(
-                "SELECT id, from_path, to_path, is_delete, is_dir FROM local_moves
-                 WHERE sync_root_id = ?1 AND id >= ?2 ORDER BY id",
-            )?
-            .query_map(params![root_id, id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        let under = |p: &str, dir: &str| {
-            p == dir || p.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
-        };
-        let Some((_, _, to, _, _)) = later.first().filter(|op| op.0 == id) else { return Ok(()) };
-        let mut at = to.clone();
-        // A path deleted once is another file's from then on.
-        let mut deleted: Vec<&str> = Vec::new();
-        for (op, from, to, is_delete, is_dir) in &later[1..] {
-            if !is_delete && under(&at, from) {
-                at = format!("{to}{}", &at[from.len()..]);
-            } else if *is_delete && !is_dir && under(from, &at) && !deleted.contains(&from.as_str()) {
-                deleted.push(from);
-                conn.execute("UPDATE local_moves SET version = version + 1 WHERE id = ?1", params![op])?;
-            }
-        }
         Ok(())
     }
 
