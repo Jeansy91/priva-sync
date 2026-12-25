@@ -290,6 +290,9 @@ impl MenuBackend for DaemonBackend {
             }
             MenuVerb::FreeUpSpace => {
                 require_in_sync_root(&roots, path)?;
+                // An online-only file is read by what its placeholder stores.
+                #[cfg(windows)]
+                crate::sync::repoint_before_free_up(&self.db, path);
                 crate::cloud_files::set_resident(path, false).map_err(|e| e.to_string())
             }
             MenuVerb::ResolveConflict => self.navigate("conflicts"),

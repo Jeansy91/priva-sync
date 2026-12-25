@@ -912,8 +912,10 @@ async fn a_walk_fills_missing_identities_of_files_and_folders() {
     w.folder("/d", false);
     w.file_with("/d/online.bin", "online", true, false);
     w.file_with("/d/local.bin", "local", false, false);
-    // Stores another path: its identity belongs elsewhere.
+    // Stores the path of a row that is gone from there: it may be that one.
+    w.file_with("/elsewhere.bin", "elsewhere", true, false);
     w.file_with("/copy.bin", "copy", true, false);
+    w.mv("/elsewhere.bin", "/away.tmp");
     w.fs.placeholder(&w.abs("/copy.bin"), "/elsewhere.bin", true);
 
     w.walk();
@@ -1672,4 +1674,294 @@ async fn a_swap_of_local_and_online_keeps_both_contents_however_it_is_noticed() 
         }
         assert!(w.db.list_all_files("root-1").unwrap().iter().all(|r| !r.path.contains("swap")), "{case}");
     }
+}
+
+/// The stored path of a placeholder can be another file's by now. What is read
+/// is the file, so its row decides; without one nothing is delivered.
+#[tokio::test]
+async fn a_stale_stored_path_never_delivers_another_files_content() {
+    let w = World::new().await;
+    w.online("/a.bin");
+    w.online("/b.bin");
+    // The files swapped and the rows followed; the placeholders did not.
+    w.mv("/a.bin", "/tmp-name");
+    w.mv("/b.bin", "/a.bin");
+    w.mv("/tmp-name", "/b.bin");
+    for (rel, version) in [("/a.bin", 5), ("/b.bin", 4)] {
+        w.db.set_file_identity("root-1", rel, &w.fs.identity(&w.abs(rel)).unwrap()).unwrap();
+        w.db.set_server_version("root-1", rel, version).unwrap();
+    }
+    assert_eq!(w.hydrate("/b.bin", "/a.bin"), Some(("/a.bin".into(), Some(5))));
+    assert_eq!(w.hydrate("/a.bin", "/b.bin"), Some(("/b.bin".into(), Some(4))));
+
+    // While the server still has to hear of a move, it has the file at the old path.
+    w.journal("/a.bin", "/c.bin", false);
+    assert_eq!(w.hydrate("/b.bin", "/c.bin"), Some(("/a.bin".into(), Some(5))));
+
+    // A file no row knows, away from the path it names.
+    w.db.set_file_identity("root-1", "/b.bin", b"another-identity-of-24-b").unwrap();
+    assert_eq!(w.hydrate("/a.bin", "/b.bin"), None);
+}
+
+/// Swapped, noticed, and swapped back before the placeholders were re-pointed:
+/// no file may get the path of the row another file has by then, or it would
+/// open as that one once they swap again.
+#[tokio::test]
+async fn a_placeholder_is_not_given_the_path_of_another_files_row() {
+    let mut w = World::new().await;
+    w.online("/a.bin");
+    w.online("/b.bin");
+    let _moves = w.server.mock("PATCH", FILES).with_status(200).create_async().await;
+    let swap = |w: &World| {
+        w.mv("/a.bin", "/tmp-name");
+        w.mv("/b.bin", "/a.bin");
+        w.mv("/tmp-name", "/b.bin");
+    };
+
+    swap(&w);
+    w.walk();
+    swap(&w);
+    w.cycle().await;
+    swap(&w);
+    w.cycle().await;
+
+    for rel in ["/a.bin", "/b.bin"] {
+        assert_eq!(w.fs.placeholder_path(&w.abs(rel)).as_deref(), Some(rel));
+    }
+    assert!(w.db.list_moves("root-1").unwrap().is_empty());
+}
+
+/// Seen on a device: a row without identity whose placeholder stores a
+/// temporary name an application saved under. Nothing else was at stake.
+#[tokio::test]
+async fn a_placeholder_storing_a_temporary_name_is_the_file_of_its_row() {
+    for dehydrated in [false, true] {
+        let mut w = World::new().await;
+        w.file_with("/a.bin", "content", dehydrated, false);
+        w.fs.retarget_placeholder(&w.abs("/a.bin"), "/save-1234.part", true).unwrap();
+        let no_delete = w.no_delete().await;
+        let _moves = w.server.mock("PATCH", FILES).expect(0).create_async().await;
+
+        for _ in 0..3 {
+            w.walk();
+            assert!(!w.cycle().await);
+        }
+
+        let row = w.db.get_file("root-1", "/a.bin").unwrap().unwrap();
+        assert_eq!(row.sync_status, SyncStatus::Synced, "dehydrated {dehydrated}");
+        assert_eq!(row.file_identity, Some(w.fs.identity(&w.abs("/a.bin")).unwrap()));
+
+        if !dehydrated {
+            std::fs::write(w.abs("/a.bin"), "edited since then").unwrap();
+            w.came("/a.bin");
+            let mut batch = w.db.list_pending_batch("root-1", 10).unwrap();
+            moves::prepare_upload_batch(&w.db, &*w.fs, &w.root, &mut batch);
+            assert_eq!(batch.iter().map(|r| (r.path.as_str(), r.server_version)).collect::<Vec<_>>(), [("/a.bin", 3)]);
+        }
+        no_delete.assert_async().await;
+        _moves.assert_async().await;
+    }
+}
+
+/// A row without identity, and the file at its path names a row that is gone
+/// from there: whatever becomes of it, an unchanged disk comes to rest.
+#[tokio::test]
+async fn a_legacy_row_holding_another_rows_file_comes_to_rest() {
+    for dehydrated in [false, true] {
+        let mut w = World::new().await;
+        w.file_with("/a.bin", "content a", true, false);
+        w.file_with("/b.bin", "content bb", dehydrated, false);
+        let _moves = w.server.mock("PATCH", FILES).with_status(200).create_async().await;
+        let _deletes = w.server.mock("DELETE", mockito::Matcher::Any).with_status(204).create_async().await;
+        std::fs::remove_file(w.abs("/a.bin")).unwrap();
+        w.mv("/b.bin", "/a.bin");
+
+        let state = |w: &World| {
+            let mut rows: Vec<_> = w.db.list_all_files("root-1").unwrap().into_iter().map(|r| (r.path, r.sync_status)).collect();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            rows
+        };
+        for _ in 0..4 {
+            w.walk();
+            w.cycle().await;
+        }
+        let before = state(&w);
+        w.walk();
+        w.cycle().await;
+        assert_eq!(state(&w), before, "dehydrated {dehydrated}");
+        if !dehydrated {
+            // The local bytes are not held back: they go over the row, and
+            // then the row they came from is done with.
+            let mut batch = w.db.list_pending_batch("root-1", 10).unwrap();
+            moves::prepare_upload_batch(&w.db, &*w.fs, &w.root, &mut batch);
+            assert_eq!(batch.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["/a.bin"], "{before:?}");
+            let hash = blake3::hash(b"content bb");
+            w.db.set_synced_with_version("root-1", "/a.bin", hash.as_bytes(), 4).unwrap();
+            for _ in 0..3 {
+                w.walk();
+                w.cycle().await;
+            }
+            assert_eq!(state(&w), [("/a.bin".to_string(), SyncStatus::Synced)]);
+        }
+    }
+}
+
+/// A file that replaced another keeps storing the path it came from. Freed up
+/// by Explorer nothing tells the client, so what is read has to be found by the
+/// file: the source may be gone from the server, or a new file may be there.
+#[tokio::test]
+async fn a_file_that_replaced_another_opens_as_itself() {
+    for new_source in [false, true] {
+        let w = World::new().await;
+        // As after the replacement was uploaded: the row has the file's
+        // identity, the placeholder the path it had before.
+        w.hydrated("/b.bin");
+        w.fs.placeholder(&w.abs("/b.bin"), "/a.bin", false);
+        // One already online-only, as an earlier version left it.
+        w.online("/c.bin");
+        w.fs.placeholder(&w.abs("/c.bin"), "/a.bin", true);
+        if new_source {
+            w.hydrated("/a.bin");
+        }
+        for rel in ["/b.bin", "/c.bin"] {
+            assert_eq!(w.hydrate("/a.bin", rel), Some((rel.into(), Some(3))), "new source {new_source}");
+        }
+    }
+}
+
+/// Real folders hold placeholders storing a name no row has.
+#[tokio::test]
+async fn a_stored_path_without_a_row_leads_to_the_row_of_the_file() {
+    let w = World::new().await;
+    w.file_with("/known.bin", "content known", true, true);
+    w.file_with("/legacy.bin", "content legacy", true, false);
+    for rel in ["/known.bin", "/legacy.bin"] {
+        w.fs.placeholder(&w.abs(rel), "/x.save-1234.part", true);
+        assert_eq!(w.hydrate("/x.save-1234.part", rel), Some((rel.into(), Some(3))));
+    }
+    // A file without identity storing the path of another file's row: that
+    // row may be where it came from, or the stored path may be old.
+    w.hydrated("/other.bin");
+    assert_eq!(w.hydrate("/other.bin", "/legacy.bin"), None);
+}
+
+#[tokio::test]
+async fn an_uploaded_or_freed_up_file_stores_its_rows_path() {
+    let w = World::new().await;
+    w.hydrated("/a.bin");
+    w.hydrated("/b.bin");
+    w.mv("/a.bin", "/b.bin");
+    w.gone("/a.bin");
+    w.came("/b.bin");
+    w.cycle().await;
+    assert_eq!(w.fs.placeholder_path(&w.abs("/b.bin")).as_deref(), Some("/b.bin"));
+
+    // One an older version left, freed up from the context menu.
+    w.hydrated("/d/c.bin");
+    w.fs.placeholder(&w.abs("/d/c.bin"), "/old.bin", false);
+    moves::repoint_synced(&w.db, &*w.fs, &w.abs("/d"));
+    assert_eq!(w.fs.placeholder_path(&w.abs("/d/c.bin")).as_deref(), Some("/d/c.bin"));
+}
+
+#[tokio::test]
+async fn a_walk_reads_the_identity_of_an_unchanged_file_once() {
+    use std::sync::atomic::Ordering;
+    let w = World::new().await;
+    w.hydrated("/local.bin");
+    w.online("/online.bin");
+    w.fs.identity_reads.store(0, Ordering::Relaxed);
+    w.walk();
+    assert_eq!(w.fs.identity_reads.load(Ordering::Relaxed), 2);
+    for rel in ["/local.bin", "/online.bin"] {
+        let row = w.db.get_file("root-1", rel).unwrap().unwrap();
+        assert_eq!(row.sync_status, SyncStatus::Synced, "{rel}");
+    }
+}
+
+/// Another file of the same size and time at the path of a row without an
+/// identity: the walk, which compares no more, must not take it for the row's.
+#[tokio::test]
+async fn a_row_taking_its_first_identity_checks_the_content_once() {
+    let w = World::new().await;
+    w.file_with("/a.bin", "content 1", false, false);
+    let time = w.abs("/a.bin").metadata().unwrap().modified().unwrap();
+    // Written beside it first: the two must not share an inode.
+    std::fs::write(w.abs("/a.new"), "content 2").unwrap();
+    std::fs::rename(w.abs("/a.new"), w.abs("/a.bin")).unwrap();
+    std::fs::File::options().write(true).open(w.abs("/a.bin")).unwrap().set_modified(time).unwrap();
+
+    w.walk();
+    let row = w.db.get_file("root-1", "/a.bin").unwrap().unwrap();
+    assert_eq!(row.sync_status, SyncStatus::Pending);
+
+    // Renamed before anything looked at it: the same, at the new path.
+    w.file_with("/b.bin", "content 3", false, false);
+    let time = w.abs("/b.bin").metadata().unwrap().modified().unwrap();
+    std::fs::write(w.abs("/b.bin"), "content 4").unwrap();
+    std::fs::File::options().write(true).open(w.abs("/b.bin")).unwrap().set_modified(time).unwrap();
+    w.mv("/b.bin", "/c.bin");
+    moves::apply_move(&w.db, &*w.fs, &w.root, "/b.bin", "/c.bin").unwrap();
+    // Moved again, the row still knows its content is not the server's.
+    w.mv("/c.bin", "/d.bin");
+    moves::apply_move(&w.db, &*w.fs, &w.root, "/c.bin", "/d.bin").unwrap();
+    let row = w.db.get_file("root-1", "/d.bin").unwrap().unwrap();
+    assert_eq!(row.sync_status, SyncStatus::Pending);
+}
+
+/// A late rename of a row without an identity onto the path where another row's
+/// online-only file stands by now: that file is not the row's.
+#[tokio::test]
+async fn a_row_without_identity_does_not_take_another_rows_online_only_file() {
+    let w = World::new().await;
+    w.file_with("/legacy.bin", "content legacy", false, false);
+    w.online("/online.bin");
+    let identity = w.fs.identity(&w.abs("/online.bin")).unwrap();
+    std::fs::remove_file(w.abs("/legacy.bin")).unwrap();
+    w.mv("/online.bin", "/new.bin");
+
+    moves::apply_move(&w.db, &*w.fs, &w.root, "/legacy.bin", "/new.bin").unwrap();
+
+    let row = w.db.get_file("root-1", "/new.bin").unwrap().unwrap();
+    assert_eq!((row.sync_status, row.file_identity), (SyncStatus::Disappeared, None));
+    let other = w.db.get_file("root-1", "/online.bin").unwrap().unwrap();
+    assert_eq!(other.file_identity, Some(identity));
+}
+
+/// A stored name no row has is no reason to leave a row without its identity,
+/// or with that of a file no longer there.
+#[tokio::test]
+async fn a_walk_records_the_identity_behind_a_temporary_stored_name() {
+    let w = World::new().await;
+    w.hydrated("/a.bin");
+    std::fs::copy(w.abs("/a.bin"), w.abs("/a.tmp-copy")).unwrap();
+    let time = w.abs("/a.bin").metadata().unwrap().modified().unwrap();
+    std::fs::rename(w.abs("/a.tmp-copy"), w.abs("/a.bin")).unwrap();
+    std::fs::File::options().write(true).open(w.abs("/a.bin")).unwrap().set_modified(time).unwrap();
+    w.fs.placeholder(&w.abs("/a.bin"), "/a.bin.save-1234.part", false);
+
+    w.walk();
+    w.walk();
+
+    let row = w.db.get_file("root-1", "/a.bin").unwrap().unwrap();
+    assert_eq!(row.file_identity, Some(w.fs.identity(&w.abs("/a.bin")).unwrap()));
+}
+
+#[tokio::test]
+async fn a_folder_takes_an_identity_unless_it_is_another_folders() {
+    let w = World::new().await;
+    for dir in ["/named", "/other", "/moved"] {
+        w.folder(dir, false);
+        w.db.set_server_file_id("root-1", dir, dir).unwrap();
+    }
+    // A stored name nothing has.
+    w.fs.placeholder(&w.abs("/named"), "/named.old", false);
+    // "/moved" now stands at "/other".
+    std::fs::remove_dir(w.abs("/other")).unwrap();
+    w.fs.placeholder(&w.abs("/moved"), "/moved", false);
+    w.mv("/moved", "/other");
+    w.walk();
+
+    let identity = |rel: &str| w.db.get_file("root-1", rel).unwrap().and_then(|r| r.file_identity);
+    assert_eq!(identity("/named"), Some(w.fs.identity(&w.abs("/named")).unwrap()));
+    assert_eq!(identity("/other"), None);
 }

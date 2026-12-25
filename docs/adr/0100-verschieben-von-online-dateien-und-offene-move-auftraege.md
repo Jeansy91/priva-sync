@@ -32,6 +32,18 @@ solange die Datei unter einem anderen Namen im selben Sync Root liegt.
 - **Ohne Identität entscheidet erst ein Voll-Walk.** Eine Zeile ohne Identität
   wird nur gelöscht, wenn ein Walk, der nach ihrem Verschwinden begann, sie
   nirgends gefunden hat.
+- **Ein Blob ohne Zeile sagt nichts.** Programme speichern unter einem
+  Hilfsnamen und benennen um. Trägt eine Zeile keine Identität, gilt die Datei
+  an ihrem Pfad nur dann als fremd, wenn die Identität oder der Blob auf eine
+  andere, dem Server bekannte Zeile zeigt, deren Datei nicht mehr an ihrem Pfad
+  liegt (auch dort, wohin ein offener Auftrag sie gebracht hat). Sonst wird die
+  Identität eingetragen. Ohne das pendelte eine solche Zeile endlos zwischen
+  „verschwunden“ und „ausstehend“.
+- **Die erste Identität wird am Inhalt geprüft.** Nimmt eine synchrone Zeile
+  ohne Identität die einer lokal vorhandenen Datei an, deren Blob nicht ihr Pfad
+  ist, wird die Datei einmal gehasht; weicht sie ab, ist die Zeile ausstehend.
+  Größe und mtime allein könnten zufällig passen. Die Online-Datei einer anderen
+  Zeile nimmt sie nie an.
 - **Die Zeile folgt sofort, der Server über ein Journal.** Umbenennen der Zeilen
   und Eintrag in `local_moves` passieren in einer Transaktion. Die Aufträge
   werden der Reihe nach ausgeführt und überstehen Neustart und Ausfall. Solange
@@ -55,8 +67,23 @@ solange die Datei unter einem anderen Namen im selben Sync Root liegt.
   Aufträge die Datei hingebracht haben, geprüft wird gegen die Zeile nach allen
   Aufträgen. Trägt inzwischen eine neue Datei den alten Namen, entscheidet die
   Datei-Id, sonst der Ort; bleibt es offen, scheitert das Lesen, statt fremden
-  Inhalt zu liefern. Den Ort liefert Windows nur mit
+  Inhalt zu liefern. Vor dem Blob zählt die gelesene Datei: Kennt genau eine
+  Zeile ihre Identität, wird deren Inhalt geholt und an deren Version gebunden.
+  Ein Blob ohne Zeile führt zur Zeile am Ort der Datei. Ein Vergleich mit
+  `server_hash` ist nicht möglich, weil Windows Ausschnitte anfordert. Den Ort
+  liefert Windows nur mit
   `CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH`, sonst ist `NormalizedPath` NULL.
+- **Der Blob wird nachgezogen.** Eine Datei, die eine andere ersetzt hat,
+  behält den Pfad, von dem sie kam. Er wird vor dem Upload und vor
+  „Speicherplatz freigeben“ aus dem Kontextmenü auf den Zeilenpfad gesetzt.
+  Gibt der Explorer selbst frei, erfährt der Client nichts (der
+  Dehydrate-Callback ist nicht registriert); dann trägt die Suche über die
+  Identität.
+- **Eine Seite älter als ein Move wird nicht angewendet.** Watcher und Walk
+  merken Moves auch während eines Pulls vor. Nach jeder geholten und jeder
+  angewendeten Seite prüft der Client, ob ein Auftrag offen ist, und hört dann
+  auf; der Cursor hält den Rest fest. Sonst läse die Umbenennungserkennung den
+  Vorsprung der Zeilen als Umbenennung auf dem Server und nähme den Move zurück.
 - **Nicht auf den Async-Threads.** Suchen, Hashen und Cloud-Files-Aufrufe laufen
   in `spawn_blocking`; der Hydrations-Callback braucht dieselbe Runtime.
 - **Letzte Prüfung vor jedem DELETE**: derselbe Entscheid noch einmal,
@@ -154,26 +181,26 @@ Umbenennungen laufen auch dort über das Journal.
 Ein Zufallstest (`sync/sim_tests.rs`, fester Seed) spielt Umbenennen, Tauschen,
 Ersetzen, Bearbeiten, Löschen und Anlegen gegen ein Servermodell, mit verlorenen,
 vertauschten und verspäteten Ereignissen und beliebig eingestreuten
-Sync-Schritten. Er verschränkt auf der Ebene ganzer Funktionen; ein gemeinsames
-Schloss zwischen Vormerken und Abgleich gibt es nicht.
+Sync-Schritten. Ein Teil der Zeilen hat keine Identität, ein Teil der
+Platzhalter nennt einen Hilfsnamen, und am Ende muss jede synchrone Datei auch
+nach dem Freigeben ihren eigenen Inhalt öffnen. Er verschränkt auf der Ebene
+ganzer Funktionen; ein gemeinsames Schloss zwischen Vormerken und Abgleich gibt
+es nicht. 30.000 Szenarien ohne Ordner-Umbenennung laufen durch. Ein Lauf über
+200.000 mit einem früheren Stand hatte 73 Fehlschläge; die 60 ausgegebenen
+laufen jetzt durch, die übrigen 13 sind nicht einzeln geprüft.
 
-Von 200.000 Szenarien ohne Ordner-Umbenennung scheitern 49. In keinem geht
-Inhalt verloren, sie enden aber nicht sauber:
+Bekannte Lücken:
 
-- Eine Online-Datei lässt sich nicht öffnen oder liefert den Inhalt einer
-  anderen (29 Fälle, Seeds 112330 und 86124).
-- Eine Datei endet lokal als „Name (2)“ (Seed 59438).
-- Ein Auftrag bleibt im Journal hängen (Seed 155333), oder ein Inhalt erreicht
-  den Server nicht (Seed 37871).
-
-Außerdem offen sind Ordner-Umbenennungen, die sich mit Dateioperationen mischen, bevor der
-Client sie verarbeitet (`SIM_FOLDERS=1`):
-
-- Ein Ordner ohne eigene Zeile, der verschwindet: Der Walk prüft die Zeilen
-  darunter nicht (Seed 1231).
-- Der Ordner-Move trifft auf ein inzwischen belegtes Ziel und endet als
-  „Name (2)“. Online-Dateien darin können dann den Inhalt einer anderen liefern
-  (Seed 1227), oder ein Move bleibt mit 409 im Journal hängen (Seed 1018).
+- **Online-Datei ohne Identität**, verschoben oder getauscht, bevor ein Walk
+  eine eingetragen hat: Nur der Blob benennt sie, und über ihre Serverkopie kann
+  eine andere Datei hochgeladen werden (12 von 2.000 Szenarien mit
+  `SIM_LEGACY_ONLINE=1`). Im Standardlauf sind solche Zeilen ausgenommen.
+- **Ordner-Umbenennungen**, die sich mit Dateioperationen mischen, bevor der
+  Client sie verarbeitet (`SIM_FOLDERS=1`, 27 von 2.000): verlorener Inhalt von
+  Online-Dateien, Platzhalter unter „Name (2)“, die nicht oder mit fremdem
+  Inhalt öffnen, offen bleibende Zeilen oder Aufträge.
+- **Freigeben durch den Explorer** meldet Windows ohne registrierten
+  Dehydrate-Callback nicht; das Öffnen hängt dann an der eingetragenen Identität.
 
 ## Referenzen
 

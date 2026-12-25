@@ -226,6 +226,19 @@ impl LocalDb {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
+    /// Rows whose identity ends in the file id `file_id`, the half the
+    /// hydration callback reports. A scan: only for a placeholder whose stored
+    /// path names a row of another identity.
+    pub fn list_rows_by_file_id(&self, root_id: &str, file_id: i64) -> Result<Vec<LocalFile>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {LOCAL_FILE_COLUMNS} FROM local_files
+             WHERE sync_root_id = ?1 AND substr(file_identity, 9, 8) = ?2"
+        ))?;
+        let rows = stmt.query_map(params![root_id, file_id.to_le_bytes()], LocalFile::from_row)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
     /// Rows whose file is missing from its path: moved or deleted.
     pub fn list_vacated(&self, root_id: &str) -> Result<Vec<LocalFile>> {
         let conn = self.conn.lock().unwrap();

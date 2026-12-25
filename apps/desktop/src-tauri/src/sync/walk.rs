@@ -612,10 +612,10 @@ fn note_unread(incomplete: &AtomicBool, e: &std::io::Error) {
 const IDENTITY_BATCH: usize = 500;
 
 impl WalkScope<'_> {
-    /// Note the identity of the entry behind the row `rel` — unless it is a
-    /// placeholder of some other path, whose identity belongs elsewhere.
+    /// Note the identity of the entry behind the row `rel` — unless it is the
+    /// entry of some other row, whose identity belongs there.
     fn record_identity(&self, rel: &str, path: &Path) {
-        if self.fs.placeholder_path(path).is_some_and(|blob| blob != rel) {
+        if moves::holds_another_rows_file(self.db, self.fs, self.root, path, rel).unwrap_or(true) {
             return;
         }
         if let Ok(identity) = self.fs.identity(path) {
@@ -845,6 +845,25 @@ fn reconcile_one_file_entry(
     // A second spelling of another file's name: that one stands for the row.
     if !is_row_file(base, local_path, &rel) {
         return Ok(false);
+    }
+
+    // Nearly every file: the row's own, unchanged or online-only. One row and
+    // one identity read settle it; the steps below would each read both again.
+    if let Some(known) = db.get_file(&root.id, &rel)? {
+        let unchanged = dehydrated || {
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH)
+                .duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+            known.sync_status == SyncStatus::Synced
+                && known.size == meta.len() as i64
+                && known.mtime == mtime
+        };
+        if unchanged
+            && !known.is_dir
+            && known.file_identity.is_some()
+            && fs.identity(local_path).ok() == known.file_identity
+        {
+            return Ok(!dehydrated);
+        }
     }
 
     // Another file may have taken the row's path without anyone seeing it.

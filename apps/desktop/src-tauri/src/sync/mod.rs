@@ -28,6 +28,8 @@ mod local_fs;
 mod moves;
 #[cfg(windows)]
 pub(crate) use moves::hydration_target;
+#[cfg(windows)]
+pub(crate) use moves::repoint_before_free_up;
 #[cfg(test)]
 mod moves_tests;
 #[cfg(test)]

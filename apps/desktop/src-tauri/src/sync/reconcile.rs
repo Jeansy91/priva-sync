@@ -156,6 +156,13 @@ impl SyncEngine {
                 })
                 .await?;
 
+            // The watcher and the walk keep noticing moves while a page is on
+            // its way; the rows are then ahead of it, and it would take the
+            // file back. The cursor stays, so the page comes again.
+            if !root.read_only && !another_page(&self.db, &root.id) {
+                return Ok(());
+            }
+
             // A page can hold only a directory-move event and no ordinary
             // file changes (ADR-0065: the move's own rows no longer bump
             // seq), so "caught up" must check both sources.
@@ -226,6 +233,11 @@ impl SyncEngine {
 
             if !should_continue {
                 break;
+            }
+            if !another_page(&self.db, &root.id) {
+                // Without the settlement below: a live entry on a page not yet
+                // read may be what keeps a staged path.
+                return Ok(());
             }
         }
 
@@ -891,6 +903,14 @@ impl SyncEngine {
     }
 }
 
+/// Whether the pull goes on to apply a page. Not once applying this one has
+/// found a local move the server has not heard of: the rows are ahead of the
+/// server by it, and rename detection would take the difference for a rename on
+/// the server, undoing the move locally. The cursor keeps the rest for later.
+pub(super) fn another_page(db: &crate::db::LocalDb, root_id: &str) -> bool {
+    !moves::has_remote_work(db, root_id)
+}
+
 /// Whether a live entry may be applied to the file at `path`. Not while
 /// [`moves::settle_occupant`] holds it, nor when looking at it found a move the
 /// server has not heard of: the entry describes the state before that move, and
@@ -1364,6 +1384,33 @@ mod tests {
         // Other content on the server is judged as before.
         let other = ServerFileEntry { content_hash: Some("00".into()), ..echo };
         assert!(!take_unchanged_content(&db, &NoLocate, "r1", &other, &file).unwrap());
+    }
+
+    #[test]
+    fn a_page_older_than_a_local_move_would_take_the_file_back() {
+        let (_tmp, db, _root) = rename_fixture();
+        db.upsert_synced_with_version("r1", "/a.bin", 1, 1, b"h", 1).unwrap();
+        db.set_server_file_id("r1", "/a.bin", "x").unwrap();
+        // The page was fetched now and says the file is at /a.bin; before it is
+        // applied the user moves the file.
+        let entry = ServerFileEntry {
+            id: "x".into(), path: "/a.bin".into(), ..entry(1)
+        };
+        db.record_move("r1", "/a.bin", "/zw.bin", false, true).unwrap();
+
+        let plan = detect_renames(&db.list_server_file_ids("r1").unwrap(), &[entry]);
+        assert_eq!(plan.renames, [("/zw.bin".to_string(), "/a.bin".to_string())]);
+        assert!(!another_page(&db, "r1"), "so the page is not applied");
+    }
+
+    #[test]
+    fn a_pull_stops_at_the_page_that_found_a_local_move() {
+        let (_tmp, db, _root) = rename_fixture();
+        db.upsert_synced_with_version("r1", "/a.bin", 1, 1, b"h", 0).unwrap();
+        assert!(another_page(&db, "r1"));
+
+        db.record_move("r1", "/a.bin", "/b.bin", false, true).unwrap();
+        assert!(!another_page(&db, "r1"));
     }
 
     #[test]

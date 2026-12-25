@@ -99,6 +99,8 @@ impl LocalFs for NoLocate {
 /// with a real placeholder across a rename.
 #[cfg(test)]
 pub(crate) struct FakeFs {
+    /// How often a file identity was read: what a walk costs.
+    pub identity_reads: std::sync::atomic::AtomicUsize,
     pub area:       PathBuf,
     pub dehydrated: std::sync::Mutex<std::collections::HashSet<Vec<u8>>>,
     pub blobs:      std::sync::Mutex<std::collections::HashMap<Vec<u8>, String>>,
@@ -117,6 +119,7 @@ impl FakeFs {
             blobs:      Default::default(),
             marked:     Default::default(),
             refuse:     Default::default(),
+            identity_reads: Default::default(),
         }
     }
     /// Make `path` a placeholder for `rel`, dehydrated or not.
@@ -134,6 +137,10 @@ impl LocalFs for FakeFs {
     fn can_locate(&self) -> bool {
         true
     }
+    fn identity(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.identity_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::identity::read(path)
+    }
     fn locate(&self, _root_dir: &Path, identity: &[u8]) -> Location {
         walkdir::WalkDir::new(&self.area)
             .into_iter()
@@ -142,10 +149,10 @@ impl LocalFs for FakeFs {
             .map_or(Location::Gone, |e| Location::At(e.path().to_path_buf()))
     }
     fn is_dehydrated(&self, path: &Path) -> bool {
-        self.identity(path).is_ok_and(|id| self.dehydrated.lock().unwrap().contains(&id))
+        crate::identity::read(path).is_ok_and(|id| self.dehydrated.lock().unwrap().contains(&id))
     }
     fn placeholder_path(&self, path: &Path) -> Option<String> {
-        let id = self.identity(path).ok()?;
+        let id = crate::identity::read(path).ok()?;
         self.blobs.lock().unwrap().get(&id).cloned()
     }
     fn retarget_placeholder(&self, path: &Path, rel: &str, mark_in_sync: bool) -> anyhow::Result<()> {

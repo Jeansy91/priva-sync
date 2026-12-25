@@ -183,18 +183,20 @@ pub(super) fn verdict(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row:
         {
             return Ok(Verdict::Hold);
         }
-        // A dehydrated file of another path now sits here; nothing to decide
-        // about this row yet.
+        // Another row's file now sits here; nothing to decide about this row
+        // yet. The same test as before an upload, or the two would take turns.
         if location == Location::Unverifiable
-            && fs.is_dehydrated(&abs)
-            && fs.placeholder_path(&abs).is_some_and(|blob| blob != row.path)
+            && row.file_identity.is_none()
+            && server_known(row)
+            && holds_another_rows_file(db, fs, root, &abs, &row.path)?
         {
             // A walk tells whether this row's file lives on under another name.
-            return Ok(if db.walk_confirmed(&root.id, &row.path)? {
-                Verdict::Hold
-            } else {
-                Verdict::NeedsWalk
-            });
+            if !db.walk_confirmed(&root.id, &row.path)? {
+                return Ok(Verdict::NeedsWalk);
+            }
+            if fs.is_dehydrated(&abs) {
+                return Ok(Verdict::Hold);
+            }
         }
         return Ok(Verdict::Present);
     }
@@ -291,13 +293,22 @@ pub(super) fn apply_move(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, f
     let abs = row_abs(db, root, to)?;
     // The event may be old news: something else can be at `to` by now. The row
     // keeps its own file then and is judged.
-    if !row.is_dir && lives_elsewhere(fs, root, &row, &abs) {
+    // Without an identity the row cannot tell, but another row's online-only
+    // file is certainly not its own.
+    let anothers = row.file_identity.is_none()
+        && fs.is_dehydrated(&abs)
+        && is_other_rows_file(db, fs, &root.id, &abs, to);
+    if !row.is_dir && (anothers || lives_elsewhere(fs, root, &row, &abs)) {
         if row.sync_status != SyncStatus::Conflict {
             db.mark_disappeared(&root.id, to)?;
         }
         return Ok(true);
     }
+    let mut another = false;
     if let Ok(identity) = fs.identity(&abs) {
+        if !row.is_dir && row.file_identity.is_none() {
+            another = check_content(db, fs, root, &row, &abs, to)?;
+        }
         db.set_file_identity(&root.id, to, &identity)?;
     }
     if row.sync_status == SyncStatus::Conflict {
@@ -310,7 +321,7 @@ pub(super) fn apply_move(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, f
     } else {
         // Anything the server does not have exactly is checked again by the
         // upload pass, which sends nothing when the hash already matches.
-        if untouched(&row, &abs) && row.server_hash.as_deref() == Some(row.content_hash.as_slice()) {
+        if !another && untouched(&row, &abs) && row.server_hash.as_deref() == Some(row.content_hash.as_slice()) {
             SyncStatus::Synced
         } else {
             SyncStatus::Pending
@@ -451,6 +462,27 @@ pub(super) fn claim(
     Ok(())
 }
 
+/// A row without an identity is about to take one from the file at `path`,
+/// which need not be the file it was written for. Size and mtime, all a walk
+/// compares, can agree by chance, and the identity would vouch for the file
+/// from then on: look at the content once.
+fn check_content(
+    db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFile, path: &Path, rel: &str,
+) -> Result<bool> {
+    let differs = row.sync_status == SyncStatus::Synced
+        && server_known(row)
+        && !fs.is_dehydrated(path)
+        && row.server_hash.as_deref()
+            .is_some_and(|sent| super::hash_file(path).is_ok_and(|hash| hash != sent));
+    if differs {
+        // Also without the hash of the bytes that are not there: a later move
+        // would take the row for untouched again.
+        db.set_staged_metadata(&root.id, rel, row.size, row.mtime)?;
+        db.set_status(&root.id, rel, SyncStatus::Pending)?;
+    }
+    Ok(differs)
+}
+
 /// Whether the file at `path` may be written over the row at `rel` — asked
 /// before it is staged, and again before it is uploaded.
 ///
@@ -471,13 +503,23 @@ pub(super) fn settle_occupant(
     }
     let Ok(current) = fs.identity(path) else { return Ok(true) };
     let may = match row.file_identity.as_deref() {
-        // Without an identity only the placeholder can tell it is another file.
+        // Without an identity only the placeholder can tell it is another
+        // file, and only by naming a row that has lost its own.
         None => {
-            let other = fs.placeholder_path(path).is_some_and(|blob| blob != rel);
+            let other = holds_another_rows_file(db, fs, root, path, rel)?;
             if other {
                 claim(db, fs, root, path, rel)?;
             }
-            !other
+            // Local bytes may go over the row once a walk has looked for its
+            // old file and found it nowhere.
+            let may = !other || (db.walk_confirmed(&root.id, rel)? && !fs.is_dehydrated(path));
+            if may {
+                if fs.placeholder_path(path).as_deref() != Some(rel) {
+                    check_content(db, fs, root, &row, path, rel)?;
+                }
+                db.set_file_identity(&root.id, rel, &current)?;
+            }
+            may
         }
         Some(own) if own == current => true,
         Some(own) => {
@@ -503,6 +545,11 @@ pub(super) fn settle_occupant(
             }
         }
     };
+    // Held or not, the file here may name the row it came from. A walk must
+    // not end without that, or it would confirm that row's file as gone.
+    if !may && fs.is_dehydrated(path) {
+        claim(db, fs, root, path, rel)?;
+    }
     if !may
         && !matches!(row.sync_status, SyncStatus::Disappeared | SyncStatus::PendingDelete)
         && db.get_file(&root.id, rel)?.is_some()
@@ -510,6 +557,95 @@ pub(super) fn settle_occupant(
         db.mark_disappeared(&root.id, rel)?;
     }
     Ok(may)
+}
+
+/// Whether the entry at `path` is that of another row the server has, gone from
+/// that row's own path: by identity, else by the path its placeholder stores.
+/// A stored path without such a row says
+/// nothing: programs save under a temporary name and rename, and the file is
+/// the one of the row it stands at.
+pub(super) fn holds_another_rows_file(
+    db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, path: &Path, rel: &str,
+) -> Result<bool> {
+    let identity = fs.identity(path).ok();
+    let is_dir = path.is_dir();
+    if let Some(id) = &identity {
+        for other in db.list_rows_by_identity(&root.id, id)? {
+            if other.path != rel
+                && other.is_dir == is_dir
+                && server_known(&other)
+                && fs.identity(&row_abs(db, root, &other.path)?).ok() != identity
+            {
+                return Ok(true);
+            }
+        }
+    }
+    let Some(blob) = fs.placeholder_path(path).filter(|b| b != rel) else { return Ok(false) };
+    let now = follow(&db.list_moves(&root.id)?, &blob);
+    // This row's own name from before a move.
+    if now == rel {
+        return Ok(false);
+    }
+    // The stored name itself, or where a journaled move has taken its row.
+    for name in [blob.clone(), blob.nfc().collect(), now] {
+        let other = db.get_file(&root.id, &name)?;
+        let Some(other) = other.filter(|r| r.path != rel && r.is_dir == is_dir && server_known(r)) else {
+            continue;
+        };
+        if other.file_identity.is_some() && other.file_identity != identity {
+            continue;
+        }
+        let old = row_abs(db, root, &other.path)?;
+        if !old.try_exists()? || fs.placeholder_path(&old).as_ref() != Some(&blob) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Make the placeholder at `path` store `rel`, the path of the row the file
+/// is. A file that replaced another still stores the path it came from, which
+/// by the time it is made online-only may name nothing or another file. Left
+/// alone while moves are journaled: the stored path is followed through them.
+pub(super) fn repoint(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, path: &Path, rel: &str) {
+    if fs.placeholder_path(path).is_none_or(|blob| blob == rel)
+        || !db.list_moves(&root.id).is_ok_and(|ops| ops.is_empty())
+    {
+        return;
+    }
+    if let Err(e) = fs.retarget_placeholder(path, rel, false) {
+        warn_once(path, || warn!("cannot update the placeholder identity of '{rel}': {e:#}"));
+    }
+}
+
+/// Before "free up space" at `path`: every file there that is in sync stores
+/// its row's path, also one an earlier version left with another. Windows
+/// gives no notice when Explorer frees up by itself; there
+/// [`hydration_target`] has to find the row by the file's identity.
+#[cfg(windows)]
+pub(crate) fn repoint_before_free_up(db: &LocalDb, path: &Path) {
+    repoint_synced(db, &super::local_fs::SystemFs, path)
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn repoint_synced(db: &LocalDb, fs: &dyn LocalFs, path: &Path) {
+    let roots = db.list_sync_roots().unwrap_or_default();
+    let Some(root) = roots.iter().find(|r| path.starts_with(&r.local_path)) else { return };
+    let base = Path::new(&root.local_path);
+    for entry in walkdir::WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = row_key(db, &root.id, base, entry.path()) else { continue };
+        let Ok(Some(row)) = db.get_file(&root.id, &rel) else { continue };
+        if row.sync_status == SyncStatus::Synced
+            && server_known(&row)
+            && row.file_identity.is_some()
+            && row.file_identity == fs.identity(entry.path()).ok()
+        {
+            repoint(db, fs, root, entry.path(), &row.path);
+        }
+    }
 }
 
 /// Whether the file of `row` is known to be somewhere else than `path`.
@@ -655,7 +791,12 @@ pub(super) fn prepare_upload_batch(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRo
             return Ok(false);
         }
         // Moving rows around may have taken this one away.
-        Ok(db.get_file(&root.id, &row.path)?.is_some_and(|now| now.server_version == row.server_version))
+        let kept = db.get_file(&root.id, &row.path)?.is_some_and(|now| now.server_version == row.server_version);
+        // What is uploaded from here is this row's file from now on.
+        if kept && !fs.is_dehydrated(&abs) {
+            repoint(db, fs, root, &abs, &row.path);
+        }
+        Ok(kept)
     };
     batch.retain(|row| {
         check(row).unwrap_or_else(|e| {
@@ -851,11 +992,24 @@ fn below(root: &str, on_disk: &str) -> Option<String> {
     (!rest.is_empty()).then(|| format!("/{}", rest.join("/")))
 }
 
+/// `path` before the moves in `ops` happened.
+fn unfollow(ops: &[MoveOp], path: &str) -> String {
+    let mut current = path.to_string();
+    for op in ops.iter().rev().filter(|o| !o.is_delete) {
+        if under(&current, &op.to_path) {
+            current = format!("{}{}", op.from_path, &current[op.to_path.len()..]);
+        }
+    }
+    current
+}
+
 /// What to download when Windows asks for the content of a placeholder whose
 /// stored path is `blob`, and the version to pin it to. `None` when two files
 /// could be meant; failing then beats delivering the other one's content.
 /// `blob` and `on_disk` may each be empty when Windows reported none.
 ///
+/// The file being read (`file_id`) decides before the stored path, which may be
+/// stale or have been written for another file: its row's content, or nothing.
 /// The server has the file where the finished journal entries put it, the row
 /// stands where all entries put it. A new file may carry the old name by now,
 /// with a row of its own: the row whose identity matches the file being read
@@ -886,14 +1040,55 @@ pub(crate) fn hydration_target(
         blob
     };
     let (now, on_server) = (follow(&ops, blob), follow(&finished, blob));
-    let unmoved = || Some((blob.to_string(), pinned(blob)));
-    let Some(root) = root.filter(|_| now != blob || on_server != blob) else { return unmoved() };
-
     // NTFS: the low half of the 128-bit id is the id the callback reports.
     let is_read = |r: &LocalFile| {
         r.file_identity.as_deref().and_then(|id| id.get(8..16)) == Some(&file_id.to_le_bytes())
     };
-    let is_at = |rel: &str| comparable(on_disk) == comparable(&format!("{}{rel}", root.local_path));
+    let is_at = |rel: &str| root.as_ref()
+        .is_some_and(|root| comparable(on_disk) == comparable(&format!("{}{rel}", root.local_path)));
+    let named = row(&now);
+    let settled = named.as_ref().is_some_and(is_read)
+        && (on_disk.is_empty() || is_at(blob) || is_at(&now));
+    if let Some(root) = root.as_ref().filter(|_| file_id != 0 && !settled) {
+        let owed: Vec<MoveOp> = ops.iter().filter(|o| !o.remote_done).cloned().collect();
+        let of_row = |r: &LocalFile| {
+            Some((unfollow(&owed, &r.path), crate::cloud_files::pinnable_version(r.server_version)))
+        };
+        let mut own = db.list_rows_by_file_id(&root.id, file_id).ok()?;
+        own.retain(|r| !r.is_dir && server_known(r));
+        // A replaced or moved file may be on two rows for a moment.
+        if own.len() > 1 && own.iter().any(|r| is_at(&r.path)) {
+            own.retain(|r| is_at(&r.path));
+        }
+        if own.len() > 1 {
+            own.retain(|r| !matches!(r.sync_status, SyncStatus::Disappeared | SyncStatus::PendingDelete));
+        }
+        match own.as_slice() {
+            [own] => return of_row(own),
+            // No row knows the file being read.
+            [] if !on_disk.is_empty() && !is_at(blob) && !is_at(&now) => {
+                let here = below(&root.local_path, on_disk)
+                    .and_then(|rel| db.get_file(&root.id, &rel).ok().flatten())
+                    .filter(|r| !r.is_dir && server_known(r));
+                match (&named, here) {
+                    // The stored path names another file's row.
+                    (Some(named), _) if named.file_identity.is_some() => return None,
+                    // Two files without an identity: either could be meant.
+                    (Some(_), Some(here)) if here.file_identity.is_none() => return None,
+                    // The stored path names nothing: the row where the file stands.
+                    (None, Some(here)) if now == blob => {
+                        return if here.file_identity.is_none() { of_row(&here) } else { None };
+                    }
+                    _ => {}
+                }
+            }
+            [] => {}
+            _ => return None,
+        }
+    }
+    let unmoved = || Some((blob.to_string(), pinned(blob)));
+    if root.is_none() || (now == blob && on_server == blob) { return unmoved() }
+
     let moved = || Some((on_server.clone(), pinned(&now)));
 
     if row(&now).as_ref().is_some_and(is_read) {
@@ -982,6 +1177,16 @@ pub(super) fn retarget_finished(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootE
         for row in rows {
             let abs = row_abs(db, root, &row.path)?;
             if !abs.try_exists()? {
+                continue;
+            }
+            // Another row's file has taken the path meanwhile: written onto
+            // it, this row's path would make it open as this row's content.
+            // The entry stays until the rows have caught up.
+            if !row.is_dir
+                && is_other_file(fs, &row, &abs)
+                && is_other_rows_file(db, fs, &root.id, &abs, &row.path)
+            {
+                complete = false;
                 continue;
             }
             let in_sync = may_mark_in_sync(fs, &row, &abs);

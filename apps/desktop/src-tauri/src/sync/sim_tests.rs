@@ -22,7 +22,7 @@ use super::ignore::IgnoreMatcher;
 use super::local_fs::{FakeFs, LocalFs};
 use super::moves;
 use super::predicates::{detect_renames, merge_prefix_moves, should_persist_upload_result};
-use super::reconcile::{apply_tombstone, may_apply_over, mirror_server_rename, settled_by_rename, take_unchanged_content};
+use super::reconcile::{another_page, apply_tombstone, may_apply_over, mirror_server_rename, settled_by_rename, take_unchanged_content};
 use super::reconcile_incoming_delete::{settle_incoming_deletes, Taken};
 use super::resolve_disappeared::resolve_disappeared_for_root;
 use super::transfer_decide::upload_is_settled;
@@ -393,10 +393,26 @@ impl Case {
         let hash = blake3::hash(content);
         self.db.upsert_synced_with_version("root-1", rel, content.len() as i64, mtime, hash.as_bytes(), 3).unwrap();
         self.db.set_server_file_id("root-1", rel, &id).unwrap();
-        self.db.set_file_identity("root-1", rel, &self.fs.identity(&path).unwrap()).unwrap();
         let online = self.rng.chance(50);
-        self.fs.placeholder(&path, rel, online);
+        // What older versions and programs leave behind: a row without an
+        // identity, a placeholder storing a temporary name. Both at once only
+        // with local bytes, or nothing could tell the file again.
+        //
+        // An online-only file without identity is a known gap, left out here:
+        // moved or swapped before a walk has recorded one, only its stored
+        // path tells it, and another file can end up uploaded over its server
+        // copy. SIM_LEGACY_ONLINE=1 includes it (ADR-0100).
+        let legacy = self.rng.chance(15) && (!online || std::env::var_os("SIM_LEGACY_ONLINE").is_some());
+        let stale = self.rng.chance(15) && (!legacy || !online);
+        if !legacy {
+            self.db.set_file_identity("root-1", rel, &self.fs.identity(&path).unwrap()).unwrap();
+        }
+        let blob = if stale { format!("{rel}.save-1234.part") } else { rel.to_string() };
+        self.fs.placeholder(&path, &blob, online);
         self.intended.insert(rel.to_string(), content.to_vec());
+        if legacy || stale {
+            self.log.push(format!("  (legacy row {legacy}, stored temporary name {stale})"));
+        }
         self.log.push(format!("has {rel} {} {}", String::from_utf8_lossy(content), if online { "online" } else { "local" }));
     }
 
@@ -643,8 +659,12 @@ impl Case {
                     if should_persist_upload_result(&self.db, "root-1", &file.path) {
                         self.db.set_synced_with_version("root-1", &file.path, &hash, version).unwrap();
                         let identity = self.fs.identity(&path).unwrap();
-                        let online = self.fs.is_dehydrated(&path);
-                        self.fs.placeholder(&path, &file.path, online);
+                        // A placeholder keeps the path it stores; only a plain
+                        // file becomes one with this path.
+                        if self.fs.placeholder_path(&path).is_none() {
+                            let online = self.fs.is_dehydrated(&path);
+                            self.fs.placeholder(&path, &file.path, online);
+                        }
                         self.db.set_file_identity("root-1", &file.path, &identity).unwrap();
                     }
                 }
@@ -705,6 +725,18 @@ impl Case {
                 } else {
                     self.db.set_server_file_id("root-1", &entry.path, &entry.id).unwrap();
                 }
+            }
+            // As `process_downloads_paged` does it: the last page is settled,
+            // one that found a local move with more to come is not.
+            let more = {
+                let s = self.server.lock().unwrap();
+                s.rows.iter().map(|r| r.seq).chain(s.events.iter().map(|e| e.2)).any(|seq| seq > self.cursor)
+            };
+            if !more {
+                break;
+            }
+            if !another_page(&self.db, "root-1") {
+                return;
             }
         }
         settle_incoming_deletes(&self.db, &self.api, &self.removes, &self.root).await.unwrap();
@@ -828,6 +860,21 @@ impl Case {
         for (rel, content) in &self.intended {
             if self.fs.is_dehydrated(&self.abs(rel)) && self.resolve_online(rel)? != *content {
                 return Err(format!("online-only {rel} would open with another file's content"));
+            }
+        }
+        // Freed up now, by Explorer and without a word to the client, every
+        // file in sync still has to open as itself.
+        for (rel, content) in &self.intended {
+            let synced = self.db.get_file("root-1", rel).unwrap().is_some_and(|r| r.sync_status == SyncStatus::Synced);
+            let identity = self.fs.identity(&self.abs(rel)).unwrap();
+            if synced && self.fs.placeholder_path(&self.abs(rel)).is_some()
+                && self.fs.dehydrated.lock().unwrap().insert(identity.clone())
+            {
+                let opened = self.resolve_online(rel);
+                self.fs.dehydrated.lock().unwrap().remove(&identity);
+                if opened? != *content {
+                    return Err(format!("{rel} freed up would open with another file's content"));
+                }
             }
         }
         let (rows, _, moves) = self.state();
