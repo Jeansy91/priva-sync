@@ -216,7 +216,7 @@ func (r *FileRepository) MoveFileWithVersionCheck(
 // without the move applied, or the move applied without its move_events
 // signal.
 //
-// ErrConflict is returned when toPath already holds a live entry; ErrNotFound
+// ErrConflict is returned when toPath is in use (claimDirTarget); ErrNotFound
 // when neither the directory row nor any descendant exists.
 func (r *FileRepository) MoveDirectory(ctx context.Context, syncRootID uuid.UUID, fromPath, toPath string, actor uuid.UUID) (*model.File, error) {
 	var out *model.File
@@ -231,13 +231,50 @@ func (r *FileRepository) MoveDirectory(ctx context.Context, syncRootID uuid.UUID
 	return out, nil
 }
 
+// claimDirTarget frees toPath for a folder rename. An empty directory row that
+// nothing hangs on, such as one left behind when the last file moved out, is
+// absorbed: it is dropped and the moved folder takes its place. No tombstone:
+// the path stays a folder, and the move event is all the feed has to say.
+// Anything else there -- a file, a live row below, a share -- is ErrConflict.
+func claimDirTarget(ctx context.Context, tx pgx.Tx, syncRootID uuid.UUID, toPath string) error {
+	_, lo, hi := subtreeRange(toPath)
+	var below, shared bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM files
+		              WHERE sync_root_id = $1 AND is_deleted = FALSE AND path ~>=~ $3 AND path ~<~ $4),
+		       EXISTS(SELECT 1 FROM shares s WHERE `+atOrBelowSQL+`)`,
+		syncRootID, toPath, lo, hi,
+	).Scan(&below, &shared); err != nil {
+		return fmt.Errorf("checking the destination: %w", err)
+	}
+	if below {
+		return ErrConflict
+	}
+	var id uuid.UUID
+	var isDir bool
+	err := tx.QueryRow(ctx, `
+		SELECT id, is_dir FROM files
+		WHERE sync_root_id = $1 AND path = $2 AND is_deleted = FALSE
+		FOR UPDATE`, syncRootID, toPath).Scan(&id, &isDir)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading the destination: %w", err)
+	}
+	if !isDir || shared {
+		return ErrConflict
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM files WHERE id = $1`, id); err != nil {
+		return fmt.Errorf("absorbing the empty destination: %w", err)
+	}
+	return nil
+}
+
 // MoveDirectoryTx is MoveDirectory inside the caller's transaction.
 func (r *FileRepository) MoveDirectoryTx(ctx context.Context, tx pgx.Tx, syncRootID uuid.UUID, fromPath, toPath string, actor uuid.UUID) (*model.File, error) {
-	// Destination must be free — a live row at toPath (file or dir) blocks.
-	if occupied, err := liveRowExists(ctx, tx, syncRootID, toPath); err != nil {
+	if err := claimDirTarget(ctx, tx, syncRootID, toPath); err != nil {
 		return nil, err
-	} else if occupied {
-		return nil, ErrConflict
 	}
 
 	if err := ensureAncestors(ctx, tx, syncRootID, toPath); err != nil {

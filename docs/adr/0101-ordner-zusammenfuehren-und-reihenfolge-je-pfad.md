@@ -39,6 +39,9 @@ Einträge an wartenden vorbei und konnten deren Bytes überschreiben.
 - **Ordner löschen.** Nach den Verschiebungen in den Papierkorb räumt
   `storage_prune` die leeren Verzeichnisse ab: nie rekursiv, nie eine Datei,
   nie ein Verzeichnis mit lebender Zeile.
+- **Belegtes Ziel in der Datenbank.** Eine leere Ordnerzeile am Ziel, an der
+  keine Freigabe hängt, geht im verschobenen Ordner auf. Alles andere am Ziel,
+  auch Dateien ohne eigene Ordnerzeile, ist ein Konflikt (409).
 
 ## Verworfen
 

@@ -796,6 +796,9 @@ func TestCoordinator_MoveFile_Directory_DestinationOccupied_409(t *testing.T) {
 	if _, err := r.files.CreateDirectory(ctx, u.ID, root.ID, "/dst", time.Now()); err != nil {
 		t.Fatalf("seed /dst: %v", err)
 	}
+	if _, err := r.files.CreateDirectory(ctx, u.ID, root.ID, "/dst/sub", time.Now()); err != nil {
+		t.Fatalf("seed /dst/sub: %v", err)
+	}
 
 	res, err := r.coord.MoveFile(ctx, syncpkg.MoveCmd{
 		UserID: u.ID, SyncRootID: root.ID, From: "/src", To: "/dst",
@@ -805,6 +808,32 @@ func TestCoordinator_MoveFile_Directory_DestinationOccupied_409(t *testing.T) {
 	}
 	if res.Conflict != syncpkg.ConflictVersionMismatch {
 		t.Fatalf("expected ConflictVersionMismatch on occupied dest, got %v", res.Conflict)
+	}
+	if res.File == nil || res.File.Path != "/src" {
+		t.Fatalf("conflict must report the source, got %+v", res.File)
+	}
+}
+
+func TestCoordinator_MoveFile_Directory_EmptyDestinationIsAbsorbed(t *testing.T) {
+	r := newRig(t)
+	u := r.makeUser(t)
+	root := r.makeRoot(t, u.ID)
+	ctx := context.Background()
+
+	for _, p := range []string{"/src", "/dst"} {
+		if _, err := r.files.CreateDirectory(ctx, u.ID, root.ID, p, time.Now()); err != nil {
+			t.Fatalf("seed %s: %v", p, err)
+		}
+	}
+
+	res, err := r.coord.MoveFile(ctx, syncpkg.MoveCmd{
+		UserID: u.ID, SyncRootID: root.ID, From: "/src", To: "/dst",
+	})
+	if err != nil || res.Conflict != syncpkg.ConflictNone {
+		t.Fatalf("MoveFile (dir): conflict=%v err=%v", res.Conflict, err)
+	}
+	if res.File == nil || res.File.Path != "/dst" || !res.File.IsDir {
+		t.Fatalf("moved folder = %+v, want the directory at /dst", res.File)
 	}
 }
 

@@ -76,6 +76,10 @@ func (h *FileHandler) RestoreTrash(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, ErrTrashedNotFound, "trashed file not found")
 		return
 	}
+	if errors.Is(err, repository.ErrConflict) {
+		writeError(w, http.StatusConflict, ErrDestinationOccupied, "destination path already exists")
+		return
+	}
 	if err != nil {
 		slog.Error("restore: coordinator failed", "file_id", fileID, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")

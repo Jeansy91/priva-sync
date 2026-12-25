@@ -73,7 +73,8 @@ func (c *Impl) MoveFile(ctx context.Context, cmd MoveCmd) (MoveResult, error) {
 			return MoveResult{}, cerr
 		}
 		if hasChildren {
-			return c.moveDirectory(ctx, cmd, root.ID)
+			// No row of its own to report: the folder is its path.
+			return c.moveDirectory(ctx, cmd, root.ID, &model.File{SyncRootID: cmd.SyncRootID, Path: cmd.From, IsDir: true})
 		}
 		return MoveResult{}, err
 	}
@@ -86,7 +87,7 @@ func (c *Impl) MoveFile(ctx context.Context, cmd MoveCmd) (MoveResult, error) {
 	// os.Rename. Folder-move-move conflict-copies are not worth the complexity
 	// (rare), so a busy destination just 409s — see moveDirectory.
 	if src.IsDir {
-		return c.moveDirectory(ctx, cmd, root.ID)
+		return c.moveDirectory(ctx, cmd, root.ID, src)
 	}
 
 	if cmd.IfMatch != nil && src.ServerVersion != *cmd.IfMatch {
@@ -152,13 +153,11 @@ func (c *Impl) MoveFile(ctx context.Context, cmd MoveCmd) (MoveResult, error) {
 // storage rename (os.Rename moves the whole subtree), and announces the move
 // once via FileMoved. Clients reload the listing on that event; the desktop
 // picks up the rewritten descendants through GetChanges (each row's
-// updated_at bumped). A live entry already at cmd.To yields a 409 — no
-// conflict-copy is materialised for directories.
-func (c *Impl) moveDirectory(ctx context.Context, cmd MoveCmd, rootID uuid.UUID) (MoveResult, error) {
-	if dst, derr := c.files.FindByPath(ctx, cmd.SyncRootID, cmd.To); derr == nil && !dst.IsDeleted {
-		return MoveResult{Conflict: ConflictVersionMismatch}, nil
-	}
-
+// updated_at bumped). A destination in use yields a 409 — no conflict-copy is
+// materialised for directories; an empty folder there is absorbed
+// (repository.MoveDirectory). As for files, a conflict answers with the source,
+// the current server state: adapters render result.File.
+func (c *Impl) moveDirectory(ctx context.Context, cmd MoveCmd, rootID uuid.UUID, src *model.File) (MoveResult, error) {
 	actor := resolveActor(cmd.ActorUserID, cmd.UserID)
 	var moved *model.File
 	err := c.withRootTx(ctx, cmd.SyncRootID, func(tx pgx.Tx, batch *outbox.Batch) error {
@@ -187,8 +186,7 @@ func (c *Impl) moveDirectory(ctx context.Context, cmd MoveCmd, rootID uuid.UUID)
 		})
 	})
 	if errors.Is(err, repository.ErrConflict) {
-		// Race: another client occupied cmd.To between pre-flight and UPDATE.
-		return MoveResult{Conflict: ConflictVersionMismatch}, nil
+		return MoveResult{File: src, Conflict: ConflictVersionMismatch}, nil
 	}
 	if err != nil {
 		return MoveResult{}, err
