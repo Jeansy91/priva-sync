@@ -150,6 +150,8 @@ pub(super) enum RenameStep {
 pub(super) fn record_rename(
     db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, from: &Path, to: &Path,
 ) -> Result<RenameStep> {
+    // What is checked here still holds when the move is recorded.
+    let _gate = db.gate();
     let base = Path::new(&root.local_path);
     // A rename that only changed the normalisation: the row and the server
     // path stay as they are.

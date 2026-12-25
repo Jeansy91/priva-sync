@@ -409,7 +409,7 @@ async fn a_local_move_onto_a_staged_path_is_not_flushed_away() {
 
     // /new.txt replaces the file whose delete is staged.
     std::fs::rename(w.abs("/new.txt"), w.abs("/old.txt")).unwrap();
-    w.db.record_replaced("r1", "/old.txt", 3, true).unwrap();
+    w.db.record_replaced("r1", "/old.txt", 3, true, || Ok(true)).unwrap();
     w.db.record_move("r1", "/new.txt", "/old.txt", false, true).unwrap();
     assert!(w.db.list_pending_incoming_deletes("r1").unwrap().is_empty());
 

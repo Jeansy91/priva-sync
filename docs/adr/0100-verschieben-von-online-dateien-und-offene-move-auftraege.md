@@ -93,12 +93,27 @@ solange die Datei unter einem anderen Namen im selben Sync Root liegt.
   angewendeten Seite prüft der Client, ob ein Auftrag offen ist, und hört dann
   auf; der Cursor hält den Rest fest. Sonst läse die Umbenennungserkennung den
   Vorsprung der Zeilen als Umbenennung auf dem Server und nähme den Move zurück.
-- **Jeder Eintrag prüft noch einmal, unter einer Sperre.** Auch innerhalb einer
+- **Lesen, Prüfen und Eintragen unter einer Sperre** (`LocalDb::gate`,
+  DB-weit, im selben Thread erneut nehmbar). Watcher, Walk, Resolve,
+  Upload-Vorbereitung und Pull laufen in eigenen Tasks; wer mit einer alten Kopie
+  einer Zeile entschied, löschte nach einem fertigen Tausch die eben verschobene
+  Datei am Server. Blockiert wird auch, während unter der Sperre eine Datei
+  gehasht wird (einmal ihr Inhalt, nur bei Zweifel am Ziel eines Moves), ein
+  Ordner zusammengeführt oder Platzhalter umgestellt werden.
+- **Ein Move muss noch stimmen.** Am Ziel liegt die Datei der bewegten Zeile,
+  oder ihre Identität ist im Ordner nirgends mehr zu finden; geprüft wird an der
+  frisch gelesenen Zeile, unmittelbar vor dem Eintragen. Weicht die Zeile des
+  Aufrufers in Identität oder Version ab, geschieht nichts, und meinen zwei
+  Zeilen dieselbe Datei, wird nie gelöscht. Ausgenommen, weil nichts zu
+  vergleichen ist: Zeilen ohne Identität, Ordner und die eigenen
+  Umbenennungen des Journals (Parken beim Tausch, Ausweichname „(2)“,
+  zurückgenommener Move).
+- **Jeder Eintrag prüft noch einmal, unter derselben Sperre.** Auch innerhalb einer
   Seite kann ein Move dazukommen. Vor jedem Eintrag und jeder Umbenennung bricht
   der Client ab, wenn inzwischen ein Auftrag offen ist, und lässt den Cursor
   stehen. Das Schreiben selbst (Platzhalter, veröffentlichter Download,
   Konfliktkopie, Ordner, Umbenennung, Löschung) prüft noch einmal und hält dabei
-  dieselbe Sperre wie das Eintragen eines Auftrags (`LocalDb::gate`). Liegt die
+  dieselbe Sperre wie das Eintragen eines Auftrags. Liegt die
   Datei der Zeile schon woanders, ohne dass der Watcher das gemeldet hat,
   entsteht am alten Pfad kein neuer Platzhalter; der Eintrag kommt in die
   Wiederholungsliste.
@@ -220,19 +235,26 @@ Umbenennungen laufen auch dort über das Journal.
 Ein Zufallstest (`sync/sim_tests.rs`, fester Seed) spielt Umbenennen, Tauschen,
 Ersetzen, Bearbeiten, Löschen und Anlegen gegen ein Servermodell, mit verlorenen,
 vertauschten und verspäteten Ereignissen und beliebig eingestreuten
-Sync-Schritten, auch während eine Feed-Seite angewendet wird; ein zweiter
+Sync-Schritten, auch während eine Feed-Seite angewendet wird, und doppelten
+Umbenennungs-Ereignissen; ein zweiter
 zusätzlich Ordner-Umbenennungen. Ein Teil der Zeilen
 hat keine Identität (auch bei Online-Dateien), ein Teil der Platzhalter nennt
 einen Hilfsnamen, und am Ende muss jede synchrone Datei auch nach dem Freigeben
-ihren eigenen Inhalt öffnen. Er verschränkt auf der Ebene ganzer Funktionen; ein
-gemeinsames Schloss zwischen Vormerken und Abgleich gibt es nicht. Im Modell
+ihren eigenen Inhalt öffnen. Er verschränkt auf der Ebene ganzer Funktionen; die
+Sperre prüft ein eigener Test mit mehreren Threads. Im Modell
 haben Zeilen ohne Identität einen eigenen mtime (siehe oben). Ergebnis über
 100.000 Szenarien: ohne Ordner-Umbenennung alle richtig, mit
 Ordner-Umbenennung 38 Fehlschläge (siehe unten; nach der letzten Korrektur nur
 die zuvor gescheiterten Seeds erneut geprüft).
+Mit der gemeinsamen Sperre über 20.000 Szenarien: ohne Ordner-Umbenennung alle
+richtig, mit ihr 2 Fehlschläge (offene Zeilen, kein Inhalt verloren).
 
 Bekannte Lücken:
 
+- **Veraltete Antwort der Suche nach der Identität** (`SIM_STALE=1`, die Datei
+  wurde zwischen Suche und Verwendung weiterbewegt): Im Modell geht dann in
+  einzelnen Szenarien der Inhalt einer Online-Datei verloren (STALE). Die Sperre
+  schützt nicht vor dem Benutzer.
 - **Ordner-Umbenennungen**, gemischt mit Dateioperationen (38 der 100.000
   Szenarien): 36 behalten eine offene Zeile, 2 lassen eine Datei nicht öffnen.
   Nicht einzeln untersucht.

@@ -22,7 +22,7 @@ pub struct LocalDb {
     /// `config` table (see `crate::secret_store`).
     pub(crate) secrets: std::sync::OnceLock<std::sync::Arc<dyn crate::secret_store::SecretStore>>,
     /// See [`LocalDb::gate`].
-    moves_gate: std::sync::Mutex<()>,
+    moves_gate: moves::Gate,
     /// How often the server has refused each journal entry, this session.
     pub(crate) move_refusals: std::sync::Mutex<std::collections::HashMap<i64, u32>>,
 }
@@ -369,7 +369,7 @@ impl LocalDb {
         Ok(Self {
             conn: std::sync::Mutex::new(conn),
             secrets: std::sync::OnceLock::new(),
-            moves_gate: std::sync::Mutex::new(()),
+            moves_gate: Default::default(),
             move_refusals: Default::default(),
         })
     }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use mockito::{Matcher, Mock, ServerGuard};
 
-use super::events::{stage_delete, stage_dir_created_with, stage_upload_with};
+use super::events::{record_rename, stage_delete, stage_dir_created_with, stage_upload_with};
 use super::local_fs::{FakeFs, LocalFs};
 use super::moves;
 use super::resolve_disappeared::resolve_disappeared_for_root;
@@ -2068,6 +2068,165 @@ async fn a_folder_merge_never_deletes_a_file_standing_at_its_own_path() {
 
     assert_eq!(deletes_owed(&w), Vec::<String>::new());
     assert!(w.db.get_file("root-1", "/f/b.bin").unwrap().is_some());
+}
+
+/// "/a.bin" and "/b.bin", one of them online-only, swapped on disk, the rows
+/// already following. Returns the world and the row of "/a.bin" as it was
+/// before the swap.
+async fn finished_swap(a_online: bool) -> (World, crate::db::LocalFile) {
+    let w = World::new().await;
+    w.file_with("/a.bin", "content a", a_online, true);
+    w.file_with("/b.bin", "content bb", !a_online, true);
+    let before = w.db.get_file("root-1", "/a.bin").unwrap().unwrap();
+    w.mv("/a.bin", "/tmp-name");
+    w.mv("/b.bin", "/a.bin");
+    w.mv("/tmp-name", "/b.bin");
+    for (from, to) in [("/a.bin", "/t.bin"), ("/b.bin", "/a.bin"), ("/t.bin", "/b.bin")] {
+        w.db.record_move("root-1", from, to, false, false).unwrap();
+    }
+    (w, before)
+}
+
+fn assert_swap_stands(w: &World) {
+    assert_eq!(w.db.list_moves("root-1").unwrap().len(), 0);
+    for rel in ["/a.bin", "/b.bin"] {
+        assert_eq!(identity_of(w, rel), Some(w.fs.identity(&w.abs(rel)).unwrap()), "{rel}");
+    }
+}
+
+/// A thread that looked at "/a.bin" before the swap was recorded, or a watcher
+/// event handled after it, still says "a to b". Nothing moves, nothing is
+/// deleted.
+#[tokio::test]
+async fn an_outdated_move_after_a_finished_swap_changes_nothing() {
+    for a_online in [true, false] {
+        let (w, before) = finished_swap(a_online).await;
+
+        assert!(!moves::move_row(&w.db, &*w.fs, &w.root, &before, "/b.bin").unwrap());
+        assert_swap_stands(&w);
+        assert!(!moves::apply_move(&w.db, &*w.fs, &w.root, "/a.bin", "/b.bin").unwrap());
+        assert_swap_stands(&w);
+        record_rename(&w.db, &*w.fs, &w.root, &w.abs("/a.bin"), &w.abs("/b.bin")).unwrap();
+        assert_swap_stands(&w);
+    }
+}
+
+/// The search by identity answers with where the file was a moment ago.
+#[tokio::test]
+async fn an_outdated_answer_of_the_search_moves_nothing() {
+    for a_online in [true, false] {
+        let (w, _) = finished_swap(a_online).await;
+        w.db.mark_disappeared("root-1", "/a.bin").unwrap();
+        let own = identity_of(&w, "/a.bin").unwrap();
+        w.fs.stale.lock().unwrap().insert(own, w.abs("/b.bin"));
+
+        moves::resolve_vacated(&w.db, &*w.fs, &w.root).unwrap();
+
+        assert_swap_stands(&w);
+    }
+}
+
+/// The same with the files inside folders that are then merged, and with a row
+/// that claims the very file of the row it would replace.
+#[tokio::test]
+async fn an_outdated_copy_of_a_row_deletes_nothing_in_a_folder() {
+    for a_online in [true, false] {
+        let w = World::new().await;
+        for dir in ["/d", "/f"] {
+            w.folder(dir, true);
+        }
+        w.file_with("/d/a.bin", "content a", a_online, true);
+        w.file_with("/f/a.bin", "content bb", !a_online, true);
+        let before = w.db.get_file("root-1", "/d/a.bin").unwrap().unwrap();
+        w.mv("/d/a.bin", "/tmp-name");
+        w.mv("/f/a.bin", "/d/a.bin");
+        w.mv("/tmp-name", "/f/a.bin");
+        for (from, to) in [("/d/a.bin", "/t.bin"), ("/f/a.bin", "/d/a.bin"), ("/t.bin", "/f/a.bin")] {
+            w.db.record_move("root-1", from, to, false, false).unwrap();
+        }
+
+        assert!(!moves::move_row(&w.db, &*w.fs, &w.root, &before, "/f/a.bin").unwrap());
+        moves::apply_move(&w.db, &*w.fs, &w.root, "/d", "/f").unwrap();
+
+        assert_eq!(deletes_owed(&w), Vec::<String>::new());
+        for rel in ["/d/a.bin", "/f/a.bin"] {
+            assert_eq!(identity_of(&w, rel), Some(w.fs.identity(&w.abs(rel)).unwrap()), "{rel}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn two_rows_meaning_one_file_delete_nothing() {
+    let w = World::new().await;
+    w.online("/a.bin");
+    w.online("/b.bin");
+    let own = w.fs.identity(&w.abs("/a.bin")).unwrap();
+    w.db.set_file_identity("root-1", "/b.bin", &own).unwrap();
+    std::fs::remove_file(w.abs("/b.bin")).unwrap();
+    let row = w.db.get_file("root-1", "/a.bin").unwrap().unwrap();
+
+    moves::move_row(&w.db, &*w.fs, &w.root, &row, "/b.bin").unwrap();
+
+    assert_eq!(deletes_owed(&w), Vec::<String>::new());
+}
+
+/// A swap with one online-only file, noticed by the watcher, the walk, the
+/// resolve step and the check before an upload all at once, many times over:
+/// whoever comes late finds the rows moved and leaves them alone.
+#[tokio::test]
+async fn a_swap_noticed_by_several_tasks_at_once_deletes_nothing() {
+    let w = World::new().await;
+    let (db, fs, root): (&LocalDb, &FakeFs, &SyncRootEntry) = (&w.db, &w.fs, &w.root);
+    for round in 0..150 {
+        db.clear_for_test();
+        db.upsert_sync_root("root-1", "R", &root.local_path, "srv-1", "on_demand", false, "owned").unwrap();
+        let (a, b, t) = ("/a.bin", "/b.bin", "/t.bin");
+        for rel in [a, b] {
+            let _ = std::fs::remove_file(w.abs(rel));
+        }
+        w.file_with(a, "content a", round % 2 == 0, true);
+        w.file_with(b, "content bb", round % 2 != 0, true);
+        let ids = [a, b].map(|rel| fs.identity(&w.abs(rel)).unwrap());
+        w.mv(a, t);
+        w.mv(b, a);
+        w.mv(t, b);
+        let events = [(a, t), (b, a), (t, b)].map(|(from, to)| (w.abs(from), w.abs(to)));
+        let paths = [a, b].map(|rel| (rel, w.abs(rel)));
+        let start = std::sync::Barrier::new(4);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for (from, to) in &events {
+                    let _ = record_rename(db, fs, root, from, to);
+                }
+            });
+            scope.spawn(|| {
+                start.wait();
+                reconcile_local_with(db, fs, root).unwrap();
+            });
+            scope.spawn(|| {
+                start.wait();
+                for (rel, _) in &paths {
+                    let _ = db.mark_disappeared("root-1", rel);
+                }
+                moves::resolve_vacated(db, fs, root).unwrap();
+            });
+            scope.spawn(|| {
+                start.wait();
+                for (rel, abs) in &paths {
+                    moves::settle_occupant(db, fs, root, abs, rel).unwrap();
+                }
+                let mut batch = db.list_pending_batch("root-1", 10).unwrap();
+                moves::prepare_upload_batch(db, fs, root, &mut batch);
+            });
+        });
+
+        assert_eq!(deletes_owed(&w), Vec::<String>::new(), "round {round}");
+        // Both files keep a row, wherever the swap has got to.
+        let known: Vec<_> = [a, b].iter().filter_map(|rel| identity_of(&w, rel)).collect();
+        assert!(ids.iter().all(|id| known.contains(id)), "round {round}: {:?}", db.list_all_files("root-1").unwrap());
+    }
 }
 
 fn identity_of(w: &World, rel: &str) -> Option<Vec<u8>> {

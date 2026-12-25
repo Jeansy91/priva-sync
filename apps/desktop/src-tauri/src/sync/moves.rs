@@ -279,9 +279,34 @@ fn lift(db: &LocalDb, root: &SyncRootEntry, from: &str, to: &str) -> Result<(Str
     }
 }
 
+/// Whether a move of the file row at `from` to `to` is still true of the disk:
+/// what stands at `to` is that row's file, or its identity is found nowhere in
+/// the folder any more. Never otherwise: whoever asks may have looked before
+/// another thread moved the rows, or been told an old place.
+///
+/// Judged by the row as it is now, not as the caller read it. Not covered, as
+/// there is nothing to compare: rows without identity, folders, and the
+/// journal's own renames (parking during a swap, a free "(2)" name, a move
+/// taken back).
+fn stands_for(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, from: &str, to: &str) -> Result<bool> {
+    if !fs.can_locate() {
+        return Ok(true);
+    }
+    let Some(own) = db.get_file(&root.id, from)?.filter(|r| !r.is_dir).and_then(|r| r.file_identity) else {
+        return Ok(true);
+    };
+    if fs.identity(&row_abs(db, root, to)?).is_ok_and(|current| current == own) {
+        return Ok(true);
+    }
+    let base = Path::new(&root.local_path);
+    Ok(!matches!(fs.locate(base, &own), Location::At(found)
+        if relative_path(base, &found).is_ok() && !in_recycle_bin(&found)))
+}
+
 /// Let the rows follow a move from `from` to `to` and note what the server is
 /// owed. The destination must not hold rows the server knows.
 pub(super) fn apply_move(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, from: &str, to: &str) -> Result<bool> {
+    let _gate = db.gate();
     let row = db.get_file(&root.id, from)?;
     let is_dir = row.as_ref().is_none_or(|r| r.is_dir);
     if is_dir && fs.can_locate() {
@@ -306,7 +331,7 @@ pub(super) fn apply_move(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, f
         }
     }
     let journal = server_has(db, &root.id, from)?;
-    if !db.record_move(&root.id, from, to, is_dir, journal)? {
+    if !db.record_move_if(&root.id, from, to, is_dir, journal, || stands_for(db, fs, root, from, to))? {
         return Ok(false);
     }
     info!("moved: {from} → {to}");
@@ -393,6 +418,7 @@ fn warn_once(path: &Path, report: impl FnOnce()) {
 pub(super) fn adopt(
     db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, path: &Path, rel: &str,
 ) -> Result<bool> {
+    let _gate = db.gate();
     if db.get_file(&root.id, rel)?.is_some() {
         return Ok(false);
     }
@@ -462,6 +488,7 @@ pub(super) fn adopt(
 pub(super) fn claim(
     db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, path: &Path, rel: &str,
 ) -> Result<()> {
+    let _gate = db.gate();
     let Some(blob) = fs.placeholder_path(path).filter(|b| b != rel) else { return Ok(()) };
     let Some(source) = db.get_file(&root.id, &blob)? else { return Ok(()) };
     let old = row_abs(db, root, &source.path)?;
@@ -529,6 +556,7 @@ fn check_content(
 pub(super) fn settle_occupant(
     db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, path: &Path, rel: &str,
 ) -> Result<bool> {
+    let _gate = db.gate();
     if !fs.can_locate() {
         return Ok(true);
     }
@@ -803,13 +831,25 @@ pub(super) fn takes_another_file(
 }
 
 /// Make room at `to` and move `from` there. `false` when that has to wait.
-fn move_row(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFile, to: &str) -> Result<bool> {
+pub(super) fn move_row(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFile, to: &str) -> Result<bool> {
+    let _gate = db.gate();
     let from = row.path.as_str();
+    // The caller's copy may be from before another move: then there is nothing
+    // left to do for it.
+    let current = db.get_file(&root.id, from)?;
+    if !current.is_some_and(|now| now.file_identity == row.file_identity && now.server_version == row.server_version) {
+        return Ok(false);
+    }
     if row.is_dir {
         if !server_has(db, &root.id, to)? {
             return apply_move(db, fs, root, from, to);
         }
         return merge_folder(db, fs, root, from, to);
+    }
+
+    // Before anything is parked or deleted for it.
+    if !stands_for(db, fs, root, from, to)? {
+        return Ok(false);
     }
 
     let Some(occupant) = db.get_file(&root.id, to)?.filter(server_known) else {
@@ -823,7 +863,10 @@ fn move_row(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFil
         // Two files swapped names: park the occupant, it moves on next.
         Location::At(found) if found != abs && relative_path(base, &found).is_ok() => {
             let parked = format!("{to}{PARKED}{}", uuid::Uuid::new_v4().simple());
-            db.record_move(&root.id, to, &parked, occupant.is_dir, true)?;
+            let still = || stands_for(db, fs, root, from, to);
+            if !db.record_move_if(&root.id, to, &parked, occupant.is_dir, true, still)? {
+                return Ok(false);
+            }
             db.set_status(&root.id, &parked, SyncStatus::Disappeared)?;
             apply_move(db, fs, root, from, to)
         }
@@ -834,15 +877,17 @@ fn move_row(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFil
         // Replaced. An online-only file cannot be uploaded over the occupant,
         // so the occupant goes (to the server's trash) and the file moves.
         _ if fs.is_dehydrated(&abs) => {
-            // Not while its own file, another than the moving row's, stands
-            // there: nothing replaced it, and deleting it takes its content.
+            // Nothing replaced it if its own file stands there, or if both
+            // rows mean the same one: deleting it would take the content.
             if occupant.file_identity.is_some()
-                && occupant.file_identity != row.file_identity
-                && fs.identity(&abs).ok() == occupant.file_identity
+                && (occupant.file_identity == row.file_identity || fs.identity(&abs).ok() == occupant.file_identity)
             {
                 return Ok(false);
             }
-            db.record_replaced(&root.id, to, occupant.server_version, true)?;
+            let still = || stands_for(db, fs, root, from, to);
+            if !db.record_replaced(&root.id, to, occupant.server_version, true, still)? {
+                return Ok(false);
+            }
             apply_move(db, fs, root, from, to)
         }
         // With local bytes it is uploaded over the occupant instead.
@@ -947,6 +992,7 @@ pub(super) fn prepare_upload_batch(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRo
         return;
     }
     let check = |row: &LocalFile| -> Result<bool> {
+        let _gate = db.gate();
         if row.is_dir || row.sync_status == SyncStatus::PendingDelete {
             return Ok(true);
         }
@@ -1011,6 +1057,8 @@ pub(super) fn resolve_vacated(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEnt
         rows.sort_by_key(|r| (!r.is_dir, r.path.matches('/').count()));
         let mut moved = false;
         for listed in rows {
+            // Read, judged and moved as one: other tasks move rows too.
+            let _gate = db.gate();
             let Some(row) = db.get_file(&root.id, &listed.path)? else { continue };
             if !matches!(row.sync_status, SyncStatus::Disappeared | SyncStatus::PendingDelete) {
                 continue;
@@ -1324,6 +1372,7 @@ const MAX_REFUSALS: u32 = 5;
 /// Drop the journal entry `op`, losing nothing. The server keeps the file where
 /// it has it.
 fn give_up(db: &LocalDb, root: &SyncRootEntry, op: &MoveOp, later: &[MoveOp]) -> Result<()> {
+    let _gate = db.gate();
     let owed: Vec<&MoveOp> = later.iter().filter(|o| !o.remote_done).collect();
     // The same file moves on later: let that move start where the server has it.
     let next = owed.iter().find(|o| o.from_path == op.to_path || (!o.is_delete && o.to_path == op.to_path));

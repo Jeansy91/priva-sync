@@ -26,13 +26,70 @@ pub struct MoveOp {
     pub remote_done: bool,
 }
 
+/// A lock the thread holding it may take again. Where one decision uses another
+/// (a walk settling a file moves a folder, which records each move), both hold
+/// it.
+#[derive(Default)]
+pub(crate) struct Gate {
+    held: std::sync::Mutex<Option<(std::thread::ThreadId, usize)>>,
+    free: std::sync::Condvar,
+}
+
+pub(crate) struct GateGuard<'a> {
+    gate: &'a Gate,
+    _stays_on_its_thread: std::marker::PhantomData<*const ()>,
+}
+
+impl Gate {
+    fn enter(&self) -> GateGuard<'_> {
+        let me = std::thread::current().id();
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        match *held {
+            None => *held = Some((me, 1)),
+            Some((owner, depth)) if owner == me => *held = Some((me, depth + 1)),
+            Some(_) => {
+                drop(held);
+                off_worker(|| {
+                    let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut held = self.free.wait_while(held, |h| h.is_some()).unwrap_or_else(|e| e.into_inner());
+                    *held = Some((me, 1));
+                });
+            }
+        }
+        GateGuard { gate: self, _stays_on_its_thread: Default::default() }
+    }
+}
+
+impl Drop for GateGuard<'_> {
+    fn drop(&mut self) {
+        let mut held = self.gate.held.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((owner, depth)) = *held {
+            *held = (depth > 1).then_some((owner, depth - 1));
+        }
+        if held.is_none() {
+            self.gate.free.notify_one();
+        }
+    }
+}
+
+/// Waiting on an async worker would stall the tasks queued on it.
+fn off_worker<T>(wait: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    if Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
+        tokio::task::block_in_place(wait)
+    } else {
+        wait()
+    }
+}
+
 impl LocalDb {
-    /// Held while a local move or removal is journaled, and by whoever applies
-    /// server state: from the check that none is open to the write that relies
-    /// on it, no move comes up in between (ADR-0100). Never across an await,
-    /// and not re-entrant.
-    pub fn gate(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.moves_gate.lock().unwrap_or_else(|e| e.into_inner())
+    /// Held from looking at rows and disk to recording the move that follows
+    /// from it, by every caller, and by whoever applies server state from the
+    /// check that no move is open to the write that relies on it (ADR-0100).
+    /// The same thread may take it again. Never held across an await: the guard
+    /// cannot leave its thread.
+    pub(crate) fn gate(&self) -> GateGuard<'_> {
+        self.moves_gate.enter()
     }
 
     /// Note that the server refused the journal entry `id`; how often by now.
@@ -54,8 +111,25 @@ impl LocalDb {
         is_dir: bool,
         journal: bool,
     ) -> Result<bool> {
+        self.record_move_if(root_id, from, to, is_dir, journal, || Ok(true))
+    }
+
+    /// [`LocalDb::record_move`], if `allowed` still says so once no other move
+    /// can come in between. `allowed` must not record one itself.
+    pub fn record_move_if(
+        &self,
+        root_id: &str,
+        from: &str,
+        to: &str,
+        is_dir: bool,
+        journal: bool,
+        allowed: impl FnOnce() -> Result<bool>,
+    ) -> Result<bool> {
         let subtree = format!("{}/%", escape_like(from));
         let _gate = self.gate();
+        if !allowed()? {
+            return Ok(false);
+        }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let found: i64 = tx.query_row(
@@ -101,8 +175,14 @@ impl LocalDb {
     }
 
     /// Owe the server the deletion of the file a move replaced, and drop its row.
-    pub fn record_replaced(&self, root_id: &str, path: &str, version: i64, journal: bool) -> Result<()> {
+    pub fn record_replaced(
+        &self, root_id: &str, path: &str, version: i64, journal: bool,
+        allowed: impl FnOnce() -> Result<bool>,
+    ) -> Result<bool> {
         let _gate = self.gate();
+        if !allowed()? {
+            return Ok(false);
+        }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         if journal {
@@ -117,7 +197,7 @@ impl LocalDb {
             params![root_id, path],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// Owe the server the removal of a folder whose content was merged into

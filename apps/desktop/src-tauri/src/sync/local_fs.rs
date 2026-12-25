@@ -108,6 +108,8 @@ pub(crate) struct FakeFs {
     pub marked:     std::sync::Mutex<std::collections::HashMap<Vec<u8>, bool>>,
     /// Make re-pointing fail, as a refused Cloud Files call would.
     pub refuse:     std::sync::atomic::AtomicBool,
+    /// Where the next search for an identity wrongly finds it, once.
+    pub stale:      std::sync::Mutex<std::collections::HashMap<Vec<u8>, PathBuf>>,
 }
 
 #[cfg(test)]
@@ -119,6 +121,7 @@ impl FakeFs {
             blobs:      Default::default(),
             marked:     Default::default(),
             refuse:     Default::default(),
+            stale:      Default::default(),
             identity_reads: Default::default(),
         }
     }
@@ -142,6 +145,9 @@ impl LocalFs for FakeFs {
         crate::identity::read(path)
     }
     fn locate(&self, _root_dir: &Path, identity: &[u8]) -> Location {
+        if let Some(old) = self.stale.lock().unwrap().remove(identity) {
+            return Location::At(old);
+        }
         walkdir::WalkDir::new(&self.area)
             .into_iter()
             .filter_map(|e| e.ok())
