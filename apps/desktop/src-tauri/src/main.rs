@@ -21,6 +21,7 @@ mod sync;
 #[cfg(test)]
 mod test_support;
 mod tray;
+mod tray_icons;
 mod tray_menu;
 mod updater;
 mod watcher;
@@ -36,6 +37,7 @@ use tokio::sync::RwLock;
 use api::{ApiClient, TransferStats};
 use db::LocalDb;
 use sync::SyncEngine;
+use tray_icons::TrayState;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
@@ -295,8 +297,7 @@ fn main() {
             // Use tray icons if available — start with the neutral logo until
             // the sync engine emits a real status (no roots / not logged in
             // both render as the logo, so this matches steady state too).
-            let icon_bytes = include_bytes!("../icons/tray-logo.png");
-            if let Ok(icon) = tauri::image::Image::from_bytes(icon_bytes) {
+            if let Ok(icon) = TrayState::Logo.image() {
                 tray_builder = tray_builder.icon(icon);
             } else if let Some(icon) = app.default_window_icon() {
                 tray_builder = tray_builder.icon(icon.clone());
@@ -308,12 +309,6 @@ fn main() {
             let _ = tray::rebuild_menu(app.handle());
 
             // --- Sync status -> tray label + icon -----------------------------
-            let icon_idle_bytes:     &'static [u8] = include_bytes!("../icons/tray-icon.png");
-            let icon_logo_bytes:     &'static [u8] = include_bytes!("../icons/tray-logo.png");
-            let icon_syncing_bytes:  &'static [u8] = include_bytes!("../icons/tray-syncing.png");
-            let icon_conflict_bytes: &'static [u8] = include_bytes!("../icons/tray-conflict.png");
-            let icon_offline_bytes:  &'static [u8] = include_bytes!("../icons/tray-offline.png");
-
             let app_handle = app.handle().clone();
             // Tray icon and tooltip depend on nothing but the status string and
             // the UI language, and the engine re-sends the same status every few
@@ -344,13 +339,13 @@ fn main() {
                 };
 
                 if changed {
-                    let bytes = match status.as_str() {
-                        "syncing"         => icon_syncing_bytes,
-                        "conflict"        => icon_conflict_bytes,
-                        "offline"         => icon_offline_bytes,
-                        "unauthenticated" => icon_logo_bytes,
-                        "empty"           => icon_logo_bytes,
-                        _                 => icon_idle_bytes,
+                    let state = match status.as_str() {
+                        "syncing"         => TrayState::Syncing,
+                        "conflict"        => TrayState::Conflict,
+                        "offline"         => TrayState::Offline,
+                        "unauthenticated" => TrayState::Logo,
+                        "empty"           => TrayState::Logo,
+                        _                 => TrayState::Idle,
                     };
                     // Persist the last status so set_language can refresh the
                     // tooltip without a new sync_status_changed event.
@@ -359,7 +354,7 @@ fn main() {
                         .map(|db| db.config_set("tray_last_status", status.as_str()));
                     if let Some(tray) = app_handle.tray_by_id("main") {
                         let _ = tray.set_tooltip(Some(tray::tooltip(status.as_str(), &lang)));
-                        if let Ok(image) = tauri::image::Image::from_bytes(bytes) {
+                        if let Ok(image) = state.image() {
                             let _ = tray.set_icon(Some(image));
                         }
                     }
