@@ -157,6 +157,8 @@ pub enum MoveOutcome {
     NotFound,
     /// The server refuses this move and will keep refusing it.
     Rejected(u16),
+    /// The server failed on it (5xx). Passing, or it would be this move for ever.
+    ServerFault(u16),
     Conflict {
         server_version: i64,
         current_path:   String,

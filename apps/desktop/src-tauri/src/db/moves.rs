@@ -429,6 +429,27 @@ impl LocalDb {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
+    /// Identities more than one row carries.
+    pub fn list_shared_identities(&self, root_id: &str) -> Result<Vec<Vec<u8>>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT file_identity FROM local_files
+             WHERE sync_root_id = ?1 AND file_identity IS NOT NULL
+             GROUP BY file_identity HAVING COUNT(*) > 1",
+        )?;
+        let rows = stmt.query_map(params![root_id], |r| r.get(0))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn clear_file_identity(&self, root_id: &str, path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE local_files SET file_identity = NULL WHERE sync_root_id = ?1 AND path = ?2",
+            params![root_id, path],
+        )?;
+        Ok(())
+    }
+
     /// Rows carrying this OS file identity.
     pub fn list_rows_by_identity(&self, root_id: &str, identity: &[u8]) -> Result<Vec<LocalFile>> {
         let conn = self.conn.lock().unwrap();

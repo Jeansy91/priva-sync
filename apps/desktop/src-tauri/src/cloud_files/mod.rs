@@ -184,9 +184,9 @@ mod stub;
 // `register`/`unregister` are wrapped below instead of re-exported directly —
 // see the comment on `register`.
 #[cfg(target_os = "windows")]
-pub use windows::{Connection, connect,
+pub use windows::{Connection, connect, Exclusive,
                   convert_to_placeholder, ensure_placeholder, hydrate_file,
-                  dehydrate_file, mark_in_sync, mark_syncing, is_dehydrated,
+                  dehydrate_file, mark_in_sync, mark_syncing, is_dehydrated, is_in_sync,
                   mark_excluded, set_pinned, set_unpinned,
                placeholder_identity, set_placeholder_identity};
 #[cfg(target_os = "windows")]
@@ -200,7 +200,7 @@ use windows::{
 #[cfg(not(target_os = "windows"))]
 pub use stub::{Connection, connect,
                convert_to_placeholder, ensure_placeholder, hydrate_file,
-               dehydrate_file, mark_in_sync, mark_syncing, is_dehydrated,
+               dehydrate_file, mark_in_sync, mark_syncing, is_dehydrated, is_in_sync,
                mark_excluded, set_pinned, set_unpinned,
                placeholder_identity, set_placeholder_identity};
 #[cfg(not(target_os = "windows"))]

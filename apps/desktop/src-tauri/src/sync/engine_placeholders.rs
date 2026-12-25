@@ -179,7 +179,7 @@ impl SyncEngine {
                     .map_err(|e| anyhow::anyhow!("spawn_blocking: {e}"))?
                 {
                     Ok(()) => {
-                        let _ = cloud_files::mark_in_sync(&path);
+                        let _ = super::moves::mark_synced(&self.db, &super::local_fs::SystemFs, &root.id, &path, &rel);
                         // Hydration flips the file's own bit; its ancestors lose
                         // theirs and are restored by `settle_directory_status`.
                         self.mark_dirs_dirty(&root.id, &rel, false);

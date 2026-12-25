@@ -27,7 +27,7 @@ use crate::api::{AuthedApi, FileStatEntry, MoveOutcome};
 use crate::db::{LocalDb, LocalFile, MoveOp, SyncRootEntry, SyncStatus};
 
 use super::ignore::IgnoreMatcher;
-use super::local_fs::{find, LocalFs, Location};
+use super::local_fs::{Held, find, LocalFs, Location};
 use super::paths::{relative_path, resolve_row_path, row_key};
 
 /// What became of the file of a row that is missing from its path.
@@ -381,18 +381,36 @@ pub(super) fn apply_move(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, f
     let anothers = row.file_identity.is_none()
         && fs.is_dehydrated(&abs)
         && is_other_rows_file(db, fs, &root.id, &abs, to);
-    if !row.is_dir && (anothers || lives_elsewhere(fs, root, &row, &abs)) {
+    // A row with an identity never takes that of another file. Online-only,
+    // that file holds other content than the row's: the one it stood for was
+    // replaced, and is judged.
+    // One look at which file is there, for what is judged and what is written:
+    // the user may replace it in between.
+    let there = fs.identity(&abs).ok();
+    let foreign = !row.is_dir
+        && row.file_identity.is_some()
+        && there.is_some()
+        && there != row.file_identity;
+    if !row.is_dir && (anothers || (foreign && fs.is_dehydrated(&abs)) || lives_elsewhere(fs, root, &row, &abs)) {
         if row.sync_status != SyncStatus::Conflict {
             db.mark_disappeared(&root.id, to)?;
         }
         return Ok(true);
     }
+    // With local bytes it was saved over: the upload pass settles that, and
+    // only then is the file the row's.
+    if foreign {
+        if row.sync_status != SyncStatus::Conflict {
+            db.set_status(&root.id, to, SyncStatus::Pending)?;
+        }
+        return Ok(true);
+    }
     let mut another = false;
-    if let Ok(identity) = fs.identity(&abs) {
+    if let Some(identity) = there {
         if !row.is_dir && row.file_identity.is_none() {
             another = check_content(db, fs, root, &row, &abs, to)?;
         }
-        db.set_file_identity(&root.id, to, &identity)?;
+        take_identity(db, fs, &root.id, to, &abs, &identity)?;
     }
     if row.sync_status == SyncStatus::Conflict {
         return Ok(true);
@@ -431,16 +449,38 @@ pub(super) fn may_mark_in_sync(fs: &dyn LocalFs, row: &LocalFile, abs: &Path) ->
         && (row.is_dir || fs.is_dehydrated(abs) || untouched(row, abs))
 }
 
-/// Set the in-sync mark again on the placeholder at `path`, when it is still
-/// the file of the row at `rel` as the server has it.
-pub(super) fn restore_in_sync(db: &LocalDb, root_id: &str, path: &Path, rel: &str) -> Result<()> {
+/// Mark the file at `path` in sync, when it is the file of the row at `rel` as
+/// the server has it. Checked and marked on one exclusive handle: Windows may
+/// drop the bytes of a marked file at any time, so a file the user puts there
+/// meanwhile must never get the mark.
+pub(super) fn mark_synced(db: &LocalDb, fs: &dyn LocalFs, root_id: &str, path: &Path, rel: &str) -> Result<()> {
     let _gate = db.gate();
     let Some(row) = db.get_file(root_id, rel)? else { return Ok(()) };
-    let own = row.file_identity.is_none() || row.file_identity == crate::identity::read(path).ok();
-    if own && may_mark_in_sync(&super::local_fs::SystemFs, &row, path) {
-        crate::cloud_files::mark_in_sync(path)?;
+    if row.is_dir || row.sync_status != SyncStatus::Synced {
+        return Ok(());
+    }
+    // Marked already: nothing to do, and nothing to open. Windows takes the
+    // mark away when the file is written to.
+    if fs.is_in_sync(path) {
+        return Ok(());
+    }
+    let mut held = fs.hold(path)?;
+    let own = row.file_identity.as_deref().is_none_or(|own| own == held.identity());
+    if own && (fs.is_dehydrated(path) || (row.size == held.size() && row.mtime == held.mtime())) {
+        held.mark_in_sync(&row.path)?;
     }
     Ok(())
+}
+
+/// [`mark_synced`] for a row, or a folder, which has no bytes to lose.
+pub(super) fn mark_in_place(
+    db: &LocalDb, fs: &dyn LocalFs, root_id: &str, path: &Path, row: &LocalFile,
+) -> Result<()> {
+    if row.is_dir {
+        fs.retarget_placeholder(path, &row.path, true)
+    } else {
+        mark_synced(db, fs, root_id, path, &row.path)
+    }
 }
 
 /// Placeholders nothing can be said about (left behind by older versions).
@@ -460,6 +500,91 @@ fn warn_once(path: &Path, report: impl FnOnce()) {
     if REPORTED.lock().is_ok_and(|mut seen| seen.get_or_insert_default().insert(path.to_path_buf())) {
         report();
     }
+}
+
+/// Note `identity`, read from the entry at `path`, on the row `rel`. One file is
+/// one row the server has: an online-only file another such row knows stays that
+/// row's, as only its content can fill it. With local bytes a second row may
+/// name it until the move in between is settled.
+pub(super) fn take_identity(
+    db: &LocalDb, fs: &dyn LocalFs, root_id: &str, rel: &str, path: &Path, identity: &[u8],
+) -> Result<bool> {
+    let _gate = db.gate();
+    if fs.is_dehydrated(path)
+        && db.get_file(root_id, rel)?.as_ref().is_some_and(server_known)
+        && db.list_rows_by_identity(root_id, identity)?.iter().any(|r| r.path != rel && server_known(r))
+    {
+        warn!("'{rel}' stands where another row's online-only file is: that file stays the other row's");
+        return Ok(false);
+    }
+    db.set_file_identity(root_id, rel, identity)?;
+    Ok(true)
+}
+
+/// Whether the row names a folder that no longer exists anywhere, while another
+/// stands at its path.
+pub(super) fn has_stale_identity(fs: &dyn LocalFs, base: &Path, row: &LocalFile, path: &Path) -> bool {
+    row.sync_status == SyncStatus::Synced
+        && row.file_identity.as_deref().is_some_and(|own| {
+            fs.identity(path).is_ok_and(|now| now != own) && find(fs, base, own) == Location::Gone
+        })
+}
+
+/// Rows the server has that name the same file, as earlier versions left them:
+/// the one whose path holds it is right. A row whose own path holds something
+/// else gives the identity up for that of what stands there. One with nothing
+/// at its path is left to the resolve step. Moves and deletes nothing.
+pub(super) fn settle_shared_identities(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry) -> Result<()> {
+    if !fs.can_locate() {
+        return Ok(());
+    }
+    let _gate = db.gate();
+    for identity in db.list_shared_identities(&root.id)? {
+        let mut rows = db.list_rows_by_identity(&root.id, &identity)?;
+        rows.retain(server_known);
+        let mut holder = None;
+        for row in &rows {
+            let abs = row_abs(db, root, &row.path)?;
+            if fs.identity(&abs).is_ok_and(|now| now == identity) {
+                holder = Some((row.path.clone(), abs));
+            }
+        }
+        let Some((holder, at)) = holder else { continue };
+        // Online-only and made for another of these rows: not decidable here.
+        if fs.is_dehydrated(&at)
+            && fs.placeholder_path(&at).is_some_and(|blob| blob != holder && rows.iter().any(|r| r.path == blob))
+        {
+            continue;
+        }
+        let held = held_paths(db, &root.id)?;
+        for row in rows.iter().filter(|r| r.path != holder) {
+            if !matches!(row.sync_status, SyncStatus::Synced | SyncStatus::Pending) || is_held(&held, &row.path) {
+                continue;
+            }
+            let abs = row_abs(db, root, &row.path)?;
+            let Ok(current) = fs.identity(&abs) else { continue };
+            if current == identity {
+                continue;
+            }
+            info!("'{}' no longer names the file of '{holder}'", row.path);
+            let free = db.list_rows_by_identity(&root.id, &current)?.iter().all(|r| r.path == row.path)
+                && (!fs.is_dehydrated(&abs) || fs.placeholder_path(&abs).is_some_and(|b| b == row.path));
+            if free {
+                db.set_file_identity(&root.id, &row.path, &current)?;
+            } else {
+                db.clear_file_identity(&root.id, &row.path)?;
+            }
+            // What stands there need not be what the row was written for, and
+            // size and mtime would not tell.
+            if !row.is_dir && !fs.is_dehydrated(&abs)
+                && row.server_hash.as_deref().is_some_and(|sent| super::hash_file(&abs).is_ok_and(|h| h != sent))
+            {
+                db.set_staged_metadata(&root.id, &row.path, row.size, row.mtime)?;
+                db.set_status(&root.id, &row.path, SyncStatus::Pending)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Look up where the entry at `path` (server path `rel`, no row of its own)
@@ -633,7 +758,7 @@ pub(super) fn settle_occupant(
             let may = !other || (db.walk_confirmed(&root.id, rel)? && !fs.is_dehydrated(path));
             if may {
                 check_content(db, fs, root, &row, path, rel)?;
-                db.set_file_identity(&root.id, rel, &current)?;
+                take_identity(db, fs, &root.id, rel, path, &current)?;
             }
             may
         }
@@ -826,14 +951,16 @@ pub(super) fn claim_online_only(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootE
 /// Whether the local bytes of the file at `path` may be dropped: the server has
 /// exactly them for the row of this very file. Freeing anything else leaves a
 /// placeholder nothing can fill.
-fn safe_to_free(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, path: &Path) -> Result<bool> {
+fn safe_to_free(
+    db: &LocalDb, root: &SyncRootEntry, path: &Path, held: &dyn Held,
+) -> Result<bool> {
     let _gate = db.gate();
     let rel = row_key(db, &root.id, Path::new(&root.local_path), path)?;
     // Nor while the server still has it elsewhere, or a second row means the
     // same file: which one is right has not been decided yet.
-    let identity = fs.identity(path).ok();
+    let identity = held.identity();
     if is_held(&held_paths(db, &root.id)?, &rel)
-        || identity.as_deref().is_some_and(|id| db.list_rows_by_identity(&root.id, id).map_or(true, |rows| rows.len() > 1))
+        || db.list_rows_by_identity(&root.id, identity)?.len() > 1
     {
         return Ok(false);
     }
@@ -841,9 +968,9 @@ fn safe_to_free(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, path: &Pat
         !row.is_dir
             && row.sync_status == SyncStatus::Synced
             && row.server_hash.is_some()
-            && row.file_identity.is_some()
-            && row.file_identity == identity
-            && untouched(&row, path)
+            && row.file_identity.as_deref() == Some(identity)
+            && row.size == held.size()
+            && row.mtime == held.mtime()
     }))
 }
 
@@ -858,8 +985,9 @@ pub(crate) struct Kept {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-/// "Free up space" at `path`, file by file: `free` drops the bytes of one file,
-/// or unpins a folder, which is asked for only when nothing in it had to stay.
+/// "Free up space" at `path`, file by file, the bytes dropped through
+/// [`LocalFs::hold`]. `free` unpins what has none to drop: an online-only file,
+/// or a folder, which is asked for only when nothing in it had to stay.
 pub(super) fn free_up_with(
     db: &LocalDb, fs: &dyn LocalFs, path: &Path, mut free: impl FnMut(&Path, bool) -> Result<()>,
 ) -> Kept {
@@ -879,32 +1007,46 @@ pub(super) fn free_up_with(
             continue;
         }
         let mut stays = holding.contains(at);
-        if !is_dir && !fs.is_dehydrated(at)
-            && (unsettled || !safe_to_free(db, fs, root, at).unwrap_or(false)) {
-            warn!("not freeing up '{}': its content is not known to be on the server", at.display());
-            kept.unsynced += 1;
-            stays = true;
-        } else if !stays && is_dir {
-            // Unpinning a folder drops nothing by itself.
-            let _ = free(at, true);
-        } else if !stays {
+        if !is_dir && !fs.is_dehydrated(at) {
             // Nothing is recorded between the last look and the bytes going.
             let _gate = db.gate();
-            let held = !fs.is_dehydrated(at);
-            if held && !safe_to_free(db, fs, root, at).unwrap_or(false) {
-                kept.unsynced += 1;
-                stays = true;
-            } else {
+            let rel = row_key(db, &root.id, Path::new(&root.local_path), at);
+            if !unsettled {
                 repoint_synced(db, fs, at);
-                let ready = match row_key(db, &root.id, Path::new(&root.local_path), at) {
-                    Ok(rel) if held => fs.ready_to_free(at, &rel),
-                    _ => Ok(()),
-                };
-                if let Err(e) = ready.and_then(|()| free(at, false)) {
+            }
+            // Looked at and freed on one handle: the user may put another
+            // file under this name at any moment.
+            let held = fs.hold(at);
+            match (held, rel) {
+                (Ok(mut held), Ok(rel))
+                    if !unsettled && safe_to_free(db, root, at, &*held).unwrap_or(false) =>
+                {
+                    if let Err(e) = held.free(&rel) {
+                        warn!("cannot free up '{}': {e:#}", at.display());
+                        kept.failed += 1;
+                        stays = true;
+                    }
+                }
+                (Ok(_), _) => {
+                    warn!("not freeing up '{}': its content is not known to be on the server", at.display());
+                    kept.unsynced += 1;
+                    stays = true;
+                }
+                (Err(e), _) => {
                     warn!("cannot free up '{}': {e:#}", at.display());
                     kept.failed += 1;
                     stays = true;
                 }
+            }
+        } else if !stays && is_dir {
+            // Unpinning a folder drops nothing by itself.
+            let _ = free(at, true);
+        } else if !stays {
+            // Online-only already: unpinned, nothing is dropped.
+            if let Err(e) = free(at, false) {
+                warn!("cannot free up '{}': {e:#}", at.display());
+                kept.failed += 1;
+                stays = true;
             }
         }
         if stays {
@@ -1120,11 +1262,14 @@ fn merge_folder(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, from: &str
     Ok(true)
 }
 
+fn never_sent(row: &LocalFile) -> bool {
+    !row.is_dir && row.server_version < 0 && row.server_hash.is_none()
+}
+
 /// A staged file the server never had which is, by identity, the file of a row
 /// missing from its path, such as one parked during a swap: it was not created,
 /// that row moved here. `true` when the row took over.
 fn join_staged(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, staged: &LocalFile) -> Result<bool> {
-    let never_sent = |r: &LocalFile| !r.is_dir && r.server_version < 0 && r.server_hash.is_none();
     if !never_sent(staged) || !db.get_file(&root.id, &staged.path)?.as_ref().is_some_and(never_sent) {
         return Ok(false);
     }
@@ -1196,9 +1341,22 @@ fn content_arrived(
         return Ok(true);
     }
     let abs = row_abs(db, root, to)?;
+    // Its very file, online-only: what it holds is what the server has for the
+    // row, and that is at `to` as well.
+    if row.server_hash.as_deref() == Some(sent)
+        && row.file_identity.is_some()
+        && fs.identity(&abs).ok() == row.file_identity
+        && fs.is_dehydrated(&abs)
+    {
+        return Ok(true);
+    }
+    // Only an edit: a file with the size and mtime a row in sync knows, but
+    // other bytes, does not hold that row's content, however it came by them.
+    let foreign = row.server_hash.as_deref() == Some(row.content_hash.as_slice()) && untouched(row, &abs);
     Ok(row.file_identity.is_some()
         && fs.identity(&abs).ok() == row.file_identity
         && !fs.is_dehydrated(&abs)
+        && !foreign
         && super::hash_file(&abs).is_ok_and(|h| h == sent))
 }
 
@@ -1465,6 +1623,8 @@ pub(super) struct InFlight {
     rows:     Vec<String>,
     /// Size and mtime the row had staged.
     staged:   Option<(i64, i64)>,
+    /// The server had nothing at the path, as far as this client knows.
+    unknown:  bool,
 }
 
 pub(super) fn in_flight(db: &LocalDb, root_id: &str, path: &str, identity: Option<Vec<u8>>) -> InFlight {
@@ -1474,8 +1634,10 @@ pub(super) fn in_flight(db: &LocalDb, root_id: &str, path: &str, identity: Optio
         .and_then(|id| db.list_rows_by_identity(root_id, id).ok())
         .unwrap_or_default()
         .into_iter().map(|r| r.path).collect();
-    let staged = db.get_file(root_id, path).ok().flatten().map(|r| (r.size, r.mtime));
-    InFlight { ops, identity, rows, staged }
+    let row = db.get_file(root_id, path).ok().flatten();
+    let unknown = row.as_ref().is_none_or(never_sent);
+    let staged = row.map(|r| (r.size, r.mtime));
+    InFlight { ops, identity, rows, staged, unknown }
 }
 
 impl InFlight {
@@ -1531,6 +1693,13 @@ pub(super) fn record_upload(
         }
     }
     let Some(now) = stands_at(&newer, path) else { return Ok(None) };
+    // A new file, renamed or deleted on its way there: no move or delete was
+    // journaled for it, as the server did not have it then.
+    if now == path && sent.unknown && !hash.is_empty() {
+        if let Some(recorded) = left_behind(db, root_id, path, sent, hash, version)? {
+            return Ok(recorded);
+        }
+    }
     let Some(row) = db.get_file(root_id, &now)? else { return Ok(None) };
     // In sync only if the file there is still the one sent, as it was staged.
     let clean = super::predicates::should_persist_upload_result(db, root_id, &now)
@@ -1545,6 +1714,68 @@ pub(super) fn record_upload(
         db.set_server_state(root_id, &now, hash, version)?;
     }
     Ok(Some(Recorded { path: now, clean }))
+}
+
+/// The first upload of a file has been answered and the file is not at `path`
+/// any more. Found again, by its identity, as another new file, the server moves
+/// its copy there. Gone altogether, the copy is deleted: nothing here stands for
+/// it, and it would come back with the next pull. `None` when neither applies,
+/// else what [`record_upload`] is to return.
+fn left_behind(
+    db: &LocalDb, root_id: &str, path: &str, sent: &InFlight, hash: &[u8], version: i64,
+) -> Result<Option<Option<Recorded>>> {
+    let Some(identity) = sent.identity.as_deref() else { return Ok(None) };
+    let Some(root) = db.list_sync_roots()?.into_iter().find(|r| r.id == root_id) else { return Ok(None) };
+    // A row the server has never had anything for may be another file's by
+    // now, one that is gone from here as well.
+    let row = db.get_file(root_id, path)?;
+    let own = row.as_ref().is_some_and(|r| r.file_identity.as_deref() == Some(identity));
+    if row_abs(db, &root, path)?.try_exists()? || row.as_ref().is_some_and(|r| !own && !never_sent(r)) {
+        return Ok(None);
+    }
+    let mut found = Vec::new();
+    for other in db.list_rows_by_identity(root_id, identity)? {
+        let abs = row_abs(db, &root, &other.path)?;
+        if other.path != path
+            && never_sent(&other)
+            && crate::identity::read(&abs).is_ok_and(|now| now == identity)
+        {
+            found.push(other);
+        }
+    }
+    let (size, mtime) = sent.staged.unwrap_or_default();
+    // The row the server's copy belongs to, for the journal to take from.
+    let enter = |size, mtime| -> Result<()> {
+        db.upsert_file(root_id, path, size, mtime, hash, SyncStatus::Pending, None)?;
+        db.clear_file_identity(root_id, path)?;
+        db.set_server_state(root_id, path, hash, version)?;
+        Ok(())
+    };
+    match found.as_slice() {
+        [there] => {
+            let clean = sent.staged == Some((there.size, there.mtime));
+            db.delete_file_record(root_id, &there.path)?;
+            enter(size, mtime)?;
+            db.set_file_identity(root_id, path, identity)?;
+            db.record_move(root_id, path, &there.path, false, true)?;
+            if clean {
+                db.set_synced_with_version(root_id, &there.path, hash, version)?;
+            } else {
+                db.set_staged_metadata(root_id, &there.path, there.size, there.mtime)?;
+                db.set_status(root_id, &there.path, SyncStatus::Pending)?;
+            }
+            info!("renamed while it was uploaded: {path} → {}", there.path);
+            Ok(Some(Some(Recorded { path: there.path.clone(), clean })))
+        }
+        // Without a row at all, or it flows on as the delete it is.
+        [] if !own => {
+            enter(size, mtime)?;
+            db.record_replaced(root_id, path, version, true, || Ok(true))?;
+            info!("deleted while it was uploaded: {path}");
+            Ok(Some(None))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// The server has answered the delete of `path`: drop its row, unless the path
@@ -1984,7 +2215,10 @@ pub(super) fn retarget_finished(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootE
                 continue;
             }
             let in_sync = may_mark_in_sync(fs, &row, &abs);
-            if let Err(e) = fs.retarget_placeholder(&abs, &row.path, in_sync) {
+            let repointed = fs.retarget_placeholder(&abs, &row.path, false).and_then(|()| {
+                if in_sync { mark_in_place(db, fs, &root.id, &abs, &row) } else { Ok(()) }
+            });
+            if let Err(e) = repointed {
                 warn_once(&abs, || {
                     warn!("cannot update the placeholder identity of '{}': {e:#}", row.path)
                 });
@@ -2043,6 +2277,111 @@ async fn server_folder_is_empty(api: &AuthedApi, root: &SyncRootEntry, dir: &str
         }
     }
     Ok(true)
+}
+
+/// The files the server has below `dir`.
+async fn server_files(api: &AuthedApi, root: &SyncRootEntry, dir: &str) -> Result<Vec<String>> {
+    let mut folders = vec![dir.to_string()];
+    let mut files = Vec::new();
+    while let Some(folder) = folders.pop() {
+        let mut cursor = String::new();
+        loop {
+            let page = api
+                .call(|snap| {
+                    let (folder, cursor) = (&folder, &cursor);
+                    async move { snap.list_dir(&root.server_root_id, folder, cursor, root.is_mount()).await }
+                })
+                .await?;
+            for entry in page.entries {
+                // Only what lies below: nothing here may be walked twice.
+                if !under(&entry.path, &folder) || entry.path == folder {
+                    continue;
+                }
+                if entry.is_dir {
+                    folders.push(entry.path);
+                } else {
+                    files.push(entry.path);
+                }
+            }
+            if page.next_cursor.is_empty() {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+    }
+    Ok(files)
+}
+
+/// Do the folder move `op` file by file, into a folder the server has already.
+/// Safe to repeat: what has moved is no longer at the source. A name taken by
+/// other content keeps both on the server; the pull brings ours back to where
+/// it still is.
+async fn merge_on_server(db: &Arc<LocalDb>, api: &AuthedApi, root: &SyncRootEntry, op: &MoveOp) -> Result<()> {
+    let sources = server_files(api, root, &op.from_path).await?;
+    let targets: Vec<String> = sources.iter()
+        .filter_map(|path| rebased(path, &op.from_path, &op.to_path))
+        .collect();
+    let paths: Vec<String> = sources.iter().chain(&targets).cloned().collect();
+    let mut stats = Vec::new();
+    for chunk in paths.chunks(500) {
+        stats.extend(stat(api, root, chunk).await?);
+    }
+    let mut left = Vec::new();
+    for (from, to) in sources.iter().zip(&targets) {
+        let Some(source) = live(&stats, from) else { continue };
+        match live(&stats, to) {
+            None => match send_move(api, root, from, to, source.server_version).await? {
+                MoveOutcome::Moved | MoveOutcome::NotFound => {}
+                other => return Err(Refused(format!("'{from}' cannot be moved: {other:?}")).into()),
+            },
+            Some(there) if there.content_hash == source.content_hash => {
+                api.call(|snap| async move {
+                    snap.delete_file(&root.server_root_id, from, source.server_version, root.is_mount()).await
+                })
+                .await?;
+                left.push((from.clone(), to.clone(), Some(there.clone())));
+            }
+            Some(_) => left.push((from.clone(), to.clone(), None)),
+        }
+    }
+    moved_on_server(db, &root.id, op)?;
+    {
+        let _gate = db.gate();
+        let later = db.list_moves(&root.id)?;
+        for (from, to, identical) in left {
+            let here = follow(&later, &to);
+            let Some(row) = db.get_file(&root.id, &here)? else { continue };
+            match identical {
+                Some(there) => {
+                    if let Some(hash) = &row.server_hash {
+                        db.set_server_state(&root.id, &here, hash, there.server_version)?;
+                    }
+                }
+                None => {
+                    if row_abs(db, root, &here)?.is_file() && !crate::cloud_files::is_dehydrated(&row_abs(db, root, &here)?) {
+                        db.reset_to_new(&root.id, &here)?;
+                    } else {
+                        db.delete_file_record(&root.id, &here)?;
+                    }
+                    db.record_failed_server_change(&root.id, &from, "name taken in the folder merged into", 0)?;
+                    db.record_failed_server_change(&root.id, &to, "name taken in the folder merged into", 0)?;
+                }
+            }
+        }
+        // Empty folders among them are made anew where they are now.
+        let current = follow(&later, &op.to_path);
+        for row in db.list_rows_under(&root.id, &current)?.into_iter().filter(|r| r.is_dir) {
+            db.set_status(&root.id, &row.path, SyncStatus::Pending)?;
+        }
+    }
+    if server_folder_is_empty(api, root, &op.from_path).await? {
+        // Best effort: an empty folder left behind costs nothing.
+        let from = &op.from_path;
+        let _ = api
+            .call(|snap| async move { snap.delete_file(&root.server_root_id, from, -1, root.is_mount()).await })
+            .await;
+    }
+    Ok(())
 }
 
 /// The journal after `op`, as it is now.
@@ -2153,6 +2492,26 @@ async fn execute_one(
             info!("server move: {} → {}", op.from_path, op.to_path);
             moved_on_server(db, &root.id, op)
         }
+        // Given up only while the server answers other requests: an outage
+        // must not cost a move.
+        MoveOutcome::ServerFault(status) => {
+            let paths = [op.from_path.clone(), op.to_path.clone()];
+            let stats = stat(api, root, &paths).await?;
+            if db.count_refusal(op.id) < MAX_REFUSALS {
+                anyhow::bail!("move file: HTTP {status}");
+            }
+            warn!("server keeps failing on the move '{}' → '{}' (HTTP {status})", op.from_path, op.to_path);
+            let taken = live(&stats, &op.to_path).is_some()
+                || (op.is_dir && !server_files(api, root, &op.to_path).await.unwrap_or_default().is_empty());
+            match (taken, op.is_dir) {
+                (true, true) => merge_on_server(db, api, root, op).await,
+                (true, false) => set_aside(db, api, root, op).await,
+                (false, _) => {
+                    let (db, root, op) = (db.clone(), root.clone(), op.clone());
+                    blocking(move || give_up(&db, &root, &op)).await
+                }
+            }
+        }
         MoveOutcome::Rejected(status) => {
             warn!("server refuses the move '{}' → '{}' (HTTP {status})", op.from_path, op.to_path);
             abandon_off_worker(db, root, op).await
@@ -2184,6 +2543,25 @@ async fn execute_one(
                     return abandon_off_worker(db, root, op).await;
                 }
                 return moved_on_server(db, &root.id, op);
+            }
+            // The destination has content of its own. Where the folder here
+            // holds all of it already, the two are one: entry by entry, not
+            // under a second name.
+            if op.is_dir {
+                // No listing, e.g. a file stands there: judged by the stat.
+                let theirs = server_files(api, root, &op.to_path).await.unwrap_or_default();
+                if !theirs.is_empty() {
+                    let current = moved_entry(db, &root.id, op)?.0;
+                    let one = !current.is_empty()
+                        && theirs.iter().all(|path| rebased(path, &op.to_path, &current)
+                            .and_then(|here| row_abs(db, root, &here).ok())
+                            .is_some_and(|abs| abs.is_file()));
+                    return if one {
+                        merge_on_server(db, api, root, op).await
+                    } else {
+                        set_aside(db, api, root, op).await
+                    };
+                }
             }
             // A deleted answer for the destination may hide a live file.
             let hidden = stats.iter().any(|s| s.path == op.to_path && s.found && s.is_deleted);

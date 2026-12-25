@@ -33,6 +33,12 @@ pub fn read(path: &Path) -> io::Result<Vec<u8>> {
     }
 }
 
+/// [`read`] for an open handle.
+#[cfg(windows)]
+pub fn of_handle(handle: ::windows::Win32::Foundation::HANDLE) -> io::Result<Vec<u8>> {
+    windows::of_handle(handle)
+}
+
 /// Where the entry with `identity` is now, asked through `near`, any directory
 /// of the same volume: `Ok(None)` when it no longer exists. A path inside
 /// `near` is returned as a child of `near` as spelled by the caller.

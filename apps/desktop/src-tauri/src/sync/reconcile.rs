@@ -14,6 +14,7 @@ use tauri::Emitter;
 use crate::cloud_files::{self, PlaceholderInfo};
 use crate::db::SyncRootEntry;
 use super::local_fs::{LocalFs, SystemFs};
+use crate::db::LocalDb;
 use super::{mark_server_initiated_remove, moves, refresh_identity, LocalChange, SyncEngine, adopt_server_files, apply_server_dir_entry, hash_file, TransferOp, CHANGES_PAGE_LIMIT, RETRY_STAT_BATCH_SIZE};
 use super::engine_placeholders::record_dirty_dirs;
 use super::predicates::{detect_renames, merge_prefix_moves, RenamePlan};
@@ -852,6 +853,7 @@ impl SyncEngine {
                 let sem          = self.hydrate_sem.clone();
                 let dirty        = self.dirty_dirs.clone();
                 let dirty_root   = root.id.clone();
+                let db           = self.db.clone();
                 tokio::spawn(async move {
                     let _permit = match sem.acquire_owned().await {
                         Ok(p)  => p,
@@ -862,7 +864,7 @@ impl SyncEngine {
                         .await;
                     match res {
                         Ok(Ok(()))   => {
-                            let _ = cloud_files::mark_in_sync(&lp);
+                            let _ = moves::mark_synced(&db, &SystemFs, &dirty_root, &lp, &path_for_log);
                             // This lands after the cycle that spawned it may
                             // already have settled; the next cycle picks the
                             // parent chain up.
@@ -1221,7 +1223,20 @@ pub(super) fn mirror_server_rename(
     }
     before(&old);
 
-    if old_abs.exists() && !new_abs.exists() {
+    // A folder with a second, separate folder standing at its new name, as an
+    // empty one does: its content goes in there, or nothing changes at all.
+    if old_abs.is_dir() && new_abs.is_dir() {
+        let own = db.get_file(&root.id, &old).ok().flatten().and_then(|r| r.file_identity);
+        let at = |path: &Path| fs.identity(path).ok();
+        // Not when the disk has moved already and `old` is a new folder.
+        let moved = own.is_some() && (at(&new_abs) == own || at(&old_abs) != own);
+        if !moved && at(&old_abs) != at(&new_abs) {
+            if let Err(e) = merge_folders(db, &root.id, (&old, &old_abs), (&new, &new_abs)) {
+                warn!("rename '{old}'->'{new}' not applied: {e:#}");
+                return None;
+            }
+        }
+    } else if old_abs.exists() && !new_abs.exists() {
         if let Some(parent) = new_abs.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
                 warn!("rename '{old}'->'{new}': mkdir parent failed: {e:#}");
@@ -1258,7 +1273,11 @@ pub(super) fn mirror_server_rename(
                     return Ok(());
                 }
                 let in_sync = moves::may_mark_in_sync(fs, &row, &abs);
-                fs.retarget_placeholder(&abs, &row.path, in_sync)
+                fs.retarget_placeholder(&abs, &row.path, false)?;
+                if in_sync {
+                    moves::mark_in_place(db, fs, &root.id, &abs, &row)?;
+                }
+                Ok(())
             });
         if let Err(e) = repointed {
             warn!("cannot update the placeholder identity of '{}': {e:#}", row.path);
@@ -1271,6 +1290,52 @@ pub(super) fn mirror_server_rename(
         }
     }
     Some((old, new))
+}
+
+/// Move what is in `old_abs` into the folder `new_abs`, which holds nothing of
+/// the same name but folders, and drop the rows of those folders.
+fn merge_folders(
+    db: &LocalDb, root_id: &str, (old, old_abs): (&str, &Path), (new, new_abs): (&str, &Path),
+) -> Result<()> {
+    let entries: Vec<_> = walkdir::WalkDir::new(old_abs)
+        .min_depth(1)
+        .into_iter()
+        .collect::<std::result::Result<_, _>>()?;
+    for entry in &entries {
+        let target = new_abs.join(entry.path().strip_prefix(old_abs)?);
+        anyhow::ensure!(
+            !target.exists() || (entry.file_type().is_dir() && target.is_dir()),
+            "'{}' is taken", target.display(),
+        );
+    }
+    // The rows of the folders that are one from now on.
+    let mut folders = vec![new.to_string()];
+    for entry in entries.iter().filter(|e| e.file_type().is_dir()) {
+        let rel = entry.path().strip_prefix(old_abs)?.to_string_lossy().replace('\\', "/");
+        folders.push(format!("{new}/{rel}"));
+    }
+    let moved: Vec<String> = db.list_rows_under(root_id, old)?.into_iter().map(|r| r.path).collect();
+    for entry in &entries {
+        let target = new_abs.join(entry.path().strip_prefix(old_abs)?);
+        // Gone already with the folder above it.
+        if entry.path().exists() && !target.exists() {
+            std::fs::rename(entry.path(), &target)?;
+        }
+    }
+    for entry in entries.iter().rev().filter(|e| e.file_type().is_dir()) {
+        if entry.path().exists() {
+            std::fs::remove_dir(entry.path())?;
+        }
+    }
+    std::fs::remove_dir(old_abs)?;
+    for folder in folders {
+        let twin = format!("{old}{}", &folder[new.len()..]);
+        let known = folder == new || moved.contains(&twin);
+        if known && db.get_file(root_id, &folder)?.is_some_and(|r| r.is_dir) {
+            db.delete_file_record(root_id, &folder)?;
+        }
+    }
+    Ok(())
 }
 
 /// The feed entry at the target of an id-detected rename: take over its version.

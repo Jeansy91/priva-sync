@@ -243,8 +243,10 @@ impl SyncEngine {
                         // Convert to an in-sync placeholder so the Status column
                         // shows "Available on this device" instead of no info.
                         super::upload::log_convert(
-                            &local_path, cloud_files::convert_to_placeholder(&local_path, &file.path, true),
+                            &local_path, cloud_files::convert_to_placeholder(&local_path, &file.path, false),
                         );
+                        super::refresh_identity(&self.db, &root.id, &file.path, &local_path);
+                        let _ = moves::mark_synced(&self.db, &super::local_fs::SystemFs, &root.id, &local_path, &file.path);
                     } else if !already_synced {
                         // Carry the hash that was just computed, not the one
                         // the database happens to hold: the upload states it

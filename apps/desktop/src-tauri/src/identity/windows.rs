@@ -40,19 +40,24 @@ pub(super) fn read(path: &Path) -> io::Result<Vec<u8>> {
     }
     .map_err(win_err_to_io)?;
 
+    let identity = of_handle(handle);
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    identity
+}
+
+pub(super) fn of_handle(handle: HANDLE) -> io::Result<Vec<u8>> {
     let mut info = FILE_ID_INFO::default();
-    let result = unsafe {
+    unsafe {
         GetFileInformationByHandleEx(
             handle,
             FileIdInfo,
             &mut info as *mut _ as *mut std::ffi::c_void,
             std::mem::size_of::<FILE_ID_INFO>() as u32,
         )
-    };
-    unsafe {
-        let _ = CloseHandle(handle);
     }
-    result.map_err(win_err_to_io)?;
+    .map_err(win_err_to_io)?;
 
     let mut bytes = Vec::with_capacity(24);
     bytes.extend_from_slice(&info.VolumeSerialNumber.to_le_bytes());

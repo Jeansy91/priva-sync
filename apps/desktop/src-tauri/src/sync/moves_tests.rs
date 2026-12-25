@@ -2677,11 +2677,20 @@ async fn only_what_the_server_has_is_freed_up() {
 
     let free = |path: &str| {
         let mut freed = Vec::new();
-        let kept = moves::free_up_with(&w.db, &*w.fs, &w.abs(path), |at, _| {
-            let rel = at.strip_prefix(&w.root.local_path).unwrap().to_string_lossy().replace('\\', "/");
-            freed.push(format!("/{rel}"));
+        w.fs.freed.lock().unwrap().clear();
+        let kept = moves::free_up_with(&w.db, &*w.fs, &w.abs(path), |at, is_dir| {
+            if is_dir {
+                let rel = at.strip_prefix(&w.root.local_path).unwrap().to_string_lossy().replace('\\', "/");
+                freed.push(format!("/{rel}"));
+            }
             Ok(())
         });
+        let dropped = w.fs.freed.lock().unwrap().clone();
+        for rel in ["/d/synced.bin", "/e/synced.bin"] {
+            if dropped.contains(&w.fs.identity(&w.abs(rel)).unwrap()) {
+                freed.push(rel.to_string());
+            }
+        }
         freed.sort();
         (freed, kept.unsynced)
     };
@@ -2689,7 +2698,9 @@ async fn only_what_the_server_has_is_freed_up() {
     assert_eq!(free("/d"), (vec!["/d/synced.bin".into()], 4));
     assert_eq!(free("/e"), (vec!["/e".into(), "/e/synced.bin".into()], 0));
 
-    // Nothing while a row is still looking for its file.
+    // Nothing while a row is still looking for its file, which was fetched
+    // again meanwhile.
+    w.fs.dehydrated.lock().unwrap().remove(&w.fs.identity(&w.abs("/e/synced.bin")).unwrap());
     w.db.mark_disappeared("root-1", "/d/synced.bin").unwrap();
     assert_eq!(free("/e"), (vec![], 1));
 }
@@ -2936,12 +2947,11 @@ async fn free_up_marks_a_file_in_sync_again_before_dropping_its_bytes() {
     // As after a rename there and back: Windows has cleared the mark.
     w.fs.marked.lock().unwrap().insert(id.clone(), false);
 
-    let kept = moves::free_up_with(&w.db, &*w.fs, Path::new(&w.root.local_path), |_, is_dir| {
-        anyhow::ensure!(is_dir || w.fs.marked.lock().unwrap().get(&id) == Some(&true), "not in sync");
-        Ok(())
-    });
+    let kept = moves::free_up_with(&w.db, &*w.fs, Path::new(&w.root.local_path), |_, _| Ok(()));
 
     assert_eq!((kept.unsynced, kept.failed), (0, 0));
+    assert_eq!(w.fs.marked.lock().unwrap().get(&id), Some(&true));
+    assert!(w.fs.dehydrated.lock().unwrap().contains(&id));
 }
 
 #[tokio::test]
@@ -2991,4 +3001,423 @@ async fn an_upload_answer_passes_by_a_file_moved_onto_the_path_meanwhile() {
 
     assert!(recorded.is_none());
     assert_eq!(w.db.get_file("root-1", "/a.bin").unwrap().unwrap().server_version, 3);
+}
+
+// ── one file, one row ────────────────────────────────────────────────────────
+
+/// `/n.txt` was moved to `/d/a.txt`, and before that was dealt with the
+/// online-only `/a.txt` replaced it there.
+fn replaced_before_its_move_was_seen(w: &World) -> Vec<u8> {
+    w.folder("/d", true);
+    w.hydrated("/n.txt");
+    w.online("/a.txt");
+    let a = w.fs.identity(&w.abs("/a.txt")).unwrap();
+    w.mv("/n.txt", "/d/a.txt");
+    w.mv("/a.txt", "/d/a.txt");
+    a
+}
+
+#[tokio::test]
+async fn a_late_move_does_not_take_the_identity_of_the_file_that_replaced_it() {
+    let mut w = World::new().await;
+    let a = replaced_before_its_move_was_seen(&w);
+    let n = w.db.get_file("root-1", "/n.txt").unwrap().unwrap().file_identity.unwrap();
+
+    // The check before the move was still true; the user was faster than the move.
+    assert!(moves::apply_move(&w.db, &*w.fs, &w.root, "/n.txt", "/d/a.txt").unwrap());
+
+    let row = w.db.get_file("root-1", "/d/a.txt").unwrap().unwrap();
+    assert_eq!(row.file_identity, Some(n));
+    assert_ne!(row.sync_status, SyncStatus::Synced);
+    let file_id = i64::from_le_bytes(a[8..16].try_into().unwrap());
+    let on_disk = w.abs("/d/a.txt").to_string_lossy().into_owned();
+    let (path, _) = moves::hydration_target(&w.db, "srv-1", "/a.txt", &on_disk, file_id).unwrap();
+    assert_eq!(path, "/a.txt");
+
+    let replaced = w.move_mock("/n.txt", "/d/a.txt", 200).await;
+    let deleted = w.delete_mock("/d/a.txt").await;
+    let moved = w.move_mock("/a.txt", "/d/a.txt", 200).await;
+    let kept = w.server.mock("DELETE", FILES)
+        .match_query(Matcher::UrlEncoded("path".into(), "/a.txt".into()))
+        .expect(0)
+        .create_async().await;
+    w.gone("/a.txt");
+    w.came("/d/a.txt");
+    for _ in 0..3 {
+        w.cycle().await;
+    }
+
+    replaced.assert_async().await;
+    deleted.assert_async().await;
+    moved.assert_async().await;
+    kept.assert_async().await;
+    assert!(w.db.get_file("root-1", "/a.txt").unwrap().is_none());
+    assert_eq!(w.db.get_file("root-1", "/d/a.txt").unwrap().unwrap().file_identity, Some(a));
+}
+
+/// As earlier versions left it: the other row took the identity, and the file
+/// was then opened and filled with that row's content.
+#[tokio::test]
+async fn a_file_filled_from_another_row_does_not_count_as_an_edit_that_arrived() {
+    let mut w = World::new().await;
+    let a = replaced_before_its_move_was_seen(&w);
+    let row = w.db.get_file("root-1", "/n.txt").unwrap().unwrap();
+    w.db.delete_file_record("root-1", "/n.txt").unwrap();
+    w.db.upsert_synced_with_version("root-1", "/d/a.txt", row.size, row.mtime, row.server_hash.as_deref().unwrap(), 3).unwrap();
+    w.db.set_file_identity("root-1", "/d/a.txt", &a).unwrap();
+    w.db.set_status("root-1", "/a.txt", SyncStatus::Disappeared).unwrap();
+    // Hydration keeps the size and mtime of the placeholder.
+    let path = w.abs("/d/a.txt");
+    let mtime = path.metadata().unwrap().modified().unwrap();
+    std::fs::write(&path, "content of /n.txt").unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+    w.fs.dehydrated.lock().unwrap().remove(&a);
+    let size = path.metadata().unwrap().len() as i64;
+    let a_row = w.db.get_file("root-1", "/a.txt").unwrap().unwrap();
+    assert_eq!(a_row.size, size, "the two contents are equally long");
+    let no_delete = w.no_delete().await;
+
+    for _ in 0..3 {
+        w.cycle().await;
+    }
+
+    no_delete.assert_async().await;
+    assert!(w.db.get_file("root-1", "/a.txt").unwrap().is_some());
+}
+
+/// Two folders naming one, as left by renames made while the client was stopped.
+#[tokio::test]
+async fn a_walk_parts_rows_that_name_the_same_folder_and_the_next_rename_and_delete_stay_apart() {
+    let mut w = World::new().await;
+    w.folder("/x", true);
+    w.folder("/y", true);
+    w.hydrated("/x/new.txt");
+    w.hydrated("/y/old.txt");
+    let identity = |w: &World, rel: &str| w.fs.identity(&w.abs(rel)).unwrap();
+    let row = |w: &World, rel: &str| w.db.get_file("root-1", rel).unwrap().and_then(|r| r.file_identity);
+    w.db.set_file_identity("root-1", "/x", &identity(&w, "/y")).unwrap();
+    let none_yet = w.no_delete().await;
+
+    w.walk();
+    w.cycle().await;
+
+    assert_eq!(row(&w, "/x"), Some(identity(&w, "/x")));
+    assert_eq!(row(&w, "/y"), Some(identity(&w, "/y")));
+    assert!(w.db.list_moves("root-1").unwrap().is_empty());
+    none_yet.assert_async().await;
+    none_yet.remove_async().await;
+
+    let renamed = w.move_mock("/x", "/z", 200).await;
+    w.mv("/x", "/z");
+    w.walk();
+    w.cycle().await;
+    renamed.assert_async().await;
+    assert_eq!(row(&w, "/z"), Some(identity(&w, "/z")));
+
+    let _stat = w.stat_mock(&["/z", "/z/new.txt"], &[]).await;
+    let other = w.server.mock("DELETE", FILES)
+        .match_query(Matcher::Regex("path=%2Fy".into()))
+        .expect(0)
+        .create_async().await;
+    let _own = w.server.mock("DELETE", FILES)
+        .match_query(Matcher::Regex("path=%2Fz".into()))
+        .with_status(204)
+        .expect_at_least(1)
+        .create_async().await;
+    std::fs::remove_dir_all(w.abs("/z")).unwrap();
+    w.gone("/z/new.txt");
+    w.gone("/z");
+    for _ in 0..4 {
+        w.walk();
+        w.cycle().await;
+    }
+
+    other.assert_async().await;
+    _own.assert_async().await;
+    assert!(w.db.get_file("root-1", "/y/old.txt").unwrap().is_some() && w.abs("/y/old.txt").exists());
+}
+
+#[tokio::test]
+async fn a_walk_parts_rows_that_name_the_same_file() {
+    let mut w = World::new().await;
+    w.hydrated("/vora.txt");
+    w.online("/vorb.txt");
+    let kept = w.fs.identity(&w.abs("/vorb.txt")).unwrap();
+    w.db.set_file_identity("root-1", "/vora.txt", &kept).unwrap();
+    let no_delete = w.no_delete().await;
+
+    w.walk();
+    w.cycle().await;
+
+    let id = |rel: &str| w.db.get_file("root-1", rel).unwrap().unwrap().file_identity;
+    assert_eq!(id("/vorb.txt"), Some(kept));
+    assert_eq!(id("/vora.txt"), Some(w.fs.identity(&w.abs("/vora.txt")).unwrap()));
+    assert!(w.db.list_moves("root-1").unwrap().is_empty());
+    no_delete.assert_async().await;
+}
+
+/// The user puts a new file under the name while "free up space" is at it: at
+/// whatever moment, its bytes stay, and it is never marked as on the server.
+#[tokio::test]
+async fn a_new_file_put_at_the_path_while_it_is_freed_keeps_its_bytes() {
+    for reads in 1..12 {
+        let w = World::new().await;
+        w.hydrated("/a.bin");
+        std::fs::write(w.abs("/new"), "never uploaded").unwrap();
+        let new = w.fs.identity(&w.abs("/new")).unwrap();
+        *w.fs.race.lock().unwrap() = Some(super::local_fs::Race {
+            reads,
+            from: w.abs("/new"),
+            to:   w.abs("/a.bin"),
+            bin:  w.tmp.path().join("bin"),
+            done: false,
+        });
+
+        moves::free_up_with(&w.db, &*w.fs, Path::new(&w.root.local_path), |_, _| Ok(()));
+        moves::mark_synced(&w.db, &*w.fs, "root-1", &w.abs("/a.bin"), "/a.bin").unwrap();
+
+        assert!(!w.fs.dehydrated.lock().unwrap().contains(&new), "emptied after {reads} reads");
+        assert!(!w.fs.marked.lock().unwrap().contains_key(&new), "marked after {reads} reads");
+    }
+}
+
+#[tokio::test]
+async fn a_file_replaced_while_a_move_is_applied_does_not_give_the_row_its_identity() {
+    for reads in 1..12 {
+        let w = World::new().await;
+        w.hydrated("/a.bin");
+        let own = w.fs.identity(&w.abs("/a.bin")).unwrap();
+        std::fs::rename(w.abs("/a.bin"), w.abs("/b.bin")).unwrap();
+        std::fs::write(w.abs("/new"), "never uploaded").unwrap();
+        *w.fs.race.lock().unwrap() = Some(super::local_fs::Race {
+            reads,
+            from: w.abs("/new"),
+            to:   w.abs("/b.bin"),
+            bin:  w.tmp.path().join("bin"),
+            done: false,
+        });
+
+        moves::apply_move(&w.db, &*w.fs, &w.root, "/a.bin", "/b.bin").unwrap();
+
+        if let Some(row) = w.db.get_file("root-1", "/b.bin").unwrap() {
+            assert_eq!(row.file_identity, Some(own), "after {reads} reads");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_file_marked_in_sync_is_not_opened_to_mark_it_again() {
+    let w = World::new().await;
+    w.hydrated("/a.bin");
+    let holds = || w.fs.holds.load(std::sync::atomic::Ordering::SeqCst);
+    let mark = || moves::mark_synced(&w.db, &*w.fs, "root-1", &w.abs("/a.bin"), "/a.bin").unwrap();
+
+    w.fs.marked.lock().unwrap().clear();
+    mark();
+    assert_eq!(holds(), 1);
+    mark();
+    assert_eq!(holds(), 1);
+
+    // As Windows does when the file is written to.
+    w.fs.marked.lock().unwrap().clear();
+    mark();
+    assert_eq!(holds(), 2);
+}
+
+// ── what happens to a file while it is uploaded ──────────────────────────────
+
+/// A file the server does not have yet, staged.
+fn staged_new(w: &World, rel: &str) -> moves::InFlight {
+    std::fs::write(w.abs(rel), "new content").unwrap();
+    w.came(rel);
+    sent_for(w, rel)
+}
+
+fn upload_answer(w: &World, rel: &str, sent: &moves::InFlight) -> Option<moves::Recorded> {
+    let hash = blake3::hash(b"new content");
+    moves::record_upload(&w.db, "root-1", rel, sent, hash.as_bytes(), 0).unwrap()
+}
+
+#[tokio::test]
+async fn a_file_deleted_while_it_is_uploaded_stays_to_be_deleted() {
+    let mut w = World::new().await;
+    w.hydrated("/a.bin");
+    std::fs::write(w.abs("/a.bin"), "new content").unwrap();
+    w.came("/a.bin");
+    let sent = sent_for(&w, "/a.bin");
+    std::fs::remove_file(w.abs("/a.bin")).unwrap();
+    w.gone("/a.bin");
+
+    assert!(!upload_answer(&w, "/a.bin", &sent).unwrap().clean);
+
+    let row = w.db.get_file("root-1", "/a.bin").unwrap().unwrap();
+    assert_eq!(row.sync_status, SyncStatus::Disappeared);
+    let delete = w.delete_mock("/a.bin").await;
+    for _ in 0..3 {
+        w.walk();
+        w.cycle().await;
+    }
+    delete.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_new_file_renamed_while_it_is_uploaded_is_moved_on_the_server() {
+    let mut w = World::new().await;
+    let sent = staged_new(&w, "/f.bin");
+    w.mv("/f.bin", "/g.bin");
+    w.gone("/f.bin");
+    w.came("/g.bin");
+
+    let recorded = upload_answer(&w, "/f.bin", &sent).unwrap();
+
+    assert_eq!(recorded.path, "/g.bin");
+    let mv = w.move_mock("/f.bin", "/g.bin", 200).await;
+    let no_delete = w.no_delete().await;
+    w.cycle().await;
+    mv.assert_async().await;
+    no_delete.assert_async().await;
+    let row = w.db.get_file("root-1", "/g.bin").unwrap().unwrap();
+    assert_eq!((row.sync_status, row.server_version), (SyncStatus::Synced, 1));
+    assert!(w.db.get_file("root-1", "/f.bin").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_new_file_gone_without_a_row_while_it_is_uploaded_is_deleted_again() {
+    let mut w = World::new().await;
+    let sent = staged_new(&w, "/f.bin");
+    std::fs::remove_file(w.abs("/f.bin")).unwrap();
+    w.db.delete_file_record("root-1", "/f.bin").unwrap();
+
+    assert!(upload_answer(&w, "/f.bin", &sent).is_none());
+
+    let delete = w.delete_mock("/f.bin").await;
+    w.cycle().await;
+    delete.assert_async().await;
+    assert!(w.db.get_file("root-1", "/f.bin").unwrap().is_none());
+}
+
+// ── a server that keeps failing on one move ──────────────────────────────────
+
+/// `/d` renamed to `/e`, which the server has without this client knowing, and
+/// answers every move of the folder with HTTP 500.
+async fn a_move_the_server_fails_on(w: &mut World) -> Mock {
+    w.folder("/d", true);
+    w.online("/d/x.bin");
+    let failing = w.server.mock("PATCH", FILES)
+        .match_body(Matcher::Json(serde_json::json!({"op": "move", "from": "/d", "to": "/e"})))
+        .with_status(500)
+        .expect_at_least(5)
+        .create_async().await;
+    w.mv("/d", "/e");
+    w.gone("/d");
+    failing
+}
+
+async fn listing(w: &mut World, dir: &str, files: &[&str]) -> Mock {
+    let entries: Vec<_> = files.iter().map(|path| serde_json::json!({"path": path, "is_dir": false})).collect();
+    w.server.mock("GET", FILES)
+        .match_query(Matcher::UrlEncoded("path".into(), dir.into()))
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::json!({"entries": entries, "next_cursor": ""}).to_string())
+        .create_async().await
+}
+
+#[tokio::test]
+async fn a_folder_move_the_server_fails_on_goes_over_file_by_file_where_the_target_exists() {
+    let mut w = World::new().await;
+    let failing = a_move_the_server_fails_on(&mut w).await;
+    let _stat = w.server.mock("POST", "/api/v1/sync-roots/srv-1/files/stat")
+        .with_header("content-type", "application/json")
+        .with_body_from_request(|request| {
+            let body = String::from_utf8_lossy(request.body().unwrap()).into_owned();
+            let paths: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let results: Vec<_> = paths["paths"].as_array().unwrap().iter().map(|p| {
+                let live = matches!(p.as_str(), Some("/d/x.bin") | Some("/e"));
+                serde_json::json!({"path": p, "found": live, "server_version": 3, "content_hash": "00"})
+            }).collect();
+            serde_json::json!({ "results": results }).to_string().into_bytes()
+        })
+        .create_async().await;
+    let _theirs = listing(&mut w, "/e", &[]).await;
+    let _source = listing(&mut w, "/d", &["/d/x.bin"]).await;
+    let file = w.move_mock("/d/x.bin", "/e/x.bin", 200).await;
+
+    for _ in 0..5 {
+        w.cycle().await;
+    }
+
+    failing.assert_async().await;
+    file.assert_async().await;
+    assert!(w.db.list_moves("root-1").unwrap().is_empty());
+    assert_eq!(w.db.get_file("root-1", "/e/x.bin").unwrap().unwrap().server_version, 4);
+}
+
+#[tokio::test]
+async fn a_server_that_fails_on_everything_never_costs_a_move() {
+    let mut w = World::new().await;
+    let failing = a_move_the_server_fails_on(&mut w).await;
+    let _stat = w.server.mock("POST", "/api/v1/sync-roots/srv-1/files/stat")
+        .with_status(500)
+        .create_async().await;
+
+    for _ in 0..12 {
+        w.cycle().await;
+    }
+
+    failing.assert_async().await;
+    assert_eq!(w.db.list_moves("root-1").unwrap().len(), 1);
+    assert!(w.abs("/e/x.bin").exists());
+}
+
+// ── a folder rename met by a second folder here ──────────────────────────────
+
+#[tokio::test]
+async fn a_folder_renamed_on_the_server_goes_into_an_empty_folder_already_here() {
+    let w = World::new().await;
+    w.folder("/alt", true);
+    w.online("/alt/a.bin");
+    w.hydrated("/alt/b.bin");
+    w.folder("/alt-weg", true);
+
+    let matcher = crate::sync::ignore::IgnoreMatcher::from_patterns("");
+    mirror_server_rename(&w.db, &*w.fs, &w.root, &matcher, ("/alt", "/alt-weg"), 0, true, true, |_| {}).unwrap();
+
+    assert!(!w.abs("/alt").exists());
+    assert!(w.abs("/alt-weg/a.bin").exists() && w.abs("/alt-weg/b.bin").exists());
+    assert!(w.db.get_file("root-1", "/alt-weg/a.bin").unwrap().is_some());
+    assert!(w.db.get_file("root-1", "/alt").unwrap().is_none());
+
+    // A name taken there: neither disk nor rows change.
+    w.folder("/c", true);
+    w.hydrated("/c/a.bin");
+    assert!(mirror_server_rename(&w.db, &*w.fs, &w.root, &matcher, ("/c", "/alt-weg"), 0, true, true, |_| {}).is_none());
+    assert!(w.abs("/c/a.bin").exists());
+    assert!(w.db.get_file("root-1", "/c/a.bin").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_refused_folder_move_whose_content_is_all_here_is_merged_not_renamed() {
+    let mut w = World::new().await;
+    w.folder("/d", true);
+    w.online("/d/x.bin");
+    let conflict = w.move_mock("/d", "/e", 409).await;
+    let _stat = w.server.mock("POST", "/api/v1/sync-roots/srv-1/files/stat")
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::json!({ "results": [
+            {"path": "/d/x.bin", "found": true, "server_version": 3, "content_hash": "aa"},
+            {"path": "/e/y.bin", "found": false},
+        ]}).to_string())
+        .create_async().await;
+    let _theirs = listing(&mut w, "/e", &["/e/y.bin"]).await;
+    let _source = listing(&mut w, "/d", &["/d/x.bin"]).await;
+    let file = w.move_mock("/d/x.bin", "/e/x.bin", 200).await;
+
+    w.mv("/d", "/e");
+    std::fs::write(w.abs("/e/y.bin"), "theirs, here already").unwrap();
+    w.gone("/d");
+    w.cycle().await;
+
+    conflict.assert_async().await;
+    file.assert_async().await;
+    assert!(w.db.get_file("root-1", "/e/x.bin").unwrap().is_some());
 }

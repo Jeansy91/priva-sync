@@ -340,6 +340,13 @@ async fn walk_once(
     walk_once_with(db, Arc::new(SystemFs), removes, sync_now, root).await
 }
 
+/// [`moves::settle_shared_identities`], off the runtime: before anything is
+/// looked up by identity, and again once a walk has recorded the moves.
+async fn settle_identities(db: &Arc<LocalDb>, fs: &Arc<dyn LocalFs>, root: &SyncRootEntry) -> Result<()> {
+    let (db, fs, root) = (db.clone(), fs.clone(), root.clone());
+    tokio::task::spawn_blocking(move || moves::settle_shared_identities(&db, &*fs, &root)).await?
+}
+
 async fn walk_once_with(
     db:       &Arc<LocalDb>,
     fs:       Arc<dyn LocalFs>,
@@ -356,6 +363,7 @@ async fn walk_once_with(
         info!("reconcile: resuming '{}' from a prior checkpoint", root.name);
     }
     let matcher = ignore::IgnoreMatcher::from_patterns(&db.get_ignore_patterns().unwrap_or_default());
+    settle_identities(db, &fs, root).await?;
     // A pass from the top sees everything, so what vanished before it started
     // and does not turn up is gone for good (ADR-0100).
     let confirms = !resumed && fs.can_locate();
@@ -493,6 +501,7 @@ async fn walk_once_with(
     if confirms && !incomplete.load(Ordering::Relaxed) {
         db.confirm_walk(&root.id)?;
     }
+    settle_identities(db, &fs, root).await?;
 
     // Clear the checkpoint — a fully completed walk starts fresh next time.
     checkpoint.clear();
@@ -569,6 +578,8 @@ pub(crate) fn reconcile_local_with(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRo
         identities: &identities, incomplete: &incomplete,
         seek_sources: fs.can_locate() && db.has_vacated_without_identity(&root.id)?,
     };
+    // Before anything is looked up by identity, and again once moves are in.
+    moves::settle_shared_identities(db, fs, root)?;
     if fs.can_locate() {
         db.mark_walk_covering(&root.id)?;
     }
@@ -577,6 +588,7 @@ pub(crate) fn reconcile_local_with(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRo
     if fs.can_locate() {
         db.confirm_walk(&root.id)?;
     }
+    moves::settle_shared_identities(db, fs, root)?;
     Ok(())
 }
 
@@ -624,7 +636,7 @@ impl WalkScope<'_> {
             let has = self.db.get_file(&self.root.id, rel).ok().flatten().and_then(|r| r.file_identity);
             if let Some(own) = has {
                 if own != identity {
-                    if let Err(e) = self.db.set_file_identity(&self.root.id, rel, &identity) {
+                    if let Err(e) = moves::take_identity(self.db, self.fs, &self.root.id, rel, path, &identity) {
                         warn!("reconcile: cannot record the file identity of '{rel}': {e:#}");
                     }
                 }
@@ -650,6 +662,11 @@ impl WalkScope<'_> {
         let key = row_key(self.db, &self.root.id, self.base, dir)?;
         match self.db.get_file(&self.root.id, &key)? {
             Some(row) if row.is_dir && row.file_identity.is_none() => self.record_identity(&key, dir),
+            // Deleted and made anew under the same name: the old identity is
+            // nobody's any more.
+            Some(row) if row.is_dir && moves::has_stale_identity(self.fs, self.base, &row, dir) => {
+                self.record_identity(&key, dir)
+            }
             Some(_) => {}
             None => {
                 if !self.matcher.is_ignored_db_path(dir_path, true) {
@@ -1622,6 +1639,34 @@ mod tests {
             SyncStatus::PendingDelete,
             "a genuine local deletion right next to it still goes through",
         );
+    }
+
+    /// The walk the client runs, not only the one the tests drive, parts rows
+    /// that name the same file.
+    #[tokio::test]
+    async fn the_chunked_walk_parts_rows_that_name_the_same_file() {
+        let tmp = temp_dir();
+        let root_path = tmp.path().join("root");
+        std::fs::create_dir_all(&root_path).unwrap();
+        let db   = Arc::new(LocalDb::open(tmp.path().join("db.sqlite")).unwrap());
+        let root = sync_root("root-1", &root_path);
+        let fs = Arc::new(crate::sync::local_fs::FakeFs::new(tmp.path()));
+        for rel in ["/a.txt", "/b.txt"] {
+            let path = root_path.join(&rel[1..]);
+            std::fs::write(&path, rel).unwrap();
+            let hash = hash_file(&path).unwrap();
+            db.upsert_synced_with_version(&root.id, rel, rel.len() as i64, 0, &hash, 1).unwrap();
+        }
+        let b = fs.identity(&root_path.join("b.txt")).unwrap();
+        db.set_file_identity(&root.id, "/a.txt", &b).unwrap();
+        db.set_file_identity(&root.id, "/b.txt", &b).unwrap();
+
+        let removes = Arc::new(ServerRemoves::default());
+        let sync_now = tokio::sync::Notify::new();
+        walk_once_with(&db, fs.clone(), &removes, &sync_now, &root).await.unwrap();
+
+        let a = db.get_file(&root.id, "/a.txt").unwrap().unwrap().file_identity;
+        assert_eq!(a, Some(fs.identity(&root_path.join("a.txt")).unwrap()));
     }
 
     // ── Checkpoint-Auflösung ────────────────────────────────────────────────

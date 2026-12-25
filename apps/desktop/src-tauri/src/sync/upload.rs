@@ -159,8 +159,9 @@ pub(super) async fn upload_one(
             let _gate = db.gate();
             if matches!(moves::arrived_at(db, root_id, &file.path, &sent), Ok(Some(now)) if now == file.path) {
                 let _ = db.set_synced(root_id, &file.path, &snapshot.hash);
-                log_convert(local_path, cloud_files::convert_to_placeholder(local_path, &file.path, true));
+                log_convert(local_path, cloud_files::convert_to_placeholder(local_path, &file.path, false));
                 refresh_identity(db, root_id, &file.path, local_path);
+                mark(db, root_id, local_path, &file.path);
             }
         }
         Ok(mut snapshot) => {
@@ -309,7 +310,7 @@ pub(super) async fn upload_one(
                     match moves::record_upload(db, root_id, &file.path, &sent, &hash, resp.server_version) {
                         Ok(Some(moves::Recorded { path: now, clean })) => {
                             if clean && now == file.path {
-                                let _ = cloud_files::mark_in_sync(local_path);
+                                mark(db, root_id, local_path, &now);
                             }
                             if let Ok(mut v) = transfers.lock() {
                                 v.push(TransferRecord {
@@ -342,7 +343,7 @@ pub(super) async fn upload_one(
                     server_hash,
                 ) =>
                 {
-                    let _ = cloud_files::mark_in_sync(local_path);
+                    mark(db, root_id, local_path, &file.path);
                     info!(
                         "upload conflict on '{}' had identical content — \
                            adopted server_version={}",
@@ -444,6 +445,12 @@ pub(super) async fn upload_one(
 fn still_at(db: &LocalDb, root_id: &str, path: &str, sent: &moves::InFlight) -> bool {
     let _gate = db.gate();
     matches!(moves::arrived_at(db, root_id, path, sent), Ok(Some(now)) if now == path)
+}
+
+fn mark(db: &LocalDb, root_id: &str, path: &Path, rel: &str) {
+    if let Err(e) = moves::mark_synced(db, &super::local_fs::SystemFs, root_id, path, rel) {
+        tracing::debug!("cannot mark '{rel}' in sync: {e:#}");
+    }
 }
 
 pub(super) fn log_convert(path: &Path, outcome: cloud_files::ConvertOutcome) {

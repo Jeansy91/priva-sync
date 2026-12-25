@@ -258,15 +258,15 @@ pub(crate) fn should_mark_disappeared(
 }
 
 /// True iff a finished upload may write `synced` for `path`. Returns false if
-/// the watcher staged a delete or rename-away (`pending_delete`) while the
-/// upload was in flight — overwriting that intent would resurrect the file
+/// the watcher staged a delete or rename-away (`pending_delete`, or
+/// `disappeared` before it is judged) while the upload was in flight — overwriting that intent would resurrect the file
 /// (Phantom-Reappear).
 pub(crate) fn should_persist_upload_result(
     db: &LocalDb, root_id: &str, path: &str,
 ) -> bool {
     !matches!(
         db.get_file(root_id, path).ok().flatten(),
-        Some(f) if f.sync_status == SyncStatus::PendingDelete
+        Some(f) if matches!(f.sync_status, SyncStatus::PendingDelete | SyncStatus::Disappeared)
     )
 }
 

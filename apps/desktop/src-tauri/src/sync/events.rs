@@ -436,7 +436,7 @@ pub(super) fn stage_upload_with(
         if known.server_hash.as_deref() == Some(hash.as_slice()) {
             // The same bytes in a new file: the row is that one now.
             if moves::is_other_file(fs, &known, path) {
-                db.set_file_identity(&root.id, &rel, &fs.identity(path)?)?;
+                moves::take_identity(db, fs, &root.id, &rel, path, &fs.identity(path)?)?;
             }
             return Ok(None);
         }
@@ -447,7 +447,7 @@ pub(super) fn stage_upload_with(
     // recognised as this file's move source (ADR-0063). Best-effort: a
     // filesystem that gives none just leaves today's behaviour in place.
     if let Ok(identity) = crate::identity::read(path) {
-        let _ = db.set_file_identity(&root.id, &rel, &identity);
+        let _ = moves::take_identity(db, fs, &root.id, &rel, path, &identity);
     }
     Ok(Some(rel))
 }
@@ -515,7 +515,7 @@ pub(super) fn stage_dir_created_with(
     // Lazily fill the identity that later lets a disappeared directory row
     // be recognised as this folder's move source (ADR-0063).
     if let Ok(identity) = crate::identity::read(path) {
-        let _ = db.set_file_identity(&root.id, &rel, &identity);
+        let _ = moves::take_identity(db, fs, &root.id, &rel, path, &identity);
     }
     Ok(Some(rel))
 }

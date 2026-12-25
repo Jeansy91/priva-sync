@@ -340,6 +340,23 @@ Bekannte Lücken:
 - **Freigeben durch den Explorer** meldet Windows ohne registrierten
   Dehydrate-Callback nicht; das Öffnen hängt dann an der eingetragenen Identität.
 
+## Nachtrag: eine Datei, eine Zeile
+
+- Eine Zeile mit Identität übernimmt nie die einer anderen Datei. Steht am Ziel eine fremde Online-Datei, wird die Zeile beurteilt; steht dort eine fremde Datei mit Inhalt, geht sie in den Upload.
+- Die Identität einer Online-Datei, die eine andere dem Server bekannte Zeile trägt, wird nicht vergeben, denn nur deren Inhalt kann den Platzhalter füllen. Mit lokalem Inhalt darf vorübergehend eine zweite Zeile dieselbe Datei nennen.
+- Der Walk löst Altbestand auf: Die Zeile, an deren Pfad die Datei liegt, behält die Identität; eine Zeile, an deren Pfad etwas anderes liegt, bekommt dessen Identität oder keine. Es entstehen weder Moves noch Löschungen.
+- Gleiche Größe und Änderungszeit wie eine synchrone Zeile, aber anderer Inhalt, ist keine Bearbeitung und erlaubt keine Löschung.
+
+## Nachtrag: In-Sync und Freigeben nur über ein exklusives Handle
+
+Zwischen Prüfen und Handeln kann der Benutzer eine andere Datei unter denselben Namen legen. Freigeben und das Setzen des In-Sync-Bits öffnen die Datei deshalb einmal ohne Freigabe für andere (`LocalFs::hold`), vergleichen Identität, Größe und Änderungszeit über dieses Handle und handeln über dasselbe Handle. Ist die Datei offen, bleibt sie, wie sie ist. Nicht abgedeckt ist das Aktualisieren eines Platzhalters auf einen neuen Serverstand (`update_placeholder`).
+
+## Nachtrag: während des Uploads und Fehler des Servers
+
+- Eine während des Uploads verschwundene Datei bleibt `disappeared`; der Serverstand wird nur vermerkt. Eine neue Datei, die währenddessen umbenannt wurde, wird als Move nachgetragen; ist sie weg und hat keine Zeile, folgt ein Löschauftrag mit der erhaltenen Version.
+- Antwortet der Server auf einen Move wiederholt mit 5xx, während andere Anfragen gelingen, werden bei vorhandenem Zielordner die Dateien einzeln verschoben, sonst wird der Auftrag verlustfrei aufgegeben. Bei einem allgemeinen Ausfall wird nichts aufgegeben.
+- Ein 409 für einen Ordner-Move führt ebenfalls zum Verschieben einzeln, wenn der Ordner hier alles enthält, was der Server am Ziel hat.
+
 ## Referenzen
 
 - [ADR-0063](0063-verschieben-an-der-dateiidentitaet-erkennen.md)

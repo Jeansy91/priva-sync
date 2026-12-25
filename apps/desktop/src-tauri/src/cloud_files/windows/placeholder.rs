@@ -574,12 +574,15 @@ pub fn set_placeholder_identity(path: &Path, server_path: &str, mark_in_sync: bo
 /// goes through — unlike the custom property column, this does not crash
 /// Explorer (ADR-0020).
 pub fn mark_excluded(path: &Path, identity: &str) -> Result<()> {
-    match convert_to_placeholder(path, identity, true) {
+    match convert_to_placeholder(path, identity, false) {
         ConvertOutcome::Failed(e)        => return Err(e),
         ConvertOutcome::NotUnderSyncRoot => return Ok(()),
         ConvertOutcome::Succeeded | ConvertOutcome::AlreadyPlaceholder => {}
     }
-    super::status::set_pinned(path)
+    // Pinned first: in sync and unpinned, Windows may drop the bytes, and the
+    // server has none of an excluded file.
+    super::status::set_pinned(path)?;
+    super::status::mark_in_sync(path)
 }
 
 /// Trigger synchronous hydration of a dehydrated placeholder.

@@ -29,14 +29,75 @@ pub(crate) trait LocalFs: Send + Sync {
     fn locate(&self, root_dir: &Path, identity: &[u8]) -> Location;
     /// Whether the file's content exists on the server only.
     fn is_dehydrated(&self, path: &Path) -> bool;
+    /// Whether the file is a placeholder marked in sync, told without opening
+    /// it. `false` when that cannot be told.
+    fn is_in_sync(&self, path: &Path) -> bool;
     /// The server path stored in a placeholder's identity blob.
     fn placeholder_path(&self, path: &Path) -> Option<String>;
     /// Point a placeholder's identity blob at `rel`; no-op for anything else.
     fn retarget_placeholder(&self, path: &Path, rel: &str, mark_in_sync: bool) -> anyhow::Result<()>;
-    /// Make the file at `path` one whose bytes may be dropped: a placeholder
-    /// marked in sync. Only for a file the server has as it is. Windows clears
-    /// the mark on a rename, and a failed conversion leaves a plain file.
-    fn ready_to_free(&self, path: &Path, rel: &str) -> anyhow::Result<()>;
+    /// The file at `path`, kept from everyone else: what it is and what is done
+    /// to it concern the same file, whatever the user does. The gate holds back
+    /// this client only. Fails while another program has the file open.
+    fn hold<'a>(&'a self, path: &Path) -> anyhow::Result<Box<dyn Held + 'a>>;
+}
+
+/// A file [`LocalFs::hold`] keeps to itself.
+pub(crate) trait Held {
+    fn identity(&self) -> &[u8];
+    fn size(&self) -> i64;
+    /// Seconds since 1970.
+    fn mtime(&self) -> i64;
+    /// Make it a placeholder for `rel` marked in sync, which lets Windows drop
+    /// its bytes: only for a file the server has as it is.
+    fn mark_in_sync(&mut self, rel: &str) -> anyhow::Result<()>;
+    /// [`Held::mark_in_sync`], then drop the bytes.
+    fn free(&mut self, rel: &str) -> anyhow::Result<()>;
+}
+
+fn seconds(meta: &std::fs::Metadata) -> i64 {
+    meta.modified().ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// [`Held`] on the real file system.
+struct SystemHeld {
+    identity: Vec<u8>,
+    size:     i64,
+    mtime:    i64,
+    #[cfg(windows)]
+    file:     cloud_files::Exclusive,
+}
+
+impl Held for SystemHeld {
+    fn identity(&self) -> &[u8] {
+        &self.identity
+    }
+    fn size(&self) -> i64 {
+        self.size
+    }
+    fn mtime(&self) -> i64 {
+        self.mtime
+    }
+    fn mark_in_sync(&mut self, rel: &str) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        return self.file.mark_in_sync(rel);
+        #[cfg(not(windows))]
+        {
+            let _ = rel;
+            Ok(())
+        }
+    }
+    fn free(&mut self, rel: &str) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        return self.file.free(rel);
+        #[cfg(not(windows))]
+        {
+            let _ = rel;
+            Ok(())
+        }
+    }
 }
 
 /// [`LocalFs::locate`], believed only when the file really is where it says:
@@ -80,18 +141,35 @@ impl LocalFs for SystemFs {
     fn is_dehydrated(&self, path: &Path) -> bool {
         cloud_files::is_dehydrated(path)
     }
+    fn is_in_sync(&self, path: &Path) -> bool {
+        cloud_files::is_in_sync(path)
+    }
     fn placeholder_path(&self, path: &Path) -> Option<String> {
         cloud_files::placeholder_identity(path)
     }
     fn retarget_placeholder(&self, path: &Path, rel: &str, mark_in_sync: bool) -> anyhow::Result<()> {
         cloud_files::set_placeholder_identity(path, rel, mark_in_sync)
     }
-    fn ready_to_free(&self, path: &Path, rel: &str) -> anyhow::Result<()> {
-        match cloud_files::convert_to_placeholder(path, rel, true) {
-            cloud_files::ConvertOutcome::Succeeded => Ok(()),
-            cloud_files::ConvertOutcome::AlreadyPlaceholder => cloud_files::mark_in_sync(path),
-            cloud_files::ConvertOutcome::NotUnderSyncRoot => anyhow::bail!("the sync folder is not ready"),
-            cloud_files::ConvertOutcome::Failed(e) => Err(e),
+    fn hold<'a>(&'a self, path: &Path) -> anyhow::Result<Box<dyn Held + 'a>> {
+        #[cfg(windows)]
+        {
+            let file = cloud_files::Exclusive::open(path)?;
+            let meta = file.metadata()?;
+            Ok(Box::new(SystemHeld {
+                identity: file.identity()?,
+                size:     meta.len() as i64,
+                mtime:    seconds(&meta),
+                file,
+            }))
+        }
+        #[cfg(not(windows))]
+        {
+            let meta = path.metadata()?;
+            Ok(Box::new(SystemHeld {
+                identity: crate::identity::read(path)?,
+                size:     meta.len() as i64,
+                mtime:    seconds(&meta),
+            }))
         }
     }
 }
@@ -111,14 +189,17 @@ impl LocalFs for NoLocate {
     fn is_dehydrated(&self, _path: &Path) -> bool {
         false
     }
+    fn is_in_sync(&self, _path: &Path) -> bool {
+        false
+    }
     fn placeholder_path(&self, _path: &Path) -> Option<String> {
         None
     }
     fn retarget_placeholder(&self, _path: &Path, _rel: &str, _mark: bool) -> anyhow::Result<()> {
         Ok(())
     }
-    fn ready_to_free(&self, _path: &Path, _rel: &str) -> anyhow::Result<()> {
-        Ok(())
+    fn hold<'a>(&'a self, path: &Path) -> anyhow::Result<Box<dyn Held + 'a>> {
+        SystemFs.hold(path)
     }
 }
 
@@ -138,6 +219,66 @@ pub(crate) struct FakeFs {
     pub refuse:     std::sync::atomic::AtomicBool,
     /// Where the next search for an identity wrongly finds it, once.
     pub stale:      std::sync::Mutex<std::collections::HashMap<Vec<u8>, PathBuf>>,
+    /// What the user does while the client is in the middle of something.
+    pub race:       std::sync::Mutex<Option<Race>>,
+    /// How often a file was taken exclusively.
+    pub holds:      std::sync::atomic::AtomicUsize,
+    /// Files held exclusively right now.
+    holding:        std::sync::atomic::AtomicUsize,
+    /// The files "free up space" dropped the bytes of.
+    pub freed:      std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+#[cfg(test)]
+struct FakeHeld<'a> {
+    fs:       &'a FakeFs,
+    identity: Vec<u8>,
+    size:     i64,
+    mtime:    i64,
+}
+
+#[cfg(test)]
+impl Held for FakeHeld<'_> {
+    fn identity(&self) -> &[u8] {
+        &self.identity
+    }
+    fn size(&self) -> i64 {
+        self.size
+    }
+    fn mtime(&self) -> i64 {
+        self.mtime
+    }
+    fn mark_in_sync(&mut self, rel: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.fs.refuse.load(std::sync::atomic::Ordering::Relaxed), "refused");
+        self.fs.marked.lock().unwrap().insert(self.identity.clone(), true);
+        self.fs.blobs.lock().unwrap().entry(self.identity.clone()).or_insert_with(|| rel.to_string());
+        Ok(())
+    }
+    fn free(&mut self, rel: &str) -> anyhow::Result<()> {
+        self.mark_in_sync(rel)?;
+        if self.fs.dehydrated.lock().unwrap().insert(self.identity.clone()) {
+            self.fs.freed.lock().unwrap().push(self.identity.clone());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for FakeHeld<'_> {
+    fn drop(&mut self) {
+        self.fs.holding.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// After `reads` more identity reads the file at `from` replaces the one at
+/// `to`, which is put away as `bin`.
+#[cfg(test)]
+pub(crate) struct Race {
+    pub reads: usize,
+    pub from:  PathBuf,
+    pub to:    PathBuf,
+    pub bin:   PathBuf,
+    pub done:  bool,
 }
 
 #[cfg(test)]
@@ -150,6 +291,10 @@ impl FakeFs {
             marked:     Default::default(),
             refuse:     Default::default(),
             stale:      Default::default(),
+            race:       Default::default(),
+            holding:    Default::default(),
+            freed:      Default::default(),
+            holds:      Default::default(),
             identity_reads: Default::default(),
         }
     }
@@ -170,7 +315,19 @@ impl LocalFs for FakeFs {
     }
     fn identity(&self, path: &Path) -> io::Result<Vec<u8>> {
         self.identity_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        crate::identity::read(path)
+        let answer = crate::identity::read(path);
+        // Strikes after the answer: what was just read is outdated at once.
+        if let Some(race) = self.race.lock().unwrap().as_mut().filter(|r| !r.done) {
+            race.reads -= 1;
+            let held = self.holding.load(std::sync::atomic::Ordering::SeqCst) > 0;
+            if race.reads == 0 && !held && race.from.is_file() && race.to.is_file() {
+                std::fs::rename(&race.to, &race.bin)?;
+                std::fs::rename(&race.from, &race.to)?;
+                race.done = true;
+            }
+            race.reads = race.reads.max(1);
+        }
+        answer
     }
     fn locate(&self, _root_dir: &Path, identity: &[u8]) -> Location {
         if let Some(old) = self.stale.lock().unwrap().remove(identity) {
@@ -185,6 +342,9 @@ impl LocalFs for FakeFs {
     fn is_dehydrated(&self, path: &Path) -> bool {
         crate::identity::read(path).is_ok_and(|id| self.dehydrated.lock().unwrap().contains(&id))
     }
+    fn is_in_sync(&self, path: &Path) -> bool {
+        crate::identity::read(path).is_ok_and(|id| self.marked.lock().unwrap().get(&id) == Some(&true))
+    }
     fn placeholder_path(&self, path: &Path) -> Option<String> {
         let id = crate::identity::read(path).ok()?;
         self.blobs.lock().unwrap().get(&id).cloned()
@@ -198,11 +358,12 @@ impl LocalFs for FakeFs {
         }
         Ok(())
     }
-    fn ready_to_free(&self, path: &Path, rel: &str) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.refuse.load(std::sync::atomic::Ordering::Relaxed), "refused");
-        let id = self.identity(path)?;
-        self.marked.lock().unwrap().insert(id.clone(), true);
-        self.blobs.lock().unwrap().entry(id).or_insert_with(|| rel.to_string());
-        Ok(())
+    fn hold<'a>(&'a self, path: &Path) -> anyhow::Result<Box<dyn Held + 'a>> {
+        let meta = path.metadata()?;
+        let identity = crate::identity::read(path)?;
+        // As on Windows: nothing replaces the file while it is held.
+        self.holding.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.holds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Box::new(FakeHeld { fs: self, identity, size: meta.len() as i64, mtime: seconds(&meta) }))
     }
 }

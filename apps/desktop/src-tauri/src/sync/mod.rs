@@ -517,7 +517,7 @@ pub(crate) fn adopt_server_files(
 /// filesystem without identities leaves the row as it is.
 pub(crate) fn refresh_identity(db: &LocalDb, root_id: &str, rel: &str, path: &Path) {
     if let Ok(identity) = crate::identity::read(path) {
-        if let Err(e) = db.set_file_identity(root_id, rel, &identity) {
+        if let Err(e) = moves::take_identity(db, &local_fs::SystemFs, root_id, rel, path, &identity) {
             warn!("cannot record the file identity of '{rel}': {e:#}");
         }
     }

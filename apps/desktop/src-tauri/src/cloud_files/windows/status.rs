@@ -8,13 +8,15 @@ use anyhow::{Context, Result};
 
 use windows::core::PCWSTR;
 use windows::Win32::Storage::CloudFilters::{
-    CfSetInSyncState, CfSetPinState,
+    CfGetPlaceholderStateFromAttributeTag, CfSetInSyncState, CfSetPinState,
+    CF_PLACEHOLDER_STATE_INVALID, CF_PLACEHOLDER_STATE_IN_SYNC, CF_PLACEHOLDER_STATE_PLACEHOLDER,
     CF_IN_SYNC_STATE_IN_SYNC, CF_IN_SYNC_STATE_NOT_IN_SYNC,
     CF_PIN_STATE_PINNED, CF_PIN_STATE_UNPINNED,
     CF_SET_IN_SYNC_FLAG_NONE, CF_SET_PIN_FLAG_NONE,
 };
 use windows::Win32::Storage::FileSystem::{
-    GetFileAttributesW, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+    FindClose, FindFirstFileW, GetFileAttributesW, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+    WIN32_FIND_DATAW,
 };
 
 use super::{to_hstring, with_handle};
@@ -56,6 +58,19 @@ pub fn set_unpinned(path: &Path) -> Result<()> {
         CfSetPinState(h, CF_PIN_STATE_UNPINNED, CF_SET_PIN_FLAG_NONE, None)
             .context("CfSetPinState(UNPINNED)")
     })
+}
+
+/// Whether the file at `path` is a placeholder marked in sync, asked through
+/// its directory entry: nothing opens the file. `false` when in doubt, also
+/// when the process's placeholder compatibility mode hides the reparse data.
+pub fn is_in_sync(path: &Path) -> bool {
+    let Ok(path_w) = to_hstring(path) else { return false };
+    let mut data = WIN32_FIND_DATAW::default();
+    let Ok(find) = (unsafe { FindFirstFileW(PCWSTR(path_w.as_ptr()), &mut data) }) else { return false };
+    let _ = unsafe { FindClose(find) };
+    let state = unsafe { CfGetPlaceholderStateFromAttributeTag(data.dwFileAttributes, data.dwReserved0) };
+    let wanted = CF_PLACEHOLDER_STATE_PLACEHOLDER.0 | CF_PLACEHOLDER_STATE_IN_SYNC.0;
+    state != CF_PLACEHOLDER_STATE_INVALID && state.0 & wanted == wanted
 }
 
 pub fn is_dehydrated(path: &Path) -> bool {

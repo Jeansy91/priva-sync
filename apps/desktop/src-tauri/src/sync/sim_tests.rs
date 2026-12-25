@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex};
 
 use super::events::{record_rename, stage_delete, stage_dir_created_with, stage_upload_with, RenameStep};
 use super::ignore::IgnoreMatcher;
-use super::local_fs::{FakeFs, LocalFs};
+use super::local_fs::{FakeFs, LocalFs, Race};
 use super::moves;
 use super::predicates::{detect_renames, merge_prefix_moves};
 use super::reconcile::{
@@ -379,6 +379,17 @@ struct Case {
     /// Draws for late events and outdated searches, apart from `rng` so that a
     /// seed's scenario stays what it is.
     late:     Rng,
+    /// Draws for users acting within a step of the client.
+    race:     Rng,
+    /// The file and its target of the race that is armed.
+    racing:   Option<(String, String)>,
+    /// What was uploaded from a file that was renamed or deleted before the
+    /// answer: the server must keep no copy of it where the user has none.
+    raced:    Vec<Vec<u8>>,
+    /// Rows seeded without an identity, and whether a race struck: such a row
+    /// may have taken another file's, and then stays open, its copy kept.
+    legacy:   Vec<String>,
+    struck:   bool,
     log:      Vec<String>,
 }
 
@@ -429,6 +440,7 @@ impl Case {
             removes: Default::default(), intended: BTreeMap::new(), events: VecDeque::new(),
             faults: Vec::new(), loose: ops.folder_rename || ops.in_flight, cursor: 0, ops, users: 0, retry: Vec::new(), names: 0, rng, log: Vec::new(),
             late: Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1),
+            race: Rng(seed.wrapping_mul(0x8CB9_2BA7_2F3D_8DD7) | 1), racing: None, raced: Vec::new(), legacy: Vec::new(), struck: false,
             requests: Some(requests), flight: Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407) | 1),
         };
         let mut paths = FILES.to_vec();
@@ -470,6 +482,7 @@ impl Case {
         let legacy = self.rng.chance(15);
         let stale = self.rng.chance(15) && (!legacy || !online);
         if legacy {
+            self.legacy.push(rel.to_string());
             // A row without an identity gets an mtime no other file has. A
             // plain file of the same size and mtime standing at its path is
             // taken for it unread -- by design: reading all of them at the
@@ -657,6 +670,43 @@ impl Case {
         }
     }
 
+    /// Now and then a file replaces another while the client is in the middle
+    /// of a step: its next look at the disk differs from the last one.
+    fn arm_race(&mut self, to: Option<String>) {
+        if !self.race.chance(12) || self.fs.race.lock().unwrap().is_some() {
+            return;
+        }
+        let files = self.files();
+        let Some(to) = to.filter(|t| files.contains(t)).or_else(|| self.race.pick(&files)) else { return };
+        let others: Vec<String> = files.iter().filter(|f| **f != to).cloned().collect();
+        let Some(from) = self.race.pick(&others) else { return };
+        self.names += 1;
+        let race = Race {
+            reads: 1 + self.race.below(4),
+            from:  self.abs(&from),
+            to:    self.abs(&to),
+            bin:   self.bin.join(format!("{}", self.names)),
+            done:  false,
+        };
+        *self.fs.race.lock().unwrap() = Some(race);
+        self.racing = Some((from, to));
+    }
+
+    /// Note what the race did, if it came to it.
+    fn end_race(&mut self) {
+        let Some(race) = self.fs.race.lock().unwrap().take() else { return };
+        let Some((from, to)) = self.racing.take() else { return };
+        if !race.done {
+            return;
+        }
+        self.struck = true;
+        self.log.push(format!("  (meanwhile the user replaced {to} by {from})"));
+        let content = self.intended.remove(&from).unwrap();
+        self.intended.insert(to.clone(), content);
+        self.events.push_back(Event::Deleted(to.clone()));
+        self.renamed(&from, &to);
+    }
+
     fn deliver(&mut self) {
         if self.events.is_empty() {
             return;
@@ -669,6 +719,11 @@ impl Case {
             self.events.push_back(event.clone());
         }
         self.log.push(format!("event: {event:?}"));
+        self.arm_race(match &event {
+            Event::Renamed(_, to) => Some(to.clone()),
+            Event::Deleted(_) => None,
+            Event::Upload(rel) | Event::Came(rel) => Some(rel.clone()),
+        });
         match event {
             Event::Renamed(from, to) => {
                 let (f, t) = (self.abs(&from), self.abs(&to));
@@ -686,6 +741,7 @@ impl Case {
             Event::Upload(rel) => self.upload_event(&rel),
             Event::Came(rel) => self.upload_event(&rel),
         }
+        self.end_race();
     }
 
     fn delete_event(&mut self, rel: &str) {
@@ -704,22 +760,16 @@ impl Case {
     /// "Free up space" on the whole folder; returns what it freed. Only a
     /// placeholder can become online-only.
     fn free_up(&self) -> Vec<Vec<u8>> {
-        let mut freed = Vec::new();
-        moves::free_up_with(&self.db, &*self.fs, &self.base, |path, is_dir| {
-            if !is_dir && self.fs.placeholder_path(path).is_some() {
-                let identity = self.fs.identity(path)?;
-                if self.fs.dehydrated.lock().unwrap().insert(identity.clone()) {
-                    freed.push(identity);
-                }
-            }
-            Ok(())
-        });
-        freed
+        self.fs.freed.lock().unwrap().clear();
+        moves::free_up_with(&self.db, &*self.fs, &self.base, |_, _| Ok(()));
+        std::mem::take(&mut *self.fs.freed.lock().unwrap())
     }
 
     fn walk(&mut self) {
         self.log.push("walk".into());
+        self.arm_race(None);
         reconcile_local_with(&self.db, &*self.fs, &self.root).unwrap();
+        self.end_race();
     }
 
     /// What the user, the watcher and the context menu do while the client
@@ -740,6 +790,35 @@ impl Case {
         if (self.loose || self.ops.events_only) && self.flight.chance(10) {
             self.log.push("  free up".into());
             self.free_up();
+        }
+    }
+
+    /// The user deletes or renames the very file whose upload is on its way,
+    /// and the watcher reports it before the answer comes.
+    fn meddle(&mut self, rel: &str) {
+        // A file in a folder without a row is one a walk does not see vanish.
+        let seen = rel.rsplit_once('/').is_none_or(|(dir, _)| {
+            dir.is_empty() || self.db.get_file("root-1", dir).unwrap().is_some()
+        });
+        if !self.ops.in_flight || !seen || !self.intended.contains_key(rel) || !self.abs(rel).is_file() || !self.race.chance(20) {
+            return;
+        }
+        match self.free().filter(|_| self.race.chance(50)) {
+            Some(to) => {
+                self.log.push(format!("  in flight: user: rename {rel} {to}"));
+                self.rename(rel, &to);
+                self.renamed(rel, &to);
+            }
+            None => {
+                self.log.push(format!("  in flight: user: delete {rel}"));
+                self.discard(rel);
+                self.intended.remove(rel);
+                self.events.push_back(Event::Deleted(rel.to_string()));
+            }
+        }
+        // Mostly reported at once; the file may still be on its way.
+        for _ in 0..self.race.below(3) {
+            self.deliver();
         }
     }
 
@@ -765,7 +844,15 @@ impl Case {
         self.log.push("resolve".into());
         let fs = self.fs.clone() as Arc<dyn LocalFs>;
         let (db, api, root) = (self.db.clone(), self.api.clone(), self.root.clone());
-        if self.while_asked(async move { resolve_disappeared_for_root(&db, &fs, &api, &root).await }).await.unwrap() {
+        // Not with requests in flight: the user acts between those anyway.
+        if !self.ops.in_flight {
+            self.arm_race(None);
+        }
+        let walk = self.while_asked(async move { resolve_disappeared_for_root(&db, &fs, &api, &root).await }).await.unwrap();
+        if !self.ops.in_flight {
+            self.end_race();
+        }
+        if walk {
             self.walk();
         }
     }
@@ -832,6 +919,10 @@ impl Case {
                 s.upload(&file.path, &content, file.server_version)
             };
             self.in_between();
+            self.meddle(&file.path);
+            if outcome.is_ok() && !(path.is_file() && self.fs.identity(&path).ok() == identity) {
+                self.raced.push(content.clone());
+            }
             // The file the answer is about, wherever it is now.
             let at = |case: &Case, rel: &str| {
                 let path = case.abs(rel);
@@ -1106,12 +1197,65 @@ impl Case {
         (rows, self.server.lock().unwrap().seq, self.db.list_moves("root-1").unwrap().len())
     }
 
+    /// One file is one row the server has.
+    fn check_one_row_per_file(&self) -> Result<(), Failure> {
+        let mut seen = BTreeMap::new();
+        for row in self.db.list_all_files("root-1").unwrap() {
+            let known = row.server_version >= 0 || row.server_hash.is_some()
+                || (row.is_dir && row.sync_status != SyncStatus::Pending);
+            // Kept by a copy the server holds of a file that has moved on.
+            if self.left_open(&row.path, &row.sync_status) {
+                continue;
+            }
+            // By events alone a row whose own file is not at its path may wait
+            // for a walk.
+            if self.ops.events_only && self.fs.identity(&self.abs(&row.path)).ok() != row.file_identity {
+                continue;
+            }
+            let Some(identity) = row.file_identity.filter(|_| known) else { continue };
+            if let Some(other) = seen.insert(identity, row.path.clone()) {
+                return Err(format!("rows {other} and {} name one file", row.path));
+            }
+        }
+        Ok(())
+    }
+
+    /// Deleted or renamed during its upload: the server has it where the user
+    /// has it, and nowhere else.
+    fn check_no_copy_left(&self) -> Result<(), Failure> {
+        let server: BTreeMap<String, Vec<u8>> = self.server.lock().unwrap().rows.iter()
+            .filter(|r| !r.deleted && !r.is_dir)
+            .map(|r| (r.path.clone(), r.content.clone()))
+            .collect();
+        for content in &self.raced {
+            let at = |m: &BTreeMap<String, Vec<u8>>| -> Vec<String> {
+                m.iter().filter(|(_, c)| *c == content).map(|(p, _)| p.clone()).collect()
+            };
+            if at(&server).iter().any(|p| !at(&self.intended).contains(p)) {
+                return Err(format!(
+                    "the server keeps {} at {:?}, the user has it at {:?}",
+                    String::from_utf8_lossy(content), at(&server), at(&self.intended),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A row without a file that may stay, by the server's copy of it.
+    fn left_open(&self, path: &str, status: &SyncStatus) -> bool {
+        *status == SyncStatus::Disappeared
+            && !self.abs(path).exists()
+            && (self.ops.in_flight || (self.struck && self.legacy.iter().any(|p| p == path)))
+    }
+
     fn check_end(&mut self) -> Result<(), Failure> {
         self.check_step()?;
         let text = |m: &BTreeMap<String, Vec<u8>>| {
             m.iter().map(|(k, v)| format!("{k}={}", String::from_utf8_lossy(v))).collect::<Vec<_>>().join(" ")
         };
         let disk = self.disk();
+        self.check_one_row_per_file()?;
+        self.check_no_copy_left()?;
         if self.ops.events_only && std::env::var_os("SIM_COMPLETE").is_none() {
             return self.check_openable(&disk);
         }
@@ -1126,7 +1270,9 @@ impl Case {
             if let Some((rel, _)) = self.intended.iter().find(|(_, c)| !server.values().any(|s| s == *c)) {
                 return Err(format!("{rel} never reached the server: {}", text(&server)));
             }
-        } else if server != self.intended {
+        } else if server.iter().any(|(p, c)| {
+            self.intended.get(p) != Some(c) && !self.left_open(p, &SyncStatus::Disappeared)
+        }) || self.intended.iter().any(|(p, c)| server.get(p) != Some(c)) {
             return Err(format!("server has {} / user made {}", text(&server), text(&self.intended)));
         }
         self.check_openable(&disk)?;
@@ -1138,7 +1284,7 @@ impl Case {
             .filter(|r| r.1 != SyncStatus::Synced || !self.abs(&r.0).exists())
             // With requests in flight, a copy the server keeps of a file that
             // has moved on may stay on the books: left over, not lost.
-            .filter(|r| !(self.ops.in_flight && r.1 == SyncStatus::Disappeared && !self.abs(&r.0).exists()))
+            .filter(|r| !self.left_open(&r.0, &r.1))
             .collect();
         if !open.is_empty() || moves > 0 {
             return Err(format!("rows left open {open:?}, {moves} journal entries"));
@@ -1222,6 +1368,9 @@ impl Case {
                 9 if !self.ops.events_only && self.rng.chance(40) => self.walk(),
                 10 if !self.ops.events_only && self.rng.chance(20) && !self.events.is_empty() => {
                     self.log.push("events lost".into());
+                    // A walk does not see a file vanish with a folder that has
+                    // no row of its own (ADR-0100).
+                    self.raced.clear();
                     self.events.clear();
                 }
                 _ => {}
@@ -1251,6 +1400,11 @@ impl Case {
         self.log.push("settle".into());
         let mut before = self.state();
         for round in 0..14 {
+            // What a race left to report is reported like everything else.
+            for _ in 0..self.events.len() {
+                self.deliver();
+                self.check_step()?;
+            }
             if !self.ops.events_only {
                 self.walk();
             }

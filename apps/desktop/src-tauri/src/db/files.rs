@@ -599,11 +599,14 @@ impl LocalDb {
         }
     }
 
+    /// A row that is missing or to be deleted stays so: what the server has is
+    /// noted, the delete goes on.
     pub fn set_synced(&self, sync_root_id: &str, path: &str, server_hash: &[u8]) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE local_files
-             SET sync_status   = 'synced',
+             SET sync_status   = CASE WHEN sync_status IN ('disappeared', 'pending_delete')
+                                      THEN sync_status ELSE 'synced' END,
                  server_hash   = ?1,
                  last_error    = NULL,
                  attempt_count = 0,
@@ -660,7 +663,8 @@ impl LocalDb {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE local_files
-             SET sync_status   = 'synced',
+             SET sync_status   = CASE WHEN sync_status IN ('disappeared', 'pending_delete')
+                                      THEN sync_status ELSE 'synced' END,
                  server_hash   = ?1,
                  server_version = ?2,
                  last_error    = NULL,

@@ -160,6 +160,9 @@ impl ApiSnapshot {
         if matches!(status.as_u16(), 400 | 403 | 422) {
             return Ok(MoveOutcome::Rejected(status.as_u16()));
         }
+        if status.is_server_error() {
+            return Ok(MoveOutcome::ServerFault(status.as_u16()));
+        }
         check_status(status, "move file")?;
         Ok(MoveOutcome::Moved)
     }
