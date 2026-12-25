@@ -8,13 +8,13 @@
 use crate::db::SyncStatus;
 use std::sync::{Arc, Mutex};
 use tauri::{
-    image::Image,
     menu::{IconMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconEvent},
     AppHandle, Emitter, Manager, Wry,
 };
 
 use crate::db::{LocalDb, SyncRootEntry};
+use crate::tray_icons::TrayState;
 use crate::{deeplink, tray_menu, updater};
 
 /// Reads the UI language from LocalDb. `language` is the explicit user choice
@@ -153,12 +153,12 @@ pub(crate) fn rebuild_menu(app: &AppHandle) -> tauri::Result<()> {
     }
 
     // ── Full build ────────────────────────────────────────────────────────
-    // Icons for the context menu. Reuse the existing tray icons (small
-    // enough) and decode once per rebuild — no cache needed now that a
-    // rebuild only happens on a structural change.
-    let icon_idle     = Image::from_bytes(include_bytes!("../icons/tray-icon.png"))     .ok();
-    let icon_syncing  = Image::from_bytes(include_bytes!("../icons/tray-syncing.png"))  .ok();
-    let icon_conflict = Image::from_bytes(include_bytes!("../icons/tray-conflict.png")) .ok();
+    // Icons for the context menu. Reuse the tray icons and decode once per
+    // rebuild — no cache needed now that a rebuild only happens on a
+    // structural change.
+    let icon_idle     = TrayState::Idle.image().ok();
+    let icon_syncing  = TrayState::Syncing.image().ok();
+    let icon_conflict = TrayState::Conflict.image().ok();
 
     let label_open      = rust_i18n::t!("tray.open",       locale = lc).into_owned();
     let label_sync_now  = rust_i18n::t!("tray.syncNow",    locale = lc).into_owned();

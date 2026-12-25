@@ -23,6 +23,9 @@ make gen-events        # TS-Typen aus Go-SSE-Structs (tygo)
 make help              # alle Targets
 ```
 
+Logo und Icons entstehen aus den SVG-Vorlagen in `apps/desktop/src-tauri/icons/source/`;
+neu erzeugen mit `node scripts/render-icons.mjs` (ADR-0100).
+
 ## Tests
 
 ```bash
