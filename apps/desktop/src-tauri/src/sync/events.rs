@@ -352,6 +352,10 @@ pub(super) fn stage_upload_with(
         return Ok(None);
     }
     let meta = path.metadata()?;
+    // A folder reported as a rename's new name.
+    if meta.is_dir() {
+        return stage_dir_created_with(db, fs, root, path);
+    }
     if !is_row_file(base, path, &rel) {
         return Ok(None);
     }
@@ -484,7 +488,15 @@ pub(super) fn stage_dir_created_with(
     let is_empty = std::fs::read_dir(path)
         .map(|mut entries| entries.next().is_none())
         .unwrap_or(false);
-    if !is_empty || !is_row_file(base, path, &rel) {
+    if !is_row_file(base, path, &rel) {
+        return Ok(None);
+    }
+    if !is_empty {
+        // Without a row of its own this may be a folder that arrived whole,
+        // renamed or moved in: nothing else would report what it holds.
+        if db.get_file(&root.id, &rel)?.is_none() {
+            stage_contents(db, fs, root, path);
+        }
         return Ok(None);
     }
     // A directory the pull side just created is already known — staging it
@@ -506,6 +518,29 @@ pub(super) fn stage_dir_created_with(
         let _ = db.set_file_identity(&root.id, &rel, &identity);
     }
     Ok(Some(rel))
+}
+
+/// Stage everything in `dir` as if each entry had been reported.
+fn stage_contents(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let Ok(kind) = entry.file_type() else { continue };
+        let path = entry.path();
+        let staged = if kind.is_dir() {
+            stage_dir_created_with(db, fs, root, &path)
+        } else if kind.is_file() {
+            stage_upload_with(db, fs, root, &path)
+        } else {
+            continue;
+        };
+        match staged {
+            Ok(_) => {}
+            Err(e) if vanished_before_staging(&e) => {}
+            Err(e) => warn!("cannot stage '{}': {e:#}", path.display()),
+        }
+    }
 }
 
 #[cfg(test)]

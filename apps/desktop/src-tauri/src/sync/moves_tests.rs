@@ -2564,3 +2564,106 @@ async fn deleting_one_of_two_rows_meaning_one_file_is_not_sent() {
     let again = w.db.list_all_failed_server_changes().unwrap();
     assert_eq!(again.len(), 1, "{again:?}");
 }
+
+// ── a folder renamed and its old name taken again, by events alone ───────────
+
+/// "/alt" with two local files is renamed to "/alt-weg" and a new "/alt" with a
+/// new "d0.txt" made at once. Windows reports a removal and new entries, never
+/// the pair; no walk runs. `pause`: the rename is handled before the new folder
+/// exists. `file_first`: the new file is handled before the renamed folder.
+/// `rows`: whether the old folder has a row of its own.
+async fn renamed_and_reused(pause: bool, file_first: bool, d0_online: bool, rows: bool) {
+    let case = format!("pause {pause}, file first {file_first}, online {d0_online}, folder row {rows}");
+    let mut w = World::new().await;
+    if rows {
+        w.folder("/alt", true);
+    }
+    w.file_with("/alt/d0.txt", "old d0", d0_online, true);
+    w.file_with("/alt/d1.txt", "old d1", false, true);
+    let ids = ["/alt/d0.txt", "/alt/d1.txt"].map(|rel| identity_of(&w, rel).unwrap());
+    let sent = w.server.mock("PATCH", FILES).with_status(200).expect_at_least(1).create_async().await;
+    let delete = w.no_delete().await;
+
+    w.mv("/alt", "/alt-weg");
+    if pause {
+        w.gone("/alt");
+        w.came("/alt-weg");
+    }
+    std::fs::create_dir(w.abs("/alt")).unwrap();
+    std::fs::write(w.abs("/alt/d0.txt"), "new d0, longer").unwrap();
+    if !pause {
+        w.gone("/alt");
+        if file_first {
+            w.came("/alt/d0.txt");
+        }
+        w.came("/alt-weg");
+    }
+    w.came("/alt");
+    w.came("/alt/d0.txt");
+    for _ in 0..3 {
+        moves::resolve_vacated(&w.db, &*w.fs, &w.root).unwrap();
+        moves::execute_moves(&w.db, &w.api, &(w.fs.clone() as Arc<dyn LocalFs>), &w.root).await.unwrap();
+    }
+
+    sent.assert_async().await;
+    delete.assert_async().await;
+    assert!(w.db.list_moves("root-1").unwrap().is_empty(), "{case}");
+    let all = w.db.list_all_files("root-1").unwrap();
+    for (rel, id) in ["/alt-weg/d0.txt", "/alt-weg/d1.txt"].iter().zip(ids) {
+        let row = w.db.get_file("root-1", rel).unwrap().unwrap_or_else(|| panic!("{case}: {all:?}"));
+        assert_eq!(row.file_identity, Some(id), "{case}: {rel}");
+        assert!(row.server_version >= 0, "{case}: {rel}");
+    }
+    // The new file is a new one to the server: it writes over nothing.
+    let new = w.db.get_file("root-1", "/alt/d0.txt").unwrap().unwrap_or_else(|| panic!("{case}: {all:?}"));
+    assert_eq!((new.sync_status, new.server_version), (SyncStatus::Pending, -1), "{case}");
+    assert!(w.db.get_file("root-1", "/alt/d1.txt").unwrap().is_none(), "{case}: {all:?}");
+}
+
+#[tokio::test]
+async fn a_renamed_folder_whose_name_is_taken_again_is_followed_by_events_alone() {
+    for rows in [true, false] {
+        for d0_online in [false, true] {
+            renamed_and_reused(true, false, d0_online, rows).await;
+            renamed_and_reused(false, false, d0_online, rows).await;
+            renamed_and_reused(false, true, d0_online, rows).await;
+        }
+    }
+}
+
+// ── "free up space" ──────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn only_what_the_server_has_is_freed_up() {
+    let w = World::new().await;
+    w.folder("/d", true);
+    w.hydrated("/d/synced.bin");
+    w.hydrated("/d/edited.bin");
+    w.hydrated("/d/queued.bin");
+    w.hydrated("/d/replaced.bin");
+    std::fs::write(w.abs("/d/edited.bin"), "edited since, longer").unwrap();
+    w.db.set_status("root-1", "/d/queued.bin", SyncStatus::Pending).unwrap();
+    std::fs::write(w.abs("/d/other"), "content of /d/replaced.bin").unwrap();
+    std::fs::rename(w.abs("/d/other"), w.abs("/d/replaced.bin")).unwrap();
+    std::fs::write(w.abs("/d/unknown.bin"), "no row").unwrap();
+    w.folder("/e", true);
+    w.hydrated("/e/synced.bin");
+
+    let free = |path: &str| {
+        let mut freed = Vec::new();
+        let kept = moves::free_up_with(&w.db, &*w.fs, &w.abs(path), |at, _| {
+            let rel = at.strip_prefix(&w.root.local_path).unwrap().to_string_lossy().replace('\\', "/");
+            freed.push(format!("/{rel}"));
+            Ok(())
+        });
+        freed.sort();
+        (freed, kept.unsynced)
+    };
+    // The folder holding what stayed is not unpinned as a whole.
+    assert_eq!(free("/d"), (vec!["/d/synced.bin".into()], 4));
+    assert_eq!(free("/e"), (vec!["/e".into(), "/e/synced.bin".into()], 0));
+
+    // Nothing while a row is still looking for its file.
+    w.db.mark_disappeared("root-1", "/d/synced.bin").unwrap();
+    assert_eq!(free("/e"), (vec![], 1));
+}

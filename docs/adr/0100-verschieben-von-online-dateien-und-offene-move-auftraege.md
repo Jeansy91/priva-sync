@@ -267,9 +267,36 @@ Ordner-Umbenennung 38 Fehlschläge (siehe unten; nach der letzten Korrektur nur
 die zuvor gescheiterten Seeds erneut geprüft).
 Mit der gemeinsamen Sperre über 20.000 Szenarien: ohne Ordner-Umbenennung alle
 richtig, mit ihr 2 Fehlschläge (offene Zeilen, kein Inhalt verloren).
+Seit das Modell Umbenennungen auch wie Windows meldet und alte Ordnernamen
+sofort neu benutzt: mit Ordner-Umbenennung 6 von 20.000, davon 4 auch ohne die
+Abschnitte unten, darunter eine verlorene Datei (Seed 4704).
+
+**Ordner umbenannt, alter Name sofort neu benutzt.** Windows meldet eine
+Umbenennung als Entfernen und neuen Eintrag, nie als Paar. Die Identität eines
+Ordners entsteht nicht durch Kopieren: Trägt die Zeile sie, ist der Ordner an
+ihrem Pfad nur ein gleichnamiger neuer. Eine lokale Datei, die unter demselben
+Namen in einem anderen Ordner liegt, während eine neue an ihrem Pfad steht, ist
+dann mit ihrem Ordner gewandert und kein Editor-Speichern, wenn dieser Ordner
+nach Identität der alte ist oder der Server darin noch nichts hat. Ein nicht
+leerer Ordner ohne Zeile, der gemeldet wird, wird samt Inhalt vorgemerkt.
+
+**„Speicherplatz freigeben“** im Menü leert eine Datei nur, wenn ihre Zeile
+synced ist, ihre Identität, Größe und mtime passen, der Server den Inhalt hat,
+kein Auftrag sie betrifft, keine zweite Zeile dieselbe Datei meint und im
+Sync-Ordner keine Zeile auf ihre Datei wartet (sonst ließ sich im Zufallstest
+eine Datei mit fremdem Inhalt öffnen). Der Rest wird ausgelassen und gemeldet.
+Das Freigeben durch den Explorer selbst und durch die Speicheroptimierung von
+Windows geht am Client vorbei.
 
 Bekannte Lücken:
 
+- **Nur mit Ereignissen** bleibt im Zufallstest ein Teil der Szenarien bis zum
+  nächsten Walk unvollständig (von 2.000: ohne Ordner-Umbenennung 8, mit ihr 27;
+  `SIM_COMPLETE=1`).
+- **Eine einzige Datei in einem Ordner ohne Zeile**, in den schon anderes
+  gewandert ist, gilt weiter als Editor-Speichern.
+- **Eine offene Zeile, die nie entschieden wird** (`Hold`), sperrt das Freigeben
+  im ganzen Sync-Ordner.
 - **Weiterbewegt nach der Prüfung:** Eine Antwort der Suche nach der Identität
   gilt nur, wenn die Datei beim Nachlesen dort liegt. Was der Benutzer zwischen
   diesem Nachlesen und der Verwendung bewegt, sieht niemand.

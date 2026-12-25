@@ -34,4 +34,5 @@ contextmenu:
   resolveConflict: Konflikt auflösen
   keepOnDevice: Immer auf diesem Gerät behalten
   freeUpSpace: Speicherplatz freigeben
+  notFreed: "%{count} Datei(en) wurden nicht freigegeben, weil sie noch nicht vollständig synchronisiert sind."
   synchronize: Synchronisieren

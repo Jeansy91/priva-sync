@@ -8,6 +8,20 @@
 //! transfer of one upload or delete, and downloads of live feed entries (this
 //! user is the only writer, so there is nothing to fetch).
 //!
+//! "Free up space" is used on everything at the end. After a folder rename
+//! the old name is often taken again at once, and the rename may be reported as
+//! Windows does, as a removal and a new entry.
+//!
+//! In the `events_only` runs no walk happens that the client does not ask for
+//! itself (at its start, and where the resolve step needs one), renames are
+//! only ever reported the Windows way, and every event arrives, in order. They
+//! are held to every online-only file opening as itself. `SIM_COMPLETE=1` asks
+//! them for a complete server and a row per file too, which they fail: a walk
+//! is what finishes some cases (ADR-0100).
+//!
+//! In the runs held to contents only and those by events, "free up space" also
+//! strikes between any two steps.
+//!
 //! Rename events come twice at times, and a search by identity may answer with a
 //! file's previous place, once, in the client step right after the move.
 //!
@@ -292,12 +306,16 @@ enum Event {
     Renamed(String, String),
     Deleted(String),
     Upload(String),
+    /// The new name of a rename, the old one being reported on its own.
+    Came(String),
 }
 
 /// What the harness is told to leave out, to tell causes apart.
 #[derive(Clone, Copy, Default)]
 struct Ops {
     folder_rename: bool,
+    /// Nothing but what the watcher reports, as long as the client runs.
+    events_only:   bool,
 }
 
 /// What became of a live entry.
@@ -484,6 +502,11 @@ impl Case {
 
     /// A rename as the watcher may report it: as one, or as two events.
     fn renamed(&mut self, from: &str, to: &str) {
+        if self.ops.events_only || (self.ops.folder_rename && self.late.chance(30)) {
+            self.events.push_back(Event::Deleted(from.into()));
+            self.events.push_back(Event::Came(to.into()));
+            return;
+        }
         if self.rng.chance(60) {
             self.events.push_back(Event::Renamed(from.into(), to.into()));
         } else {
@@ -585,11 +608,30 @@ impl Case {
                 self.log.push(format!("user: rename folder {from} {to}"));
                 std::fs::rename(self.abs(from), self.abs(to)).unwrap();
                 let moved: Vec<String> = self.intended.keys().filter(|k| under(k, from)).cloned().collect();
-                for path in moved {
-                    let content = self.intended.remove(&path).unwrap();
+                for path in &moved {
+                    let content = self.intended.remove(path).unwrap();
                     self.intended.insert(format!("{to}{}", &path[from.len()..]), content);
                 }
-                self.renamed(from, to);
+                // The old name is taken again at once, before or after the
+                // rename is noticed.
+                let again = (!moved.is_empty() && self.late.chance(50)).then(|| moved[self.late.below(moved.len())].clone());
+                let first = self.late.chance(50);
+                if !first {
+                    self.renamed(from, to);
+                }
+                if let Some(path) = again {
+                    let content = self.content();
+                    self.log.push(format!("user: create {path} {} (old folder name again)", String::from_utf8_lossy(&content)));
+                    self.write(&path, &content);
+                    self.intended.insert(path.clone(), content);
+                    if first {
+                        self.renamed(from, to);
+                    }
+                    self.events.push_back(Event::Came(from.into()));
+                    self.events.push_back(Event::Upload(path));
+                } else if first {
+                    self.renamed(from, to);
+                }
             }
         }
     }
@@ -599,7 +641,7 @@ impl Case {
             return;
         }
         // Mostly in order.
-        let i = if self.rng.chance(20) { self.rng.below(self.events.len()) } else { 0 };
+        let i = if !self.ops.events_only && self.rng.chance(20) { self.rng.below(self.events.len()) } else { 0 };
         let event = self.events.remove(i).unwrap();
         // A rename is at times reported again, long after.
         if matches!(event, Event::Renamed(..)) && self.late.chance(10) {
@@ -621,6 +663,7 @@ impl Case {
             }
             Event::Deleted(rel) => self.delete_event(&rel),
             Event::Upload(rel) => self.upload_event(&rel),
+            Event::Came(rel) => self.upload_event(&rel),
         }
     }
 
@@ -635,6 +678,22 @@ impl Case {
         } else if path.exists() {
             let _ = stage_upload_with(&self.db, &*self.fs, &self.root, &path);
         }
+    }
+
+    /// "Free up space" on the whole folder; returns what it freed. Only a
+    /// placeholder can become online-only.
+    fn free_up(&self) -> Vec<Vec<u8>> {
+        let mut freed = Vec::new();
+        moves::free_up_with(&self.db, &*self.fs, &self.base, |path, is_dir| {
+            if !is_dir && self.fs.placeholder_path(path).is_some() {
+                let identity = self.fs.identity(path)?;
+                if self.fs.dehydrated.lock().unwrap().insert(identity.clone()) {
+                    freed.push(identity);
+                }
+            }
+            Ok(())
+        });
+        freed
     }
 
     fn walk(&mut self) {
@@ -891,7 +950,7 @@ impl Case {
             if self.users > 0 && self.rng.chance(50) {
                 self.users -= 1;
                 self.user_op(self.ops);
-            } else if self.rng.chance(90) {
+            } else if self.ops.events_only || self.rng.chance(90) {
                 self.deliver();
             } else {
                 self.walk();
@@ -970,6 +1029,9 @@ impl Case {
             m.iter().map(|(k, v)| format!("{k}={}", String::from_utf8_lossy(v))).collect::<Vec<_>>().join(" ")
         };
         let disk = self.disk();
+        if self.ops.events_only && std::env::var_os("SIM_COMPLETE").is_none() {
+            return self.check_openable(&disk);
+        }
         if !self.loose && disk != self.intended {
             return Err(format!("disk has {} / user made {}", text(&disk), text(&self.intended)));
         }
@@ -984,25 +1046,9 @@ impl Case {
         } else if server != self.intended {
             return Err(format!("server has {} / user made {}", text(&server), text(&self.intended)));
         }
-        for (rel, content) in &self.intended {
-            if self.fs.is_dehydrated(&self.abs(rel)) && self.resolve_online(rel)? != *content {
-                return Err(format!("online-only {rel} would open with another file's content"));
-            }
-        }
-        // Freed up now, by Explorer and without a word to the client, every
-        // file in sync still has to open as itself.
-        for (rel, content) in &self.intended {
-            let synced = self.db.get_file("root-1", rel).unwrap().is_some_and(|r| r.sync_status == SyncStatus::Synced);
-            let identity = self.fs.identity(&self.abs(rel)).unwrap();
-            if synced && self.fs.placeholder_path(&self.abs(rel)).is_some()
-                && self.fs.dehydrated.lock().unwrap().insert(identity.clone())
-            {
-                let opened = self.resolve_online(rel);
-                self.fs.dehydrated.lock().unwrap().remove(&identity);
-                if opened? != *content {
-                    return Err(format!("{rel} freed up would open with another file's content"));
-                }
-            }
+        self.check_openable(&disk)?;
+        if let Some(rel) = disk.keys().find(|rel| self.db.get_file("root-1", rel).unwrap().is_none()) {
+            return Err(format!("{rel} is on disk without a row"));
         }
         let (rows, _, moves) = self.state();
         let open: Vec<_> = rows.iter()
@@ -1014,8 +1060,57 @@ impl Case {
         Ok(())
     }
 
+    /// Every online-only file opens as itself, and so does every file that
+    /// "free up space" then makes online-only, the client's and Explorer's.
+    fn check_openable(&mut self, disk: &BTreeMap<String, Vec<u8>>) -> Result<(), Failure> {
+        for (rel, content) in disk {
+            if self.fs.is_dehydrated(&self.abs(rel)) && self.resolve_online(rel)? != *content {
+                return Err(format!("online-only {rel} would open with another file's content"));
+            }
+        }
+        // Freed up now, by Explorer and without a word to the client, every
+        // file in sync still has to open as itself.
+        // The same after the client's own "free up space".
+        let freed = self.free_up();
+        let opened: Result<(), Failure> = disk.iter().try_for_each(|(rel, content)| {
+            if self.fs.is_dehydrated(&self.abs(rel)) && self.resolve_online(rel)? != *content {
+                return Err(format!("{rel} freed up would open with another file's content"));
+            }
+            Ok(())
+        });
+        for identity in &freed {
+            self.fs.dehydrated.lock().unwrap().remove(identity);
+        }
+        opened?;
+        // And Explorer's, which asks nobody.
+        for (rel, content) in disk {
+            // Windows takes a file for in sync only until it is written to.
+            let meta = self.abs(rel).metadata().unwrap();
+            let mtime = meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+            let synced = self.db.get_file("root-1", rel).unwrap().is_some_and(|r| {
+                r.sync_status == SyncStatus::Synced && (r.size == meta.len() as i64 && r.mtime == mtime || r.mtime == 0)
+            });
+            let identity = self.fs.identity(&self.abs(rel)).unwrap();
+            if synced && self.fs.placeholder_path(&self.abs(rel)).is_some()
+                && self.fs.dehydrated.lock().unwrap().insert(identity.clone())
+            {
+                let opened = self.resolve_online(rel);
+                self.fs.dehydrated.lock().unwrap().remove(&identity);
+                if opened? != *content {
+                    return Err(format!("{rel} freed up would open with another file's content"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn start(&mut self) {
         moves::claim_online_only(&self.db, &*self.fs, &self.root).unwrap();
+        // What happened before is reported by nobody: the walk at startup.
+        if self.ops.events_only {
+            self.events.clear();
+            self.walk();
+        }
     }
 
     async fn run(&mut self, ops: Ops) -> Result<(), Failure> {
@@ -1038,12 +1133,16 @@ impl Case {
                 6 => self.resolve().await,
                 7 => self.upload().await,
                 8 => self.pull().await,
-                9 if self.rng.chance(40) => self.walk(),
-                10 if self.rng.chance(20) && !self.events.is_empty() => {
+                9 if !self.ops.events_only && self.rng.chance(40) => self.walk(),
+                10 if !self.ops.events_only && self.rng.chance(20) && !self.events.is_empty() => {
                     self.log.push("events lost".into());
                     self.events.clear();
                 }
                 _ => {}
+            }
+            if (self.loose || self.ops.events_only) && self.late.chance(8) {
+                self.log.push("free up".into());
+                self.free_up();
             }
             // An outdated answer is one that raced the move: gone after the
             // next step of the client.
@@ -1066,7 +1165,9 @@ impl Case {
         self.log.push("settle".into());
         let mut before = self.state();
         for round in 0..14 {
-            self.walk();
+            if !self.ops.events_only {
+                self.walk();
+            }
             self.resolve().await;
             self.check_step()?;
             self.upload().await;
@@ -1141,7 +1242,17 @@ fn random_scenarios_end_as_the_user_left_them() {
 /// Held to contents only: see [`Case::loose`].
 #[test]
 fn random_scenarios_with_folder_renames_keep_every_content() {
-    random_scenarios(Ops { folder_rename: true });
+    random_scenarios(Ops { folder_rename: true, ..Ops::default() });
+}
+
+#[test]
+fn random_scenarios_by_events_alone_end_as_the_user_left_them() {
+    random_scenarios(Ops { events_only: true, ..Ops::default() });
+}
+
+#[test]
+fn random_scenarios_by_events_alone_with_folder_renames_keep_every_content() {
+    random_scenarios(Ops { folder_rename: true, events_only: true });
 }
 
 fn random_scenarios(ops: Ops) {

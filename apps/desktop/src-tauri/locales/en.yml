@@ -34,4 +34,5 @@ contextmenu:
   resolveConflict: Resolve conflict
   keepOnDevice: Always keep on this device
   freeUpSpace: Free up space
+  notFreed: "%{count} file(s) were not freed up because they are not fully synced yet."
   synchronize: Synchronize

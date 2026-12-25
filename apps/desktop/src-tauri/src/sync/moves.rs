@@ -158,7 +158,9 @@ pub(super) fn verdict(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row:
                     // A new file at the old path and the old one kept under
                     // another name is how editors save: an overwrite, unless
                     // the old content only exists on the server.
-                    if !row.is_dir && occupied && !dehydrated && !is_other_rows_file(db, fs, &root.id, &abs, &row.path) {
+                    if !row.is_dir && occupied && !dehydrated && !moved_with_folder(db, fs, root, &row.path, &to)?
+                        && !is_other_rows_file(db, fs, &root.id, &abs, &row.path)
+                    {
                         return Ok(Verdict::Present);
                     }
                     return Ok(Verdict::Moved(to));
@@ -259,6 +261,27 @@ fn parent_and_name(rel: &str) -> (&str, &str) {
     rel.rsplit_once('/').unwrap_or(("", rel))
 }
 
+/// Whether the file of the row at `from`, found at `to`, moved along with its
+/// folder although something new stands at its old path: a folder renamed and
+/// its old name taken again. An editor keeping a backup beside the file it
+/// saves looks the same otherwise, so only on evidence: the same name in
+/// another folder, which by its identity is the very folder of the old path, or
+/// one the server has nothing in yet.
+fn moved_with_folder(
+    db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, from: &str, to: &str,
+) -> Result<bool> {
+    let ((from_dir, from_name), (to_dir, to_name)) = (parent_and_name(from), parent_and_name(to));
+    if from_name != to_name || from_dir == to_dir || from_dir.is_empty() || to_dir.is_empty()
+        || db.get_file(&root.id, to)?.as_ref().is_some_and(server_known)
+    {
+        return Ok(false);
+    }
+    let folder = db.get_file(&root.id, from_dir)?.and_then(|r| r.file_identity);
+    let here = row_abs(db, root, to_dir)?;
+    Ok(folder.is_some_and(|own| fs.identity(&here).is_ok_and(|now| now == own))
+        || !server_has(db, &root.id, to_dir)?)
+}
+
 /// The folder move a file move is part of: while both paths end alike and the
 /// old folder is gone while the new one is not on the server, the folder moved.
 fn lift(db: &LocalDb, root: &SyncRootEntry, from: &str, to: &str) -> Result<(String, String)> {
@@ -309,6 +332,7 @@ pub(super) fn apply_move(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, f
     let _gate = db.gate();
     let row = db.get_file(&root.id, from)?;
     let is_dir = row.as_ref().is_none_or(|r| r.is_dir);
+    let mut newcomers = Vec::new();
     if is_dir && fs.can_locate() {
         // Carried along as one, the rows would forget the files the server has
         // below the new name already, moved there since the folder was renamed,
@@ -325,13 +349,26 @@ pub(super) fn apply_move(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, f
         if sent || server_has(db, &root.id, to)? {
             return merge_folder(db, fs, root, from, to);
         }
-        // Only staged so far: the walk stages them again.
-        for row in staged {
+        // Only staged so far: set aside while the folder's rows move.
+        for row in &staged {
             db.delete_file_record(&root.id, &row.path)?;
         }
+        newcomers = staged;
     }
     let journal = server_has(db, &root.id, from)?;
-    if !db.record_move_if(&root.id, from, to, is_dir, journal, || stands_for(db, fs, root, from, to))? {
+    let moved = db.record_move_if(&root.id, from, to, is_dir, journal, || stands_for(db, fs, root, from, to))?;
+    // Back where they are: no walk may come to stage them again.
+    for row in newcomers {
+        if row.is_dir {
+            db.upsert_dir(&root.id, &row.path, SyncStatus::Pending)?;
+        } else {
+            db.upsert_file(&root.id, &row.path, row.size, row.mtime, &row.content_hash, SyncStatus::Pending, None)?;
+        }
+        if let Some(identity) = &row.file_identity {
+            db.set_file_identity(&root.id, &row.path, identity)?;
+        }
+    }
+    if !moved {
         return Ok(false);
     }
     info!("moved: {from} → {to}");
@@ -457,8 +494,14 @@ pub(super) fn adopt(
                 && matches!(&identity, Some(id) if find(fs, Path::new(&root.local_path), id) == Location::At(path.to_path_buf()));
             // A different file there: only an online-only file is certainly
             // the original, anything else may be a copy or an editor's save.
+            // Not so the row's own entry outside its old folder: a folder is
+            // never copied with its identity, and a file that left its folder
+            // was moved, not backed up.
+            let own = identity.is_some() && row.file_identity == identity;
             let replaced = old_id != identity
-                && (dehydrated || is_other_rows_file(db, fs, &root.id, &old, &row.path));
+                && (dehydrated
+                    || (own && (is_dir || moved_with_folder(db, fs, root, &row.path, rel)?))
+                    || is_other_rows_file(db, fs, &root.id, &old, &row.path));
             if !renamed && !replaced {
                 continue;
             }
@@ -597,7 +640,9 @@ pub(super) fn settle_occupant(
                         true
                     } else if excluded(db, &to, false) {
                         !fs.is_dehydrated(&found)
-                    } else if !fs.is_dehydrated(&found) && !is_other_rows_file(db, fs, &root.id, path, rel) {
+                    } else if !fs.is_dehydrated(&found) && !moved_with_folder(db, fs, root, rel, &to)?
+                        && !is_other_rows_file(db, fs, &root.id, path, rel)
+                    {
                         true
                     } else {
                         move_row(db, fs, root, &row, &to)?
@@ -765,6 +810,99 @@ pub(super) fn claim_online_only(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootE
     Ok(())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+/// Whether the local bytes of the file at `path` may be dropped: the server has
+/// exactly them for the row of this very file. Freeing anything else leaves a
+/// placeholder nothing can fill.
+fn safe_to_free(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, path: &Path) -> Result<bool> {
+    let _gate = db.gate();
+    let rel = row_key(db, &root.id, Path::new(&root.local_path), path)?;
+    // Nor while the server still has it elsewhere, or a second row means the
+    // same file: which one is right has not been decided yet.
+    let identity = fs.identity(path).ok();
+    if is_held(&held_paths(db, &root.id)?, &rel)
+        || identity.as_deref().is_some_and(|id| db.list_rows_by_identity(&root.id, id).map_or(true, |rows| rows.len() > 1))
+    {
+        return Ok(false);
+    }
+    Ok(db.get_file(&root.id, &rel)?.is_some_and(|row| {
+        !row.is_dir
+            && row.sync_status == SyncStatus::Synced
+            && row.server_hash.is_some()
+            && row.file_identity.is_some()
+            && row.file_identity == identity
+            && untouched(&row, path)
+    }))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+/// What "free up space" left alone.
+#[derive(Debug, Default)]
+pub(crate) struct Kept {
+    /// Files whose bytes are not safely on the server.
+    pub unsynced: usize,
+    /// Files the system refused to free.
+    pub failed: usize,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+/// "Free up space" at `path`, file by file: `free` drops the bytes of one file,
+/// or unpins a folder, which is asked for only when nothing in it had to stay.
+pub(super) fn free_up_with(
+    db: &LocalDb, fs: &dyn LocalFs, path: &Path, mut free: impl FnMut(&Path, bool) -> Result<()>,
+) -> Kept {
+    let mut kept = Kept::default();
+    let roots = db.list_sync_roots().unwrap_or_default();
+    let Some(root) = roots.iter().find(|r| path.starts_with(&r.local_path)) else { return kept };
+    // While a row is looking for its file, what is made online-only changes how
+    // the others are judged, up to a file opening as another one: nothing is
+    // freed until the books are settled.
+    let unsettled = db.list_vacated(&root.id).map_or(true, |rows| !rows.is_empty());
+    let mut holding: HashSet<PathBuf> = HashSet::new();
+    // Contents first, so that a folder knows whether anything stayed.
+    for entry in walkdir::WalkDir::new(path).contents_first(true).into_iter().filter_map(|e| e.ok()) {
+        let at = entry.path();
+        let is_dir = entry.file_type().is_dir();
+        if !is_dir && !entry.file_type().is_file() {
+            continue;
+        }
+        let mut stays = holding.contains(at);
+        if !is_dir && !fs.is_dehydrated(at)
+            && (unsettled || !safe_to_free(db, fs, root, at).unwrap_or(false)) {
+            warn!("not freeing up '{}': its content is not known to be on the server", at.display());
+            kept.unsynced += 1;
+            stays = true;
+        } else if !stays {
+            if !is_dir {
+                repoint_synced(db, fs, at);
+            }
+            if let Err(e) = free(at, is_dir) {
+                if !is_dir {
+                    warn!("cannot free up '{}': {e:#}", at.display());
+                    kept.failed += 1;
+                    stays = true;
+                }
+            }
+        }
+        if stays {
+            holding.extend(at.parent().map(Path::to_path_buf));
+        }
+    }
+    kept
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+/// [`free_up_with`] on the real file system.
+pub(crate) fn free_up(db: &LocalDb, path: &Path) -> Kept {
+    free_up_with(db, &super::local_fs::SystemFs, path, |at, is_dir| {
+        if is_dir {
+            crate::cloud_files::set_unpinned(at)
+        } else {
+            crate::cloud_files::set_resident(at, false)
+        }
+    })
+}
+
 /// [`claim_online_only`] for every root, on the real file system.
 #[cfg(windows)]
 pub(crate) async fn claim_online_only_files(db: &Arc<LocalDb>, roots: &[SyncRootEntry]) {
@@ -781,16 +919,11 @@ pub(crate) async fn claim_online_only_files(db: &Arc<LocalDb>, roots: &[SyncRoot
     }
 }
 
-/// Before "free up space" at `path`: every file there that is in sync stores
-/// its row's path, also one an earlier version left with another. Windows
-/// gives no notice when Explorer frees up by itself; there
-/// [`hydration_target`] has to find the row by the file's identity.
-#[cfg(windows)]
-pub(crate) fn repoint_before_free_up(db: &LocalDb, path: &Path) {
-    repoint_synced(db, &super::local_fs::SystemFs, path)
-}
-
-#[cfg(any(windows, test))]
+/// Before "free up space": every file at `path` that is in sync stores its
+/// row's path, also one an earlier version left with another. Windows gives no
+/// notice when Explorer frees up by itself; there [`hydration_target`] has to
+/// find the row by the file's identity.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn repoint_synced(db: &LocalDb, fs: &dyn LocalFs, path: &Path) {
     let roots = db.list_sync_roots().unwrap_or_default();
     let Some(root) = roots.iter().find(|r| path.starts_with(&r.local_path)) else { return };

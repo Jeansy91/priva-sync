@@ -28,8 +28,7 @@ mod local_fs;
 mod moves;
 #[cfg(windows)]
 pub(crate) use moves::hydration_target;
-#[cfg(windows)]
-pub(crate) use moves::repoint_before_free_up;
+pub(crate) use moves::free_up;
 #[cfg(windows)]
 use moves::claim_online_only_files;
 #[cfg(test)]
