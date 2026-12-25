@@ -1,4 +1,4 @@
-//! The filesystem facts move detection rests on (ADR-0100), behind one trait so
+//! The filesystem facts move detection rests on (ADR-0101), behind one trait so
 //! that Linux tests can inject what only Windows has: a file found by its id,
 //! "dehydrated" and the path stored in a placeholder.
 

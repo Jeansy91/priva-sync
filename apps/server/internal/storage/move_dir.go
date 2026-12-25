@@ -42,7 +42,7 @@ const supersededDir = TrashDirName + "/.superseded"
 // MoveFile. A directory is merged into whatever is already at toPath: a file
 // there is never overwritten, staging and temp files stay where their pending
 // upload expects them, and emptied source directories are removed. Running it
-// again after an interruption moves what is left (ADR-0101).
+// again after an interruption moves what is left (ADR-0102).
 func (s *Service) Move(userID uuid.UUID, rootID, fromPath, toPath string, resolve Resolve) error {
 	src, err := s.safePath(userID, rootID, fromPath)
 	if err != nil {
@@ -243,7 +243,7 @@ func (s *Service) PruneEmptyDirs(userID uuid.UUID, rootID, dirPath string, keep 
 }
 
 // clearFilelessTree makes room for a file at filePath where a directory tree
-// without a single file was left behind (ADR-0101). A tree holding anything
+// without a single file was left behind (ADR-0102). A tree holding anything
 // else stays as it is. Best effort: the rename that follows reports what is
 // still in the way.
 func (s *Service) clearFilelessTree(userID uuid.UUID, rootID, filePath string) {

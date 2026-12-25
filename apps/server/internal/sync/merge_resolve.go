@@ -14,7 +14,7 @@ import (
 )
 
 // mergeResolver lets a directory merge ask the database about a single file
-// (ADR-0101). On a server whose folder rename was stuck, newer files can sit on
+// (ADR-0102). On a server whose folder rename was stuck, newer files can sit on
 // either side of it.
 func mergeResolver(ctx context.Context, stor *storage.Service, files *repository.FileRepository, ob *outbox.Repository, p RenamePayload) storage.Resolve {
 	if files == nil || ob == nil {

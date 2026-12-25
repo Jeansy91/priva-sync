@@ -70,7 +70,7 @@ impl SyncEngine {
         })
         .await?;
         // Nothing under a path whose server move is still outstanding goes out
-        // (ADR-0100): an upload would occupy the destination, a delete could
+        // (ADR-0101): an upload would occupy the destination, a delete could
         // hit the file under its old name.
         let held = moves::held_paths(&self.db, &root.id)?;
         pending.retain(|f| !moves::is_held(&held, &f.path));

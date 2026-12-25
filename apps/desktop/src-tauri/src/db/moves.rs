@@ -1,4 +1,4 @@
-//! The journal of server moves still owed (ADR-0100), and the row queries the
+//! The journal of server moves still owed (ADR-0101), and the row queries the
 //! move detection needs.
 //!
 //! A row follows its file the moment a move is known. What the server has not
@@ -95,7 +95,7 @@ fn off_worker<T>(wait: impl FnOnce() -> T) -> T {
 impl LocalDb {
     /// Held from looking at rows and disk to recording the move that follows
     /// from it, by every caller, and by whoever applies server state from the
-    /// check that no move is open to the write that relies on it (ADR-0100).
+    /// check that no move is open to the write that relies on it (ADR-0101).
     /// The same thread may take it again. Never held across an await: the guard
     /// cannot leave its thread.
     pub(crate) fn gate(&self) -> GateGuard<'_> {

@@ -1,4 +1,4 @@
-//! Renames and deletions end to end (ADR-0100): the watcher staging, the walk,
+//! Renames and deletions end to end (ADR-0101): the watcher staging, the walk,
 //! the resolve step and the journal against a mocked server, with [`FakeFs`]
 //! standing in for what only Windows has.
 

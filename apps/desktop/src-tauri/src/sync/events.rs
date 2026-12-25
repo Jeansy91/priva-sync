@@ -176,7 +176,7 @@ pub(super) fn record_rename(
             })
     });
     if source_known && target_free && !other_file {
-        // Journalled and sent by the next cycle (ADR-0100).
+        // Journalled and sent by the next cycle (ADR-0101).
         if moves::apply_move(db, fs, root, &from_rel, &to_rel)? {
             return Ok(RenameStep::Done);
         }
@@ -216,7 +216,7 @@ fn off_worker<T>(work: impl FnOnce() -> T) -> T {
 /// path it returns is the one this already computed.
 ///
 /// A vanished path is not yet a deletion: the row is marked gone from it and
-/// keeps everything the next cycle needs to tell a move apart (ADR-0100).
+/// keeps everything the next cycle needs to tell a move apart (ADR-0101).
 pub(super) fn stage_delete(
     db: &LocalDb, fs: &dyn LocalFs, removes: &ServerRemoves, root: &SyncRootEntry, path: &Path,
 ) -> Result<Option<String>> {
@@ -328,7 +328,7 @@ pub(super) fn stage_upload(db: &LocalDb, root: &SyncRootEntry, path: &Path) -> R
 }
 
 /// [`stage_upload`] against the given filesystem. A path without a row is
-/// first checked for being the far side of a move (ADR-0100).
+/// first checked for being the far side of a move (ADR-0101).
 pub(super) fn stage_upload_with(
     db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, path: &Path,
 ) -> Result<Option<String>> {

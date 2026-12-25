@@ -1,4 +1,4 @@
-//! Server tombstones against rows that moved (ADR-0100): feed pages run through
+//! Server tombstones against rows that moved (ADR-0101): feed pages run through
 //! the rename pass, the tombstone staging and the final check against a mocked
 //! server, in every order and page split. The server is both a current one,
 //! which answers with the live row of a path, and an older one, which may

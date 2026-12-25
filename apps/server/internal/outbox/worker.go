@@ -128,7 +128,7 @@ func (w *Worker) claim(ctx context.Context) ([]Entry, error) {
 	return slices.DeleteFunc(batch, func(e Entry) bool { return wait[e.ID] }), nil
 }
 
-// held returns the rows that have to wait for an earlier one (ADR-0101): rows
+// held returns the rows that have to wait for an earlier one (ADR-0102): rows
 // with paths keep their enqueue order wherever those overlap, across groups. A
 // failed row holds what Holds reports for it. One with nothing left to do and
 // nothing before it that could still bring its source is retired: retried

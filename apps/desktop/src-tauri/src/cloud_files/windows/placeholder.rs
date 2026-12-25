@@ -837,7 +837,7 @@ mod tests {
         assert_eq!(ensure_placeholder(&root.join("plain.3mf"), &info).unwrap(), PlaceholderOutcome::NeedsFullDownload);
     }
 
-    /// What move detection needs (ADR-0100): an online-only placeholder keeps
+    /// What move detection needs (ADR-0101): an online-only placeholder keeps
     /// its stored path across a rename, can be located by identity, and takes
     /// the new path without being hydrated.
     #[test]

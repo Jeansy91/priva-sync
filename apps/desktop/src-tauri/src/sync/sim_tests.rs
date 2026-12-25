@@ -1,4 +1,4 @@
-//! Random scenarios against a model of the server (ADR-0100). A user renames,
+//! Random scenarios against a model of the server (ADR-0101). A user renames,
 //! swaps, replaces, edits and deletes while watcher events arrive late, out of
 //! order or not at all and sync steps run in between; once things are quiet,
 //! disk and server must hold exactly what the user made.
@@ -17,7 +17,7 @@
 //! only ever reported the Windows way, and every event arrives, in order. They
 //! are held to every online-only file opening as itself. `SIM_COMPLETE=1` asks
 //! them for a complete server and a row per file too, which they fail: a walk
-//! is what finishes some cases (ADR-0100).
+//! is what finishes some cases (ADR-0101).
 //!
 //! In the runs held to contents only and those by events, "free up space" also
 //! strikes between any two steps.
@@ -486,7 +486,7 @@ impl Case {
             // A row without an identity gets an mtime no other file has. A
             // plain file of the same size and mtime standing at its path is
             // taken for it unread -- by design: reading all of them at the
-            // first start is not worth that coincidence (ADR-0100).
+            // first start is not worth that coincidence (ADR-0101).
             let secs = 1_600_000_000 + self.names;
             let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
             std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
@@ -1369,7 +1369,7 @@ impl Case {
                 10 if !self.ops.events_only && self.rng.chance(20) && !self.events.is_empty() => {
                     self.log.push("events lost".into());
                     // A walk does not see a file vanish with a folder that has
-                    // no row of its own (ADR-0100).
+                    // no row of its own (ADR-0101).
                     self.raced.clear();
                     self.events.clear();
                 }

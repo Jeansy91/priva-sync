@@ -123,7 +123,7 @@ gelöschte Datei wiederbeleben.
 Pfad im selben Sync Root. Erkannt an der Dateiidentität, nicht am Namen. Wird als
 Server-Move übertragen, die Server-File-Id bleibt erhalten.
 
-**Offener Move-Auftrag** (ADR-0100): Ein lokal schon vollzogenes Verschieben, von dem der
+**Offener Move-Auftrag** (ADR-0101): Ein lokal schon vollzogenes Verschieben, von dem der
 Server noch nichts weiß. Die Zeilen stehen bereits am neuen Pfad. Nicht: Outbox-Eintrag,
 Offener Server-Änderungs-Auftrag.
 
@@ -134,7 +134,7 @@ Server-Id), Inode.
 **Verschwunden** (`sync_status`): Der alte Pfad ist weg, ob Verschieben oder Löschung ist
 noch offen. Wird zu Beginn des nächsten Sync-Zyklus aufgelöst: eine frisch gestagte Datei
 mit derselben Dateiidentität bedeutet Verschieben, sonst Löschung. Unter Windows fragt der
-Client außerdem das Dateisystem, wo die Datei mit dieser Identität liegt (ADR-0100).
+Client außerdem das Dateisystem, wo die Datei mit dieser Identität liegt (ADR-0101).
 
 **Voll-Walk** (ADR-0037): Komplette Traversierung eines Sync Roots gegen den lokalen
 DB-Index, um Offline-Änderungen nachzuholen. Läuft bei Start, Reconnect und als

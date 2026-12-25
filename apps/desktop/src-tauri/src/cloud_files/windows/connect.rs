@@ -115,7 +115,7 @@ unsafe extern "system" fn fetch_data_callback(
     // Read the placeholder's row before the transfer, not after: this takes
     // the SQLite mutex, and doing it afterwards would queue it behind whatever
     // else the process is transferring. A renamed placeholder may still store
-    // its old path (ADR-0100).
+    // its old path (ADR-0101).
     // Volume-relative, without a drive letter.
     let on_disk = wide_string(info.NormalizedPath).unwrap_or_default();
     let target = crate::sync::hydration_target(

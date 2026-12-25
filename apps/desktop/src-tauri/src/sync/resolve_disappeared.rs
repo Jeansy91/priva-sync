@@ -1,4 +1,4 @@
-//! Settling `disappeared` rows and sending the moves found (ADR-0063, ADR-0100).
+//! Settling `disappeared` rows and sending the moves found (ADR-0063, ADR-0101).
 //!
 //! Where the filesystem can find a file by identity (Windows), [`moves`] asks
 //! it. Elsewhere the join below against freshly staged files applies.

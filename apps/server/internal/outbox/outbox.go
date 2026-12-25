@@ -3,7 +3,7 @@
 // table after commit so the side-effect either fires successfully or stays
 // retryable across crashes. Ordering within a group_id is strict: seq=1 must
 // finish before seq=2 runs. Across groups, storage rows on overlapping paths
-// keep their enqueue order (ADR-0101). See docs/glossary.md → "Outbox".
+// keep their enqueue order (ADR-0102). See docs/glossary.md → "Outbox".
 package outbox
 
 import (
@@ -75,7 +75,7 @@ type Effect struct {
 	Deferrable bool
 	// Paths names what the handler reads or writes on disk. Two rows whose
 	// paths overlap (equal or nested) are never unmarked at the same time, and
-	// run in enqueue order (ADR-0101).
+	// run in enqueue order (ADR-0102).
 	Paths []string
 	// Once collapses rows: of all rows of a batch with the same non-empty
 	// value only the first runs.

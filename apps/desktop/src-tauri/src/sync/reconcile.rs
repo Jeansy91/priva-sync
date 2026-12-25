@@ -103,7 +103,7 @@ impl SyncEngine {
     pub(super) async fn process_downloads(&self, root: &SyncRootEntry) -> Result<()> {
         // Rows of a move the server has not heard of already stand at their new
         // paths; pulling now, the retry sweep included, would recreate the old
-        // ones (ADR-0100).
+        // ones (ADR-0101).
         if !root.read_only && moves::has_remote_work(&self.db, &root.id) {
             info!("'{}': server moves outstanding, pull waits", root.name);
             return Ok(());
@@ -573,7 +573,7 @@ impl SyncEngine {
             }
         }
 
-        // A name a swap parks a file under for a moment (ADR-0100). Whoever
+        // A name a swap parks a file under for a moment (ADR-0101). Whoever
         // swapped moves it on; it never becomes a local file.
         if !entry.is_deleted && moves::is_parked(&entry.path) {
             return Ok(());
@@ -1197,7 +1197,7 @@ pub(super) fn mirror_server_rename(
     }
     // Our own move coming back: already mirrored and versions raised. A new
     // folder may carry the old name by now, and applying the move again would
-    // take it along (ADR-0100).
+    // take it along (ADR-0101).
     if earlier < db.move_echoes(&root.id, old, new).unwrap_or(0) {
         return None;
     }

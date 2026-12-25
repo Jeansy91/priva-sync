@@ -365,7 +365,7 @@ async fn walk_once_with(
     let matcher = ignore::IgnoreMatcher::from_patterns(&db.get_ignore_patterns().unwrap_or_default());
     settle_identities(db, &fs, root).await?;
     // A pass from the top sees everything, so what vanished before it started
-    // and does not turn up is gone for good (ADR-0100).
+    // and does not turn up is gone for good (ADR-0101).
     let confirms = !resumed && fs.can_locate();
     if confirms {
         db.mark_walk_covering(&root.id)?;
@@ -509,7 +509,7 @@ async fn walk_once_with(
 }
 
 /// A row's file is not at its path any more. Where files can be located by id
-/// that is not yet a deletion: the row waits to be judged (ADR-0100).
+/// that is not yet a deletion: the row waits to be judged (ADR-0101).
 fn stage_vanished(db: &LocalDb, fs: &dyn LocalFs, root_id: &str, db_path: &str) -> Result<()> {
     info!("local deletion detected: {}", db_path);
     if fs.can_locate() {
@@ -887,7 +887,7 @@ fn reconcile_one_file_entry(
     if !moves::settle_occupant(db, fs, root, local_path, &rel)? {
         return Ok(true);
     }
-    // No row: the far side of a move, or a new file (ADR-0100).
+    // No row: the far side of a move, or a new file (ADR-0101).
     if moves::adopt(db, fs, root, local_path, &rel)? {
         return Ok(true);
     }

@@ -512,7 +512,7 @@ pub(crate) fn adopt_server_files(
     Ok(adopted)
 }
 
-/// Record the identity of the entry now at `path` on the row `rel` (ADR-0100):
+/// Record the identity of the entry now at `path` on the row `rel` (ADR-0101):
 /// after anything that created or replaced the file. Never hydrates; a
 /// filesystem without identities leaves the row as it is.
 pub(crate) fn refresh_identity(db: &LocalDb, root_id: &str, rel: &str, path: &Path) {

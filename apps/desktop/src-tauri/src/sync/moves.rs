@@ -1,4 +1,4 @@
-//! Telling a move from a deletion, and carrying moves to the server (ADR-0100).
+//! Telling a move from a deletion, and carrying moves to the server (ADR-0101).
 //!
 //! One rule above all: the server never hears a delete for a row while its file
 //! is still somewhere in the same sync folder under another name. A row follows
@@ -878,7 +878,7 @@ pub(super) fn moved_on(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, pat
 /// without an identity take it from their online-only file, wherever in the
 /// folder that stands by now. Its placeholder cannot have been rewritten, so
 /// the path it stores tells the row; once a later step has written another file
-/// over that row, nothing tells the two apart any more (ADR-0100).
+/// over that row, nothing tells the two apart any more (ADR-0101).
 #[cfg(any(windows, test))]
 pub(super) fn claim_online_only(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry) -> Result<()> {
     if !fs.can_locate() {

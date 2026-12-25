@@ -1,6 +1,6 @@
 -- +goose Up
 
--- Enqueue order across groups (ADR-0101): storage rows on overlapping paths run
+-- Enqueue order across groups (ADR-0102): storage rows on overlapping paths run
 -- in this order. created_at is the start of a transaction, which may have waited
 -- for the root lock, and next_attempt_at moves with every retry.
 CREATE SEQUENCE outbox_ord_seq;

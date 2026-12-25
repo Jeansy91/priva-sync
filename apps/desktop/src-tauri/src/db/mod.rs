@@ -234,7 +234,7 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 20,
-        description: "journal of server moves still owed, and identity lookup for them (ADR-0100)",
+        description: "journal of server moves still owed, and identity lookup for them (ADR-0101)",
         sql: "
             CREATE TABLE IF NOT EXISTS local_moves (
                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -257,7 +257,7 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 21,
-        description: "what a journaled delete removes, to look for that file again before it is sent (ADR-0100)",
+        description: "what a journaled delete removes, to look for that file again before it is sent (ADR-0101)",
         sql: "
             ALTER TABLE local_moves ADD COLUMN file_identity BLOB;
             ALTER TABLE local_moves ADD COLUMN server_hash BLOB;

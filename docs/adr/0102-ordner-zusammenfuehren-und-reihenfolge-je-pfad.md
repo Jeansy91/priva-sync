@@ -1,4 +1,4 @@
-# ADR-0101: Ordner zusammenführen und Reihenfolge je Pfad in der Outbox
+# ADR-0102: Ordner zusammenführen und Reihenfolge je Pfad in der Outbox
 
 **Status:** Accepted
 **Datum:** 2026-12-25

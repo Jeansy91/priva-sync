@@ -24,7 +24,7 @@ import (
 	syncpkg "privasync/server/internal/sync"
 )
 
-// Folder renames and the order of storage entries (ADR-0101).
+// Folder renames and the order of storage entries (ADR-0102).
 
 // batching wires a worker the way main.go does.
 func (f fixture) batching(handlers outbox.Registry) *outbox.Worker {

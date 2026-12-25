@@ -65,7 +65,7 @@ func diskPath(userID, rootID uuid.UUID, p string) string {
 	return userID.String() + "/" + rootID.String() + "/" + p
 }
 
-// OutboxHolds tells the outbox worker what a failed row still needs (ADR-0101).
+// OutboxHolds tells the outbox worker what a failed row still needs (ADR-0102).
 // Without a source there is nothing left to do. A directory merge that is only
 // blocked by taken destinations needs the files still at its source; everything
 // else needs its paths as a whole, so that nothing new gets into the source
