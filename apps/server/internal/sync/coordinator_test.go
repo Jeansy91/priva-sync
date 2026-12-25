@@ -140,7 +140,7 @@ func newRigOn(t *testing.T, p *pgxpool.Pool) *rig {
 	q.Register(b)
 	hub := sse.NewHub()
 	outRep := outbox.NewRepository(p)
-	handlers := syncpkg.BuildHandlers(stor, hub, nil, users, outRep, "http://test")
+	handlers := syncpkg.BuildHandlers(stor, hub, nil, users, files, outRep, "http://test")
 	worker := outbox.NewWorker(outRep, handlers)
 	worker.PollInterval = time.Hour // test drains by hand
 	coord := syncpkg.NewCoordinator(p, files, syncRoots, conflicts, trash, outRep, worker, q, b, stor)
@@ -199,7 +199,7 @@ func (r *rig) drainOutbox(t *testing.T) {
 		}
 		// Re-use the worker's handler registry through a single execute step
 		// by faking it: build handlers once and dispatch.
-		handlers := syncpkg.BuildHandlers(r.stor, r.hub, nil, r.users, outbox.NewRepository(pool), "http://test")
+		handlers := syncpkg.BuildHandlers(r.stor, r.hub, nil, r.users, r.files, outbox.NewRepository(pool), "http://test")
 		h, ok := handlers[e.Kind]
 		if !ok {
 			t.Fatalf("no handler for kind %q", e.Kind)
@@ -1720,7 +1720,7 @@ func TestCoordinator_EmptyTrash_PartialFailure(t *testing.T) {
 			}
 			continue
 		}
-		handlers := syncpkg.BuildHandlers(r.stor, r.hub, nil, r.users, outbox.NewRepository(pool), "http://test")
+		handlers := syncpkg.BuildHandlers(r.stor, r.hub, nil, r.users, r.files, outbox.NewRepository(pool), "http://test")
 		h, ok := handlers[e.Kind]
 		if !ok {
 			t.Fatalf("no handler for %q", e.Kind)

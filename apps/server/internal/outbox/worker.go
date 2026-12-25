@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -37,6 +38,10 @@ type Worker struct {
 	// Effect classifies a row for batching. When nil, every row is marked done
 	// on its own right after its handler.
 	Effect func(kind Kind, payload json.RawMessage) Effect
+	// Holds names the paths a failed row still needs, which later rows must not
+	// touch, or reports that nothing is left for it to do. When nil, a failed
+	// row holds all of its Effect.Paths.
+	Holds func(kind Kind, payload json.RawMessage, lastError string) (paths []string, gone bool)
 
 	wake chan struct{}
 	// unmarked holds the rows that ran but are not marked done yet. It survives
@@ -72,7 +77,7 @@ func (w *Worker) Run(ctx context.Context) {
 	tick := time.NewTicker(w.PollInterval)
 	defer tick.Stop()
 	for {
-		w.drain(ctx)
+		w.Drain(ctx)
 		select {
 		case <-ctx.Done():
 			return
@@ -82,13 +87,14 @@ func (w *Worker) Run(ctx context.Context) {
 	}
 }
 
-// drain runs batches until ClaimBatch reports nothing runnable.
-func (w *Worker) drain(ctx context.Context) {
+// Drain runs batches until ClaimBatch reports nothing runnable. It must not be
+// called while Run is active: entries are executed by one goroutine only.
+func (w *Worker) Drain(ctx context.Context) {
 	for ctx.Err() == nil {
 		if !w.flush(ctx) {
 			return
 		}
-		batch, err := w.repo.ClaimBatch(ctx, batchSize)
+		batch, err := w.claim(ctx)
 		if err != nil {
 			slog.Warn("outbox: claim failed", "error", err)
 			return
@@ -100,13 +106,82 @@ func (w *Worker) drain(ctx context.Context) {
 	}
 }
 
+// claim returns the next batch without the rows that have to wait.
+func (w *Worker) claim(ctx context.Context) ([]Entry, error) {
+	held, _, err := w.held(ctx)
+	if err != nil {
+		return nil, err
+	}
+	batch, err := w.repo.ClaimBatch(ctx, batchSize, held...)
+	if err != nil || len(batch) == 0 {
+		return nil, err
+	}
+	// Asked again: a row committed just before the claim may have to wait too.
+	held, retired, err := w.held(ctx)
+	if err != nil || len(held)+len(retired) == 0 {
+		return batch, err
+	}
+	wait := make(map[uuid.UUID]bool, len(held)+len(retired))
+	for _, id := range append(held, retired...) {
+		wait[id] = true
+	}
+	return slices.DeleteFunc(batch, func(e Entry) bool { return wait[e.ID] }), nil
+}
+
+// held returns the rows that have to wait for an earlier one (ADR-0101): rows
+// with paths keep their enqueue order wherever those overlap, across groups. A
+// failed row holds what Holds reports for it. One with nothing left to do and
+// nothing before it that could still bring its source is retired: retried
+// later, it would take away whatever has appeared there since.
+func (w *Worker) held(ctx context.Context) (held, retired []uuid.UUID, err error) {
+	if w.Effect == nil {
+		return nil, nil, nil
+	}
+	rows, err := w.repo.PendingStorage(ctx, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	var taken, seen unmarkedRows // only their path sets are used
+	for _, r := range rows {
+		eff := w.Effect(r.Kind, r.Payload)
+		switch {
+		case taken.overlaps(eff.Paths):
+			held = append(held, r.ID)
+			taken.add(r.ID, eff.Paths)
+		case r.Attempts > 0:
+			paths, gone := eff.Paths, false
+			if w.Holds != nil {
+				var lastError string
+				if r.LastError != nil {
+					lastError = *r.LastError
+				}
+				paths, gone = w.Holds(r.Kind, r.Payload, lastError)
+			}
+			if gone && !seen.overlaps(eff.Paths) {
+				slog.Warn("outbox: retired, its source is gone", "kind", r.Kind, "id", r.ID, "error", r.LastError)
+				retired = append(retired, r.ID)
+				continue
+			}
+			taken.add(r.ID, paths)
+		}
+		seen.add(r.ID, eff.Paths)
+	}
+	if len(retired) > 0 {
+		if err := w.repo.MarkManyDone(ctx, retired); err != nil {
+			return nil, nil, err
+		}
+	}
+	return held, retired, nil
+}
+
 // runBatch executes the rows of one claim in order. It reports how many rows it
 // attempted, and false when the database could not record an outcome, in which
 // case nothing further may run.
 //
 // Rows that need a fresh claim afterwards end the batch early: a successful
-// retry (its group was held back and is older than the rest of the batch) and a
-// conflict mail (its handler marks sibling rows done, which may be in here).
+// retry (its group was held back and is older than the rest of the batch), a
+// failed row with paths (later rows of this batch may have to wait for it) and
+// a conflict mail (its handler marks sibling rows done, which may be in here).
 func (w *Worker) runBatch(ctx context.Context, batch []Entry) (ran int, ok bool) {
 	succeeded := make(map[uuid.UUID]int) // group -> last seq that ran
 	once := make(map[string]bool)
@@ -138,6 +213,9 @@ func (w *Worker) runBatch(ctx context.Context, batch []Entry) (ran int, ok bool)
 				if err := w.repo.MarkRetry(ctx, e.ID, err.Error(), w.Backoff(e.Attempts)); err != nil {
 					slog.Warn("outbox: mark retry failed", "id", e.ID, "error", err)
 					return ran, false
+				}
+				if len(eff.Paths) > 0 {
+					break
 				}
 				continue
 			}

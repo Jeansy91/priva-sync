@@ -33,7 +33,7 @@ func newOutboxRig(t *testing.T) outboxRig {
 	t.Helper()
 	r := newRig(t)
 	o := outboxRig{rig: r, user: uuid.New(), root: uuid.New(), sse: &capturingPublisher{}}
-	o.handlers = syncpkg.BuildHandlers(r.stor, nil, nil, r.users, r.outRep, "")
+	o.handlers = syncpkg.BuildHandlers(r.stor, nil, nil, r.users, r.files, r.outRep, "")
 	o.handlers[outbox.KindSSETyped] = syncpkg.TypedSSEHandler(o.sse)
 	return o
 }
@@ -43,6 +43,7 @@ func (o outboxRig) run(t *testing.T, repo *outbox.Repository) {
 	t.Helper()
 	w := outbox.NewWorker(repo, o.handlers)
 	w.Effect = syncpkg.OutboxEffect
+	w.Holds = syncpkg.OutboxHolds(o.stor)
 	ctx, cancel := context.WithCancel(context.Background())
 	stopped := make(chan struct{})
 	go func() {

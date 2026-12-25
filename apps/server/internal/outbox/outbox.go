@@ -2,7 +2,8 @@
 // that were enqueued atomically with a domain mutation. A worker drains the
 // table after commit so the side-effect either fires successfully or stays
 // retryable across crashes. Ordering within a group_id is strict: seq=1 must
-// finish before seq=2 runs. See docs/glossary.md → "Outbox".
+// finish before seq=2 runs. Across groups, storage rows on overlapping paths
+// keep their enqueue order (ADR-0101). See docs/glossary.md → "Outbox".
 package outbox
 
 import (
@@ -24,6 +25,7 @@ const (
 	KindStorageTrash   Kind = "storage_trash"
 	KindStorageUntrash Kind = "storage_untrash"
 	KindStorageDelete  Kind = "storage_delete"
+	KindStoragePrune   Kind = "storage_prune"
 	KindSSETyped       Kind = "sse_typed_publish"
 	// Mail kinds were split out of a single "mail_send" that second-dispatched
 	// on a payload discriminator. Each mail variant now has its
@@ -42,6 +44,7 @@ var AllKinds = []Kind{
 	KindStorageTrash,
 	KindStorageUntrash,
 	KindStorageDelete,
+	KindStoragePrune,
 	KindSSETyped,
 	KindMailSyncConflict,
 	KindMailQuotaWarning,
@@ -71,7 +74,8 @@ type Effect struct {
 	// rest of its batch: running it again after a crash is harmless.
 	Deferrable bool
 	// Paths names what the handler reads or writes on disk. Two rows whose
-	// paths overlap (equal or nested) are never unmarked at the same time.
+	// paths overlap (equal or nested) are never unmarked at the same time, and
+	// run in enqueue order (ADR-0101).
 	Paths []string
 	// Once collapses rows: of all rows of a batch with the same non-empty
 	// value only the first runs.

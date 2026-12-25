@@ -45,8 +45,9 @@ func (r *Repository) InsertAt(ctx context.Context, tx pgx.Tx, groupID uuid.UUID,
 	return err
 }
 
-// ClaimBatch returns up to limit due rows in execution order: enqueue time,
-// then seq.
+// ClaimBatch returns up to limit due rows in execution order: the order in
+// which they were enqueued (ord). The rows named in held are left out, together
+// with the rest of their groups.
 //
 // A row is left out while the head of its group (the lowest pending seq) has
 // failed before or is scheduled later than the row itself, so a blocked group
@@ -57,7 +58,10 @@ func (r *Repository) InsertAt(ctx context.Context, tx pgx.Tx, groupID uuid.UUID,
 // The read takes no row lock and writes nothing (a lock would cost one commit
 // per claim). What keeps an entry from running twice is that exactly one Worker
 // goroutine drains sequentially, in exactly one server process (ADR-0039).
-func (r *Repository) ClaimBatch(ctx context.Context, limit int) ([]Entry, error) {
+func (r *Repository) ClaimBatch(ctx context.Context, limit int, held ...uuid.UUID) ([]Entry, error) {
+	if held == nil {
+		held = []uuid.UUID{}
+	}
 	rows, err := r.pool.Query(ctx, `
 		SELECT o.id, o.group_id, o.seq, o.kind, o.payload, o.attempts,
 		       o.next_attempt_at, o.last_error, o.done_at, o.created_at, prev.seq
@@ -76,9 +80,12 @@ func (r *Repository) ClaimBatch(ctx context.Context, limit int) ([]Entry, error)
 		  AND o.next_attempt_at <= NOW()
 		  AND (head.attempts IS NULL
 		       OR (head.attempts = 0 AND head.next_attempt_at <= o.next_attempt_at))
-		ORDER BY o.next_attempt_at ASC, o.seq ASC
+		  AND NOT EXISTS (
+		      SELECT 1 FROM outbox h
+		      WHERE h.id = ANY($2) AND h.group_id = o.group_id AND h.seq <= o.seq)
+		ORDER BY o.ord ASC, o.seq ASC
 		LIMIT $1
-	`, limit)
+	`, limit, held)
 	if err != nil {
 		return nil, err
 	}
@@ -89,6 +96,34 @@ func (r *Repository) ClaimBatch(ctx context.Context, limit int) ([]Entry, error)
 		var e Entry
 		if err := rows.Scan(&e.ID, &e.GroupID, &e.Seq, &e.Kind, &e.Payload,
 			&e.Attempts, &e.NextAttemptAt, &e.LastError, &e.DoneAt, &e.CreatedAt, &e.prevPending); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// PendingStorage lists the pending storage rows in enqueue order, with only ID,
+// Kind, Payload, Attempts and LastError set. With onlyIfFailed the list is empty
+// while none of them has failed.
+func (r *Repository) PendingStorage(ctx context.Context, onlyIfFailed bool) ([]Entry, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, kind, payload, attempts, last_error FROM outbox
+		WHERE done_at IS NULL AND starts_with(kind, 'storage_')
+		  AND (NOT $1 OR EXISTS (
+		      SELECT 1 FROM outbox
+		      WHERE done_at IS NULL AND attempts > 0 AND starts_with(kind, 'storage_')))
+		ORDER BY ord ASC
+	`, onlyIfFailed)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Entry
+	for rows.Next() {
+		var e Entry
+		if err := rows.Scan(&e.ID, &e.Kind, &e.Payload, &e.Attempts, &e.LastError); err != nil {
 			return nil, err
 		}
 		out = append(out, e)

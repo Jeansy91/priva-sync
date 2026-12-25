@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -169,11 +170,17 @@ func (c *Impl) DeleteSubtree(ctx context.Context, cmd DeleteSubtreeCmd) (DeleteS
 	// memory cost stays one page however large the subtree is.
 	actor := resolveActor(cmd.ActorUserID, cmd.UserID)
 	var res DeleteSubtreeResult
+	hasDirs := false
 	err = c.files.EachInSubtree(ctx, cmd.SyncRootID, cmd.Path, func(row model.File) error {
+		hasDirs = hasDirs || row.IsDir || row.Path != cmd.Path
 		if row.IsDir {
 			return c.deleteSubtreeDir(ctx, root.ID, cmd.UserID, row)
 		}
 		deleted, err := c.deleteSubtreeFile(ctx, root.ID, cmd.UserID, actor, row)
+		// A parallel delete was faster; its request reports the file.
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -183,6 +190,14 @@ func (c *Impl) DeleteSubtree(ctx context.Context, cmd DeleteSubtreeCmd) (DeleteS
 	})
 	if err != nil {
 		return DeleteSubtreeResult{}, err
+	}
+	// Enqueued last, so it runs after the files have gone to the trash.
+	if hasDirs {
+		if err := c.withRootTx(ctx, root.ID, func(_ pgx.Tx, batch *outbox.Batch) error {
+			return batch.Add(PrunePayload{UserID: cmd.UserID, RootID: root.ID, From: cmd.Path})
+		}); err != nil {
+			return DeleteSubtreeResult{}, err
+		}
 	}
 	c.worker.Wake()
 	return res, nil

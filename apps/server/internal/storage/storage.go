@@ -79,6 +79,7 @@ func (s *Service) WriteFile(userID uuid.UUID, rootID, filePath string, r io.Read
 		return 0, nil, fmt.Errorf("closing file: %w", err)
 	}
 
+	s.clearFilelessTree(userID, rootID, filePath)
 	if err = root.Rename(tmpPath, rel); err != nil {
 		return 0, nil, fmt.Errorf("renaming temp file: %w", err)
 	}
@@ -262,6 +263,7 @@ func (s *Service) RestoreFile(userID uuid.UUID, rootID, relTrashPath, originalPa
 		return fmt.Errorf("creating destination directories: %w", err)
 	}
 
+	s.clearFilelessTree(userID, rootID, originalPath)
 	if err := os.Rename(src, dst); err != nil {
 		return err
 	}
@@ -300,7 +302,8 @@ func (s *Service) pruneEmptyTrashDirs(rootBase, startDir string) {
 	}
 }
 
-// MoveFile verschiebt eine Datei atomar innerhalb desselben Sync-Roots.
+// MoveFile verschiebt eine Datei atomar innerhalb desselben Sync-Roots. Ein
+// Verzeichnis wird mit dem Ziel zusammengeführt (Move).
 //
 // The outbox may run a move again after it already happened. A missing source
 // with an existing target counts as done only where that proves it: the source
@@ -308,6 +311,11 @@ func (s *Service) pruneEmptyTrashDirs(rootBase, startDir string) {
 // For any other pair the same picture can mean an earlier move is still queued,
 // so the error stands and the entry is retried.
 func (s *Service) MoveFile(userID uuid.UUID, rootID, fromPath, toPath string) error {
+	return s.Move(userID, rootID, fromPath, toPath, nil)
+}
+
+// moveEntry renames anything that is not a directory.
+func (s *Service) moveEntry(userID uuid.UUID, rootID, fromPath, toPath string) error {
 	src, err := s.safePath(userID, rootID, fromPath)
 	if err != nil {
 		return fmt.Errorf("invalid source path: %w", err)
@@ -317,8 +325,14 @@ func (s *Service) MoveFile(userID uuid.UUID, rootID, fromPath, toPath string) er
 		return fmt.Errorf("invalid destination path: %w", err)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-		return fmt.Errorf("creating destination directories: %w", err)
+	// Without a source nothing is created or removed: an empty destination
+	// directory left by a failed move would get in the way of a pending folder
+	// rename.
+	if _, serr := os.Lstat(src); !errors.Is(serr, os.ErrNotExist) {
+		s.clearFilelessTree(userID, rootID, toPath)
+		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+			return fmt.Errorf("creating destination directories: %w", err)
+		}
 	}
 
 	err = os.Rename(src, dst)
@@ -586,10 +600,6 @@ func (s *Service) FinalizeChunks(
 	if err := s.WaitChunkWrites(context.Background(), sessionID); err != nil {
 		return 0, nil, fmt.Errorf("waiting for chunk writes: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(absPath), 0755); err != nil {
-		return 0, nil, fmt.Errorf("creating destination directories: %w", err)
-	}
-
 	stagingPath := s.stagingFile(sessionID)
 	f, err := os.Open(stagingPath)
 	if err != nil {
@@ -609,6 +619,12 @@ func (s *Service) FinalizeChunks(
 		return 0, nil, fmt.Errorf("reading staging file: %w", err)
 	}
 
+	// Created this late: hashing takes long, and a folder delete running
+	// meanwhile removes empty directories.
+	if err := os.MkdirAll(filepath.Dir(absPath), 0755); err != nil {
+		return 0, nil, fmt.Errorf("creating destination directories: %w", err)
+	}
+	s.clearFilelessTree(userID, rootID, finalPath)
 	if err := os.Rename(stagingPath, absPath); err != nil {
 		return 0, nil, fmt.Errorf("finalising upload: %w", err)
 	}
