@@ -42,7 +42,8 @@ use super::local_fs::{FakeFs, LocalFs};
 use super::moves;
 use super::predicates::{detect_renames, merge_prefix_moves, should_persist_upload_result};
 use super::reconcile::{
-    another_page, apply_tombstone, may_apply_over, mirror_server_rename, refuses_rename, settled_by_rename,
+    another_page, apply_tombstone, earlier_in_page, may_apply_over, mirror_server_rename, refuses_rename, settle_move_echoes,
+    settled_by_rename,
     take_unchanged_content, write_gated, PageOutdated,
 };
 use super::reconcile_incoming_delete::{settle_incoming_deletes, Taken};
@@ -828,14 +829,14 @@ impl Case {
                 detect_renames(&self.db.list_server_file_ids("root-1").unwrap(), &changes), &events);
             plan.forget_where(|old, new| refuses_rename(&self.db, &*self.fs, &self.root, old, new));
             let matcher = IgnoreMatcher::from_patterns("");
-            for (old, new) in &plan.renames {
+            for (i, (old, new)) in plan.renames.iter().enumerate() {
                 self.meanwhile();
                 if !another_page(&self.db, "root-1") {
                     return;
                 }
                 let prefix = events.iter().any(|m| m.old_prefix == *old && m.new_prefix == *new);
                 let applied = mirror_server_rename(
-                    &self.db, &*self.fs, &self.root, &matcher, (old, new), prefix, true, |_| {});
+                    &self.db, &*self.fs, &self.root, &matcher, (old, new), earlier_in_page(&plan.renames, i), prefix, true, |_| {});
                 if applied.is_none() && !another_page(&self.db, "root-1") {
                     return;
                 }
@@ -865,6 +866,7 @@ impl Case {
                 return;
             }
             self.cursor = upto;
+            settle_move_echoes(&self.db, "root-1", &events);
             // As `process_downloads_paged` does it: the last page is settled,
             // one that found a local move with more to come is not.
             let more = {

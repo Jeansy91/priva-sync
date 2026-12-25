@@ -318,8 +318,20 @@ impl LocalDb {
         Ok(())
     }
 
-    /// Whether a directory move from the changes feed is one this client made
-    /// itself. Each is reported once, so the answer is consumed.
+    /// How many echoes of this directory move the changes feed still owes:
+    /// moves this client made itself. They stay until the cursor is past them
+    /// ([`LocalDb::take_move_echo`]): a page cut short comes again.
+    pub fn move_echoes(&self, root_id: &str, from: &str, to: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM local_move_echoes
+              WHERE sync_root_id = ?1 AND from_path = ?2 AND to_path = ?3",
+            params![root_id, from, to],
+            |r| r.get::<_, i64>(0),
+        )? as usize)
+    }
+
+    /// Forget one echo of this move: the feed has reported it for good.
     pub fn take_move_echo(&self, root_id: &str, from: &str, to: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let taken = conn.execute(

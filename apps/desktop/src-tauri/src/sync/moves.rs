@@ -1993,9 +1993,17 @@ async fn abandon_off_worker(
 fn abandon(db: &LocalDb, root: &SyncRootEntry, op: &MoveOp, current: &str) -> Result<()> {
     let mut rows = db.list_rows_under(&root.id, current)?;
     rows.extend(db.get_file(&root.id, current)?);
+    // A file moved in from elsewhere is still the server's: its own move,
+    // queued behind this one, brings it.
+    let moving_in: Vec<String> = db
+        .list_moves(&root.id)?
+        .into_iter()
+        .filter(|l| l.id > op.id && !l.is_delete && !l.is_dir && !under(&l.from_path, current))
+        .map(|l| l.to_path)
+        .collect();
     for row in rows {
         let abs = row_abs(db, root, &row.path)?;
-        if !row.is_dir && abs.is_file() && !crate::cloud_files::is_dehydrated(&abs) {
+        if !row.is_dir && !moving_in.contains(&row.path) && abs.is_file() && !crate::cloud_files::is_dehydrated(&abs) {
             db.reset_to_new(&root.id, &row.path)?;
         }
     }

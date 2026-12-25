@@ -169,10 +169,18 @@ solange die Datei unter einem anderen Namen im selben Sync Root liegt.
   ein Auftrag dazwischen braucht den Namen), oder liegt die Datei noch dort,
   bekommt sie einen freien Namen („name (2).ext“). Lehnt
   der Server endgültig ab, gehen hydrierte Dateien als neu hoch, Online-Dateien
-  bleiben unberührt. Gelöscht wird in keinem dieser Fälle.
+  bleiben unberührt. Gelöscht wird in keinem dieser Fälle. Eine Datei, die ein
+  späterer Auftrag von außerhalb hineinschiebt, behält ihre Version: Der Server
+  hat sie noch, der eigene Move bringt sie mit.
 - **Das eigene Echo.** Einen Verzeichnis-Move meldet der Changes-Feed zurück
   ([ADR-0065](0065-teilbaum-move-reist-als-ein-praefix-ereignis.md)). Der Client merkt ihn
   sich und übergeht ihn, sonst träfe er einen neuen Ordner unter dem alten Namen.
+  Vergessen wird er erst, wenn der Cursor über seine Feed-Seite hinaus ist: Eine
+  abgebrochene Seite kommt noch einmal, und das Echo gälte sonst als Umbenennung
+  am Server, die den lokalen Ordner umbenennt und mit späteren Tombstones leert.
+  Je Seite deckt jeder Vermerk nur ein Ereignis, ein weiteres gleiches gilt als
+  fremd. Ordner-Ereignisse, die dieselben Pfade berühren, werden dafür in der
+  Reihenfolge des Feeds angewendet.
 - **Tombstones sind nur ein Hinweis.** Ein Move hinterlässt im Feed am
   verlassenen Pfad einen Tombstone mit neuer Id; steht dort inzwischen eine
   andere Datei, träfe er sie. Maßgeblich ist die Reihenfolge des Feeds: Ein
@@ -268,8 +276,8 @@ die zuvor gescheiterten Seeds erneut geprüft).
 Mit der gemeinsamen Sperre über 20.000 Szenarien: ohne Ordner-Umbenennung alle
 richtig, mit ihr 2 Fehlschläge (offene Zeilen, kein Inhalt verloren).
 Seit das Modell Umbenennungen auch wie Windows meldet und alte Ordnernamen
-sofort neu benutzt: mit Ordner-Umbenennung 6 von 20.000, davon 4 auch ohne die
-Abschnitte unten, darunter eine verlorene Datei (Seed 4704).
+sofort neu benutzt: ohne Ordner-Umbenennung alle richtig, mit ihr 3 von 20.000
+(offene Zeilen, kein Inhalt verloren), nur mit Ereignissen alle richtig.
 
 **Ordner umbenannt, alter Name sofort neu benutzt.** Windows meldet eine
 Umbenennung als Entfernen und neuen Eintrag, nie als Paar. Die Identität eines

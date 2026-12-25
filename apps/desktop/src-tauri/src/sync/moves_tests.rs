@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use mockito::{Matcher, Mock, ServerGuard};
 
+use super::predicates::{merge_prefix_moves, RenamePlan};
+use super::reconcile::{earlier_in_page, mirror_server_rename, settle_move_echoes};
 use super::events::{record_rename, stage_delete, stage_dir_created_with, stage_upload_with};
 use super::local_fs::{FakeFs, LocalFs};
 use super::moves;
@@ -992,6 +994,30 @@ async fn replacing_a_legacy_row_with_an_online_only_file_waits_for_a_walk() {
     }
     delete.assert_async().await;
     mv.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_refused_folder_move_leaves_a_file_moving_into_it_its_version() {
+    let mut w = World::new().await;
+    w.hydrated("/c.bin");
+    w.hydrated("/d/a.bin");
+    w.folder("/d", true);
+    let _refused = w.move_mock("/d", "/e", 404).await;
+    let _folder = w.stat_mock(&["/d", "/e"], &[]).await;
+    // Asked only by a row that has lost its version.
+    let _source = w.stat_mock(&["/c.bin"], &[("/c.bin", "content of /c.bin")]).await;
+    let mv = w.move_mock("/c.bin", "/e/c.bin", 200).await;
+
+    w.mv("/d", "/e");
+    w.gone("/d");
+    w.mv("/c.bin", "/e/c.bin");
+    w.gone("/c.bin");
+    w.cycle().await;
+
+    mv.assert_async().await;
+    let version = |rel: &str| w.db.get_file("root-1", rel).unwrap().unwrap().server_version;
+    assert_eq!(version("/e/a.bin"), -1, "the server never got the folder's file there");
+    assert_eq!(version("/e/c.bin"), 4);
 }
 
 #[tokio::test]
@@ -2666,4 +2692,71 @@ async fn only_what_the_server_has_is_freed_up() {
     // Nothing while a row is still looking for its file.
     w.db.mark_disappeared("root-1", "/d/synced.bin").unwrap();
     assert_eq!(free("/e"), (vec![], 1));
+}
+
+// ── this client's own folder moves coming back through the feed ──────────────
+
+/// "/d" renamed to "/f" and back, both on the server. The page reporting it is
+/// taken twice, as one cut short is: neither time may the folder move, or the
+/// tombstones of "/f" would later remove it with everything in it.
+#[tokio::test]
+async fn a_page_taken_again_does_not_replay_our_own_folder_moves() {
+    let w = World::new().await;
+    w.folder("/d", true);
+    w.online("/d/a.bin");
+    for (from, to) in [("/d", "/f"), ("/f", "/d")] {
+        w.mv(from, to);
+        assert!(w.db.record_move("root-1", from, to, true, true).unwrap());
+        let op = w.db.list_moves("root-1").unwrap().pop().unwrap();
+        w.db.finish_move(op.id).unwrap();
+        w.db.delete_move(op.id).unwrap();
+    }
+    let events = [("/d", "/f", 1), ("/f", "/d", 2)].map(|(old, new, seq)| crate::api::PrefixMoveEvent {
+        old_prefix: old.into(), new_prefix: new.into(), seq,
+    });
+    let matcher = crate::sync::ignore::IgnoreMatcher::from_patterns("");
+    let mirror = |old: &str, new: &str| {
+        mirror_server_rename(&w.db, &*w.fs, &w.root, &matcher, (old, new), 0, true, true, |_| {})
+    };
+
+    // Cut short after the first event, then the whole page again.
+    assert_eq!(mirror("/d", "/f"), None);
+    assert_eq!(mirror("/d", "/f"), None);
+    assert_eq!(mirror("/f", "/d"), None);
+    assert!(w.abs("/d/a.bin").exists());
+    assert!(w.db.get_file("root-1", "/d/a.bin").unwrap().is_some());
+
+    // Past it, someone else's rename of the same name is applied.
+    settle_move_echoes(&w.db, "root-1", &events);
+    assert!(mirror("/d", "/f").is_some());
+    assert!(w.abs("/f/a.bin").exists());
+}
+
+#[tokio::test]
+async fn only_the_first_event_of_a_pair_is_taken_for_our_own_move() {
+    let w = World::new().await;
+    w.folder("/d", true);
+    w.online("/d/a.bin");
+    w.mv("/d", "/f");
+    assert!(w.db.record_move("root-1", "/d", "/f", true, true).unwrap());
+    let op = w.db.list_moves("root-1").unwrap().pop().unwrap();
+    w.db.finish_move(op.id).unwrap();
+    w.db.delete_move(op.id).unwrap();
+    // Ours, then someone else's: back, and to the same name again.
+    let events = [("/d", "/f", 1), ("/f", "/d", 2), ("/d", "/f", 3)].map(|(old, new, seq)| {
+        crate::api::PrefixMoveEvent { old_prefix: old.into(), new_prefix: new.into(), seq }
+    });
+    let matcher = crate::sync::ignore::IgnoreMatcher::from_patterns("");
+    let plan = merge_prefix_moves(RenamePlan::default(), &events);
+
+    let applied: Vec<bool> = plan.renames.iter().enumerate()
+        .map(|(i, (old, new))| {
+            let earlier = earlier_in_page(&plan.renames, i);
+            mirror_server_rename(&w.db, &*w.fs, &w.root, &matcher, (old, new), earlier, true, true, |_| {}).is_some()
+        })
+        .collect();
+
+    assert_eq!(applied, [false, true, true]);
+    assert!(w.abs("/f/a.bin").exists() && !w.abs("/d").exists());
+    assert!(w.db.get_file("root-1", "/f/a.bin").unwrap().is_some());
 }

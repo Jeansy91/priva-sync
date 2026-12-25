@@ -186,6 +186,7 @@ impl SyncEngine {
             let _ = self.db.config_set(
                 &format!("changes_cursor_{}", root.id), &cursor.to_string(),
             );
+            settle_move_echoes(&self.db, &root.id, &page.moves);
 
             // Inbound bulk-delete guard: checked after every page
             // against the durable staged count (`RemoveLocal` now stages via
@@ -383,7 +384,8 @@ impl SyncEngine {
     ) -> bool {
         let matcher = IgnoreMatcher::from_patterns(&self.db.get_ignore_patterns().unwrap_or_default());
         let long_paths = crate::long_paths::enabled();
-        for (old, new) in &plan.renames {
+        for (i, (old, new)) in plan.renames.iter().enumerate() {
+            let earlier = earlier_in_page(&plan.renames, i);
             if !root.read_only && !another_page(&self.db, &root.id) {
                 return false;
             }
@@ -394,7 +396,7 @@ impl SyncEngine {
             // Off the workers: re-pointing placeholders calls into Cloud Files.
             let applied = moves::blocking(move || {
                 Ok(mirror_server_rename(
-                    &db, &SystemFs, &root_blk, &matcher, (&old, &new), prefix_move, long_paths,
+                    &db, &SystemFs, &root_blk, &matcher, (&old, &new), earlier, prefix_move, long_paths,
                     // Suppress the watcher delete for the path we are vacating.
                     |old| mark_server_initiated_remove(&removes, &root_blk.id, old),
                 ))
@@ -1142,6 +1144,23 @@ pub(super) fn settled_by_rename(
     settle_rename_target(db, root_id, entry)
 }
 
+/// The cursor is past these events: what of them were this client's own moves
+/// coming back is accounted for. Not before, or a page taken again would apply
+/// them as someone else's and move a folder that carries the old name now.
+pub(super) fn settle_move_echoes(db: &crate::db::LocalDb, root_id: &str, events: &[crate::api::PrefixMoveEvent]) {
+    for event in events {
+        if let Err(e) = db.take_move_echo(root_id, &event.old_prefix, &event.new_prefix) {
+            warn!("cannot forget the echo of '{}': {e:#}", event.old_prefix);
+        }
+    }
+}
+
+/// How often the rename at `i` already came up in this page: each occurrence
+/// accounts for one echo, any further one is someone else's.
+pub(super) fn earlier_in_page(renames: &[(String, String)], i: usize) -> usize {
+    renames[..i].iter().filter(|r| **r == renames[i]).count()
+}
+
 /// Mirror one server-announced rename onto disk and rows. Returns the paths
 /// when it was applied.
 ///
@@ -1155,6 +1174,7 @@ pub(super) fn mirror_server_rename(
     root:        &SyncRootEntry,
     matcher:     &IgnoreMatcher,
     (old, new):  (&str, &str),
+    earlier:     usize,
     prefix_move: bool,
     long_paths:  bool,
     before:      impl FnOnce(&str),
@@ -1167,7 +1187,7 @@ pub(super) fn mirror_server_rename(
     // Our own move coming back: already mirrored and versions raised. A new
     // folder may carry the old name by now, and applying the move again would
     // take it along (ADR-0100).
-    if db.take_move_echo(&root.id, old, new).unwrap_or(false) {
+    if earlier < db.move_echoes(&root.id, old, new).unwrap_or(0) {
         return None;
     }
     let Some((old, new)) = vet_rename(db, root, matcher, old, new, long_paths) else {
@@ -1369,7 +1389,7 @@ mod tests {
         fs.placeholder(&base.join("dir/a.bin"), "/dir/a.bin", true);
         let matcher = IgnoreMatcher::from_patterns("");
         let apply = |old: &str, new: &str| {
-            mirror_server_rename(&db, &fs, &root, &matcher, (old, new), true, false, |_| {})
+            mirror_server_rename(&db, &fs, &root, &matcher, (old, new), 0, true, false, |_| {})
         };
         let version = |path: &str| db.get_file("r1", path).unwrap().unwrap().server_version;
 
@@ -1405,7 +1425,7 @@ mod tests {
         let matcher = IgnoreMatcher::from_patterns("");
 
         let pair = ("/a.bin", "/b.bin");
-        assert!(mirror_server_rename(&db, &fs, &root, &matcher, pair, false, false, |_| {}).is_some());
+        assert!(mirror_server_rename(&db, &fs, &root, &matcher, pair, 0, false, false, |_| {}).is_some());
 
         let ops = db.list_moves("r1").unwrap();
         assert_eq!(ops.len(), 1);
@@ -1422,7 +1442,7 @@ mod tests {
 
         // Through at once: nothing stays behind.
         let pair = ("/b.bin", "/c.bin");
-        assert!(mirror_server_rename(&db, &fs, &root, &matcher, pair, false, false, |_| {}).is_some());
+        assert!(mirror_server_rename(&db, &fs, &root, &matcher, pair, 0, false, false, |_| {}).is_some());
         assert!(db.list_moves("r1").unwrap().is_empty());
     }
 
@@ -1554,7 +1574,7 @@ mod tests {
 
         assert!(refuses_rename(&db, &fs, &root, "/zw.bin", "/b.bin"));
         let pair = ("/zw.bin", "/b.bin");
-        assert!(mirror_server_rename(&db, &fs, &root, &matcher, pair, false, false, |_| {}).is_none());
+        assert!(mirror_server_rename(&db, &fs, &root, &matcher, pair, 0, false, false, |_| {}).is_none());
         assert!(db.get_file("r1", "/b.bin").unwrap().is_none());
         assert!(abs("/zw.bin").exists());
 
@@ -1562,7 +1582,7 @@ mod tests {
         std::fs::remove_file(abs("/b.bin")).unwrap();
         db.upsert_synced_with_version("r1", "/c.bin", 1, 0, b"h", 1).unwrap();
         db.record_move("r1", "/c.bin", "/d.bin", false, true).unwrap();
-        assert!(mirror_server_rename(&db, &fs, &root, &matcher, pair, false, false, |_| {}).is_none());
+        assert!(mirror_server_rename(&db, &fs, &root, &matcher, pair, 0, false, false, |_| {}).is_none());
         assert!(abs("/zw.bin").exists());
     }
 

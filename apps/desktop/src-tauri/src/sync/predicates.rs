@@ -91,8 +91,20 @@ pub(crate) fn detect_renames(
 /// Re-sorts shallowest-first same as [`detect_renames`], so an id-detected
 /// rename and a prefix-move event landing in the same page still apply in
 /// parent-before-child order.
+///
+/// Events that touch each other's paths (a folder renamed there and back) are
+/// steps one after another and keep the feed's order, behind the rest.
 pub(crate) fn merge_prefix_moves(mut plan: RenamePlan, moves: &[PrefixMoveEvent]) -> RenamePlan {
-    for m in moves {
+    let under = |p: &str, dir: &str| p.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    let touch = |a: &str, b: &str| under(a, b) || under(b, a);
+    let chained = moves.iter().enumerate().any(|(i, a)| {
+        moves[i + 1..].iter().any(|b| {
+            [&a.old_prefix, &a.new_prefix].into_iter()
+                .any(|p| touch(p, &b.old_prefix) || touch(p, &b.new_prefix))
+        })
+    });
+    let in_order: &[PrefixMoveEvent] = if chained { &[] } else { moves };
+    for m in in_order {
         plan.renames.push((m.old_prefix.clone(), m.new_prefix.clone()));
     }
     plan.renames.sort_by(|a, b| {
@@ -100,6 +112,11 @@ pub(crate) fn merge_prefix_moves(mut plan: RenamePlan, moves: &[PrefixMoveEvent]
             .cmp(&b.0.matches('/').count())
             .then_with(|| a.0.cmp(&b.0))
     });
+    if chained {
+        let mut moves: Vec<_> = moves.iter().collect();
+        moves.sort_by_key(|m| m.seq);
+        plan.renames.extend(moves.iter().map(|m| (m.old_prefix.clone(), m.new_prefix.clone())));
+    }
     plan
 }
 
