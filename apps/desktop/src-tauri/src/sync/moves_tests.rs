@@ -2972,9 +2972,61 @@ async fn an_own_folder_move_coming_back_makes_up_for_a_lost_version() {
         ]}).to_string())
         .create_async().await;
 
-    moves::heal_moved_versions(&w.db, &w.api, &w.root, "/f").await.unwrap();
+    moves::heal_moved_versions(&w.db, &w.api, &w.root, &["/f"]).await.unwrap();
 
     assert_eq!(w.db.get_file("root-1", "/f/a.bin").unwrap().unwrap().server_version, 4);
+}
+
+#[tokio::test]
+async fn the_folder_moves_of_one_page_are_checked_in_shared_requests() {
+    let mut w = World::new().await;
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    for d in 0..153 {
+        let dir = format!("/d{d}");
+        w.folder(&dir, true);
+        for f in 0..4 {
+            let path = format!("{dir}/f{f}.bin");
+            w.online(&path);
+            w.db.set_server_file_id("root-1", &path, &path).unwrap();
+            files.push(path);
+        }
+        dirs.push(dir);
+    }
+    // Every file has a newer version on the server, under its own id and hash.
+    let hashes: std::collections::HashMap<String, String> = files.iter()
+        .map(|p| {
+            let row = w.db.get_file("root-1", p).unwrap().unwrap();
+            (p.clone(), hex::encode(row.server_hash.unwrap()))
+        })
+        .collect();
+    let stat = w.server.mock("POST", "/api/v1/sync-roots/srv-1/files/stat")
+        .with_header("content-type", "application/json")
+        .with_body_from_request(move |request| {
+            let body: serde_json::Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+            let results: Vec<_> = body["paths"].as_array().unwrap().iter()
+                .map(|p| {
+                    let path = p.as_str().unwrap();
+                    serde_json::json!({
+                        "path": path, "found": true, "id": path,
+                        "content_hash": hashes[path], "server_version": 4,
+                    })
+                })
+                .collect();
+            serde_json::json!({ "results": results }).to_string().into_bytes()
+        })
+        // 612 files in blocks of 500.
+        .expect(2)
+        .create_async().await;
+
+    // A folder named twice is asked about once.
+    let dirs: Vec<&str> = dirs.iter().map(String::as_str).chain(["/d0"]).collect();
+    moves::heal_moved_versions(&w.db, &w.api, &w.root, &dirs).await.unwrap();
+
+    stat.assert_async().await;
+    for path in &files {
+        assert_eq!(w.db.get_file("root-1", path).unwrap().unwrap().server_version, 4, "{path}");
+    }
 }
 
 #[tokio::test]

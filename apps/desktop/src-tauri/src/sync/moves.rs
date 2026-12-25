@@ -1986,21 +1986,39 @@ pub(crate) fn heal_version(db: &LocalDb, server_root_id: &str, server_path: &str
     adopt_version(db, &root.id, &follow(&owed, server_path), stat).unwrap_or(false)
 }
 
-/// After a folder move of our own has come back through the feed: bring rows
-/// below it that still carry an older version up to date.
+/// After folder moves of our own have come back through the feed: bring rows
+/// below them that still carry an older version up to date. All folders of a
+/// page share the requests: one each takes minutes after many renames.
 pub(super) async fn heal_moved_versions(
-    db: &LocalDb, api: &AuthedApi, root: &SyncRootEntry, dir: &str,
+    db: &LocalDb, api: &AuthedApi, root: &SyncRootEntry, dirs: &[&str],
 ) -> Result<()> {
     let mut paths = Vec::new();
-    for row in db.list_rows_under(&root.id, dir)? {
-        if !row.is_dir && row.sync_status == SyncStatus::Synced && row.server_hash.is_some()
-            && db.server_file_id(&root.id, &row.path)?.is_some()
-        {
-            paths.push(row.path);
+    let mut seen = std::collections::HashSet::new();
+    for dir in dirs {
+        for row in db.list_rows_under(&root.id, dir)? {
+            if !row.is_dir && row.sync_status == SyncStatus::Synced && row.server_hash.is_some()
+                && db.server_file_id(&root.id, &row.path)?.is_some()
+                && seen.insert(row.path.clone())
+            {
+                paths.push(row.path);
+            }
         }
     }
-    for chunk in paths.chunks(super::RETRY_STAT_BATCH_SIZE) {
-        let stats = stat(api, root, chunk).await?;
+    // A failed request leaves the other blocks to be asked about.
+    let mut outcome = Ok(());
+    let mut progress = super::Progress::new();
+    for (i, chunk) in paths.chunks(super::RETRY_STAT_BATCH_SIZE).enumerate() {
+        if progress.due() {
+            let done = i * super::RETRY_STAT_BATCH_SIZE;
+            info!("'{}': checked the versions of {done}/{} moved file(s)", root.name, paths.len());
+        }
+        let stats = match stat(api, root, chunk).await {
+            Ok(stats) => stats,
+            Err(e) => {
+                outcome = Err(e);
+                continue;
+            }
+        };
         let _gate = db.gate();
         if has_remote_work(db, &root.id) {
             break;
@@ -2009,7 +2027,7 @@ pub(super) async fn heal_moved_versions(
             adopt_version(db, &root.id, &entry.path, entry)?;
         }
     }
-    Ok(())
+    outcome
 }
 
 // ─── Carrying moves to the server ─────────────────────────────────────────────

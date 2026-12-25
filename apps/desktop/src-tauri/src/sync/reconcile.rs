@@ -15,7 +15,7 @@ use crate::cloud_files::{self, PlaceholderInfo};
 use crate::db::SyncRootEntry;
 use super::local_fs::{LocalFs, Stamp, SystemFs};
 use crate::db::LocalDb;
-use super::{mark_server_initiated_remove, moves, refresh_identity, LocalChange, SyncEngine, adopt_server_files, apply_server_dir_entry, hash_file, TransferOp, CHANGES_PAGE_LIMIT, RETRY_STAT_BATCH_SIZE};
+use super::{mark_server_initiated_remove, moves, refresh_identity, LocalChange, SyncEngine, adopt_server_files, apply_server_dir_entry, hash_file, TransferOp, CHANGES_PAGE_LIMIT, RETRY_STAT_BATCH_SIZE, Progress};
 use super::engine_placeholders::record_dirty_dirs;
 use super::predicates::{detect_renames, merge_prefix_moves, RenamePlan};
 use super::retry::{compute_next_retry, with_retry};
@@ -311,17 +311,21 @@ impl SyncEngine {
         }
         // Folder moves of our own coming back: a version the answer to one did
         // not reach is made up for here.
-        for event in moves {
-            if self.db.move_echoes(&root.id, &event.old_prefix, &event.new_prefix).unwrap_or(0) > 0 {
-                if let Err(e) = moves::heal_moved_versions(&self.db, &self.api, root, &event.new_prefix).await {
-                    warn!("cannot check the versions under '{}': {e:#}", event.new_prefix);
-                }
-            }
+        let own: Vec<&str> = moves.iter()
+            .filter(|e| self.db.move_echoes(&root.id, &e.old_prefix, &e.new_prefix).unwrap_or(0) > 0)
+            .map(|e| e.new_prefix.as_str())
+            .collect();
+        if let Err(e) = moves::heal_moved_versions(&self.db, &self.api, root, &own).await {
+            warn!("cannot check the versions under {} moved folder(s): {e:#}", own.len());
         }
         // After the renames: a folder move brings the rows to where they are meant.
         taken.note(&self.db, &root.id, changes, moves)?;
 
+        let mut progress = Progress::new();
         for (i, entry) in changes.iter().enumerate() {
+            if progress.due() {
+                info!("'{}': {i}/{total} server change(s) processed", root.name);
+            }
             if settled_by_rename(&self.db, &root.id, &plan, entry) {
                 continue;
             }
@@ -394,7 +398,11 @@ impl SyncEngine {
     ) -> bool {
         let matcher = IgnoreMatcher::from_patterns(&self.db.get_ignore_patterns().unwrap_or_default());
         let long_paths = crate::long_paths::enabled();
+        let mut progress = Progress::new();
         for (i, (old, new)) in plan.renames.iter().enumerate() {
+            if progress.due() {
+                info!("'{}': {i}/{} server rename(s) processed", root.name, plan.renames.len());
+            }
             let earlier = earlier_in_page(&plan.renames, i);
             if !root.read_only && !another_page(&self.db, &root.id) {
                 return false;
