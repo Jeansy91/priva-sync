@@ -228,15 +228,14 @@ ihren eigenen Inhalt öffnen. Er verschränkt auf der Ebene ganzer Funktionen; e
 gemeinsames Schloss zwischen Vormerken und Abgleich gibt es nicht. Im Modell
 haben Zeilen ohne Identität einen eigenen mtime (siehe oben). Ergebnis über
 100.000 Szenarien: ohne Ordner-Umbenennung alle richtig, mit
-Ordner-Umbenennung 62 Fehlschläge (siehe unten).
+Ordner-Umbenennung 38 Fehlschläge (siehe unten; nach der letzten Korrektur nur
+die zuvor gescheiterten Seeds erneut geprüft).
 
 Bekannte Lücken:
 
-- **Ordner-Umbenennungen**, gemischt mit Dateioperationen (62 von 100.000):
-  36 behalten eine offene Zeile, 24 verlieren im Modell den Inhalt einer
-  Online-Datei (22 davon mit Zeilen ohne Identität), 2 lassen eine Datei nicht
-  öffnen. Nicht einzeln untersucht.
-
+- **Ordner-Umbenennungen**, gemischt mit Dateioperationen (38 der 100.000
+  Szenarien): 36 behalten eine offene Zeile, 2 lassen eine Datei nicht öffnen.
+  Nicht einzeln untersucht.
 - **Ordner ohne Identität**, dessen Platzhalter den Pfad eines anderen Ordners
   ohne Identität nennt, bekommt seine erst, wenn jener eine hat (nächster Walk).
   Zwei vor dem ersten Walk getauschte Ordner warten so aufeinander (aus dem Code

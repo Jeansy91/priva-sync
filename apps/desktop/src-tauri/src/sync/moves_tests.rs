@@ -2025,6 +2025,51 @@ async fn a_stored_path_gives_no_row_a_file_another_one_knows() {
     assert_eq!(identity_of(&w, "/b.bin"), None);
 }
 
+/// Unseen by the watcher: "/e" renamed to "/f", "/d" to "/e", and a new file
+/// under the name of one that left with "/f". The walk stages it before it
+/// comes to "/f" and merges the folders: the file that moved must not count as
+/// replaced by the new one, which would delete it on the server.
+#[tokio::test]
+async fn a_new_file_under_a_moved_ones_name_deletes_nothing_on_the_walk() {
+    let w = World::new().await;
+    for dir in ["/d", "/e"] {
+        w.folder(dir, true);
+    }
+    w.online("/d/a.bin");
+    w.online("/e/b.bin");
+    w.mv("/e", "/f");
+    w.mv("/d", "/e");
+    std::fs::write(w.abs("/e/b.bin"), "new").unwrap();
+
+    w.walk();
+
+    assert_eq!(deletes_owed(&w), Vec::<String>::new());
+    let row = w.db.get_file("root-1", "/f/b.bin").unwrap().unwrap();
+    assert_eq!(row.content_hash, blake3::hash(b"content of /e/b.bin").as_bytes());
+}
+
+/// The occupant of a move's target whose own file still stands there has not
+/// been replaced, even by an online-only look at that path.
+#[tokio::test]
+async fn a_folder_merge_never_deletes_a_file_standing_at_its_own_path() {
+    let w = World::new().await;
+    for dir in ["/e", "/f"] {
+        w.folder(dir, true);
+    }
+    // A row under "/e" the server has, without a file anywhere, and "/f/b.bin"
+    // in place.
+    w.online("/e/b.bin");
+    w.online("/f/b.bin");
+    // Written beside it first: the two must not share an inode.
+    std::fs::write(w.abs("/e/new"), "new").unwrap();
+    std::fs::rename(w.abs("/e/new"), w.abs("/e/b.bin")).unwrap();
+
+    moves::apply_move(&w.db, &*w.fs, &w.root, "/e", "/f").unwrap();
+
+    assert_eq!(deletes_owed(&w), Vec::<String>::new());
+    assert!(w.db.get_file("root-1", "/f/b.bin").unwrap().is_some());
+}
+
 fn identity_of(w: &World, rel: &str) -> Option<Vec<u8>> {
     w.db.get_file("root-1", rel).unwrap().and_then(|r| r.file_identity)
 }

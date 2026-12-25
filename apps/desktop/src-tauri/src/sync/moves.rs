@@ -834,6 +834,14 @@ fn move_row(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFil
         // Replaced. An online-only file cannot be uploaded over the occupant,
         // so the occupant goes (to the server's trash) and the file moves.
         _ if fs.is_dehydrated(&abs) => {
+            // Not while its own file, another than the moving row's, stands
+            // there: nothing replaced it, and deleting it takes its content.
+            if occupant.file_identity.is_some()
+                && occupant.file_identity != row.file_identity
+                && fs.identity(&abs).ok() == occupant.file_identity
+            {
+                return Ok(false);
+            }
             db.record_replaced(&root.id, to, occupant.server_version, true)?;
             apply_move(db, fs, root, from, to)
         }
