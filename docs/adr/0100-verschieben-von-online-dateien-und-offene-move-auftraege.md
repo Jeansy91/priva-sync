@@ -39,11 +39,20 @@ solange die Datei unter einem anderen Namen im selben Sync Root liegt.
   liegt (auch dort, wohin ein offener Auftrag sie gebracht hat). Sonst wird die
   Identität eingetragen. Ohne das pendelte eine solche Zeile endlos zwischen
   „verschwunden“ und „ausstehend“.
-- **Die erste Identität wird am Inhalt geprüft.** Nimmt eine synchrone Zeile
-  ohne Identität die einer lokal vorhandenen Datei an, deren Blob nicht ihr Pfad
-  ist, wird die Datei einmal gehasht; weicht sie ab, ist die Zeile ausstehend.
-  Größe und mtime allein könnten zufällig passen. Die Online-Datei einer anderen
+- **Die erste Identität wird am Inhalt geprüft, wenn der Blob widerspricht.**
+  Nimmt eine synchrone Zeile ohne Identität die einer lokal vorhandenen Datei
+  an, deren Platzhalter einen anderen Pfad nennt, wird die Datei einmal gehasht;
+  weicht sie ab, ist die Zeile ausstehend. Größe und mtime allein könnten
+  zufällig passen. Ohne Blob (kein Platzhalter) wird nicht gelesen, sonst läse
+  der erste Start nach dem Update jede solche Datei ganz. In Kauf genommen: Eine
+  fremde Datei ohne Blob mit gleicher Größe und gleichem mtime am Pfad einer
+  Zeile ohne Identität gilt als deren Datei. Die Online-Datei einer anderen
   Zeile nimmt sie nie an.
+- **Identitäten vor dem Verbinden.** Vor dem Anmelden bei Cloud Files tragen
+  Zeilen ohne Identität die ihrer Online-Datei ein, wo immer im Root sie liegt:
+  Deren Blob kann noch niemand umgeschrieben haben und nennt die Zeile. Danach
+  lässt sich eine vor dem Start verschobene oder getauschte Datei unterscheiden.
+  Ordner sind ausgenommen.
 - **Die Zeile folgt sofort, der Server über ein Journal.** Umbenennen der Zeilen
   und Eintrag in `local_moves` passieren in einer Transaktion. Die Aufträge
   werden der Reihe nach ausgeführt und überstehen Neustart und Ausfall. Solange
@@ -84,6 +93,36 @@ solange die Datei unter einem anderen Namen im selben Sync Root liegt.
   angewendeten Seite prüft der Client, ob ein Auftrag offen ist, und hört dann
   auf; der Cursor hält den Rest fest. Sonst läse die Umbenennungserkennung den
   Vorsprung der Zeilen als Umbenennung auf dem Server und nähme den Move zurück.
+- **Jeder Eintrag prüft noch einmal, unter einer Sperre.** Auch innerhalb einer
+  Seite kann ein Move dazukommen. Vor jedem Eintrag und jeder Umbenennung bricht
+  der Client ab, wenn inzwischen ein Auftrag offen ist, und lässt den Cursor
+  stehen. Das Schreiben selbst (Platzhalter, veröffentlichter Download,
+  Konfliktkopie, Ordner, Umbenennung, Löschung) prüft noch einmal und hält dabei
+  dieselbe Sperre wie das Eintragen eines Auftrags (`LocalDb::gate`). Liegt die
+  Datei der Zeile schon woanders, ohne dass der Watcher das gemeldet hat,
+  entsteht am alten Pfad kein neuer Platzhalter; der Eintrag kommt in die
+  Wiederholungsliste.
+- **Eine Server-Umbenennung gibt keine Identität weiter.** Steht am Ziel eine
+  andere Datei als die der Zeile, oder hat eine andere den alten Pfad
+  übernommen, während die eigene woanders liegt, wird nicht gespiegelt. Die
+  Einträge werden dann einzeln angewendet.
+- **Was unter einem Ordner neu ist, zieht nicht mit um.** Liegt nach dem
+  Umbenennen unter dem alten Namen schon Neues (neuer Ordner gleichen Namens)
+  oder im Ziel eine Datei, die inzwischen hineingeschoben wurde, wird der Ordner
+  Eintrag für Eintrag verschoben: Neues bleibt unter dem alten Namen, keine
+  Zeile verdrängt eine andere dem Namen nach.
+- **Ältere Server und die Version.** Lehnt der Server einen Move nur wegen der
+  Version ab, fragt der Client die Quelle ab. Antwortet statt der lebenden Zeile
+  ein Tombstone, gilt die Version aus der Ablehnung, wenn diese die Quelle nennt
+  und die Auflistung des Ordners dort die Datei der Zeile zeigt (File-Id oder
+  Hash, soweit bekannt).
+- **Kein Auftrag hält den Pull für immer an.** Offline und 5xx werden weiter
+  abgewartet. Bleibt ein Auftrag trotz Antwort des Servers liegen (fünfmal je
+  Programmlauf), wird er aufgegeben: Zieht dieselbe Datei später weiter, beginnt
+  der nächste Auftrag dort, wo der Server sie hat. Sonst wird die Umbenennung
+  lokal zurückgenommen, wenn der alte Pfad frei ist, andernfalls gilt dasselbe
+  wie bei einer endgültigen Ablehnung, und der Stand des alten Pfads wird neu
+  geholt. Gelöscht wird nichts.
 - **Nicht auf den Async-Threads.** Suchen, Hashen und Cloud-Files-Aufrufe laufen
   in `spawn_blocking`; der Hydrations-Callback braucht dieselbe Runtime.
 - **Letzte Prüfung vor jedem DELETE**: derselbe Entscheid noch einmal,
@@ -181,24 +220,31 @@ Umbenennungen laufen auch dort über das Journal.
 Ein Zufallstest (`sync/sim_tests.rs`, fester Seed) spielt Umbenennen, Tauschen,
 Ersetzen, Bearbeiten, Löschen und Anlegen gegen ein Servermodell, mit verlorenen,
 vertauschten und verspäteten Ereignissen und beliebig eingestreuten
-Sync-Schritten. Ein Teil der Zeilen hat keine Identität, ein Teil der
-Platzhalter nennt einen Hilfsnamen, und am Ende muss jede synchrone Datei auch
-nach dem Freigeben ihren eigenen Inhalt öffnen. Er verschränkt auf der Ebene
-ganzer Funktionen; ein gemeinsames Schloss zwischen Vormerken und Abgleich gibt
-es nicht. 30.000 Szenarien ohne Ordner-Umbenennung laufen durch. Ein Lauf über
-200.000 mit einem früheren Stand hatte 73 Fehlschläge; die 60 ausgegebenen
-laufen jetzt durch, die übrigen 13 sind nicht einzeln geprüft.
+Sync-Schritten, auch während eine Feed-Seite angewendet wird; ein zweiter
+zusätzlich Ordner-Umbenennungen. Ein Teil der Zeilen
+hat keine Identität (auch bei Online-Dateien), ein Teil der Platzhalter nennt
+einen Hilfsnamen, und am Ende muss jede synchrone Datei auch nach dem Freigeben
+ihren eigenen Inhalt öffnen. Er verschränkt auf der Ebene ganzer Funktionen; ein
+gemeinsames Schloss zwischen Vormerken und Abgleich gibt es nicht. Im Modell
+haben Zeilen ohne Identität einen eigenen mtime (siehe oben). Ergebnis über
+100.000 Szenarien: ohne Ordner-Umbenennung alle richtig, mit
+Ordner-Umbenennung 62 Fehlschläge (siehe unten).
 
 Bekannte Lücken:
 
-- **Online-Datei ohne Identität**, verschoben oder getauscht, bevor ein Walk
-  eine eingetragen hat: Nur der Blob benennt sie, und über ihre Serverkopie kann
-  eine andere Datei hochgeladen werden (12 von 2.000 Szenarien mit
-  `SIM_LEGACY_ONLINE=1`). Im Standardlauf sind solche Zeilen ausgenommen.
-- **Ordner-Umbenennungen**, die sich mit Dateioperationen mischen, bevor der
-  Client sie verarbeitet (`SIM_FOLDERS=1`, 27 von 2.000): verlorener Inhalt von
-  Online-Dateien, Platzhalter unter „Name (2)“, die nicht oder mit fremdem
-  Inhalt öffnen, offen bleibende Zeilen oder Aufträge.
+- **Ordner-Umbenennungen**, gemischt mit Dateioperationen (62 von 100.000):
+  36 behalten eine offene Zeile, 24 verlieren im Modell den Inhalt einer
+  Online-Datei (22 davon mit Zeilen ohne Identität), 2 lassen eine Datei nicht
+  öffnen. Nicht einzeln untersucht.
+
+- **Ordner ohne Identität**, dessen Platzhalter den Pfad eines anderen Ordners
+  ohne Identität nennt, bekommt seine erst, wenn jener eine hat (nächster Walk).
+  Zwei vor dem ersten Walk getauschte Ordner warten so aufeinander (aus dem Code
+  gelesen, nicht getestet).
+- **Zeile ohne Identität, deren Datei fehlt:** Die Prüfung vor dem Anlegen eines
+  Platzhalters erkennt den Move nicht, bevor ihn der Watcher meldet.
+- **Schon falsch heruntergeladene Dateien** (lokal, als synchron geführt) erkennt
+  der Client nicht; erneutes Freigeben und Öffnen heilt sie.
 - **Freigeben durch den Explorer** meldet Windows ohne registrierten
   Dehydrate-Callback nicht; das Öffnen hängt dann an der eingetragenen Identität.
 

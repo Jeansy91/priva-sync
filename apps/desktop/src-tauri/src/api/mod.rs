@@ -259,6 +259,10 @@ pub struct DirEntry {
     pub path:   String,
     #[serde(default)]
     pub is_dir: bool,
+    #[serde(default)]
+    pub id:     String,
+    #[serde(default)]
+    pub content_hash: String,
 }
 
 /// One page of the changes-feed (ADR-0036), owned sync-root and Shared Mount

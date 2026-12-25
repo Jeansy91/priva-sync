@@ -21,6 +21,10 @@ pub struct LocalDb {
     /// OS credential store for the auth tokens; unset = tokens stay in the
     /// `config` table (see `crate::secret_store`).
     pub(crate) secrets: std::sync::OnceLock<std::sync::Arc<dyn crate::secret_store::SecretStore>>,
+    /// See [`LocalDb::gate`].
+    moves_gate: std::sync::Mutex<()>,
+    /// How often the server has refused each journal entry, this session.
+    pub(crate) move_refusals: std::sync::Mutex<std::collections::HashMap<i64, u32>>,
 }
 
 // ─── Migrations ───────────────────────────────────────────────────────────────
@@ -299,6 +303,7 @@ impl LocalDb {
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT IN ('schema_migrations', 'sqlite_sequence')")
             .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
             .unwrap();
+        self.move_refusals.lock().unwrap().clear();
         for table in tables {
             conn.execute(&format!("DELETE FROM {table}"), []).unwrap();
         }
@@ -364,6 +369,8 @@ impl LocalDb {
         Ok(Self {
             conn: std::sync::Mutex::new(conn),
             secrets: std::sync::OnceLock::new(),
+            moves_gate: std::sync::Mutex::new(()),
+            move_refusals: Default::default(),
         })
     }
 }

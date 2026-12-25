@@ -167,8 +167,12 @@ impl SyncEngine {
             // file changes (ADR-0065: the move's own rows no longer bump
             // seq), so "caught up" must check both sources.
             let caught_up = page.changes.is_empty() && page.moves.is_empty();
-            if !caught_up {
-                self.apply_changes_batch(root, &page.changes, &page.moves, &mut taken).await?;
+            if !caught_up
+                && !self.apply_changes_batch(root, &page.changes, &page.moves, &mut taken).await?
+            {
+                // Cut short: the cursor stays on this page.
+                self.emit_progress_done(&root.id);
+                return Ok(());
             }
             let (next_cursor, should_continue) = next_pagination_step(cursor, &page);
             cursor = next_cursor;
@@ -274,7 +278,7 @@ impl SyncEngine {
         changes:  &[crate::api::ServerFileEntry],
         moves:    &[crate::api::PrefixMoveEvent],
         taken:    &mut Taken,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let total = changes.len();
         info!("processing {} server change(s) for '{}'", total, root.name);
 
@@ -296,8 +300,13 @@ impl SyncEngine {
                 RenamePlan::default()
             }
         };
-        let plan = merge_prefix_moves(plan, moves);
-        self.apply_renames(root, &plan, moves).await;
+        let mut plan = merge_prefix_moves(plan, moves);
+        // A rename that cannot be mirrored leaves its entries to be applied
+        // one by one.
+        plan.forget_where(|old, new| refuses_rename(&self.db, &SystemFs, root, old, new));
+        if !self.apply_renames(root, &plan, moves).await {
+            return Ok(false);
+        }
         // After the renames: a folder move brings the rows to where they are meant.
         taken.note(&self.db, &root.id, changes, moves)?;
 
@@ -306,21 +315,28 @@ impl SyncEngine {
                 continue;
             }
 
+            if !root.read_only && !another_page(&self.db, &root.id) {
+                return Ok(false);
+            }
             let action = if entry.is_deleted { "delete" } else { "download" };
             self.emit_progress(&root.id, i + 1, total, &entry.path, action);
-            self.apply_one_change(root, entry, taken).await;
+            let applied = self.apply_one_change(root, entry, taken).await;
             // Per-file Done — UI raeumt den aktiven Slot auf.
             self.emit_progress(&root.id, i + 1, total, &entry.path, "file_done");
+            if !applied {
+                return Ok(false);
+            }
         }
 
         self.emit_progress_done(&root.id);
-        Ok(())
+        Ok(root.read_only || another_page(&self.db, &root.id))
     }
 
     /// Apply a single feed entry, recording a retryable failure instead of
     /// propagating one: the cursor moves on regardless, so a lost entry would
-    /// never come back on its own.
-    async fn apply_one_change(&self, root: &SyncRootEntry, entry: &crate::api::ServerFileEntry, taken: &Taken) {
+    /// never come back on its own. `false` when it was not applied because of
+    /// a local move; then the cursor must not pass it.
+    async fn apply_one_change(&self, root: &SyncRootEntry, entry: &crate::api::ServerFileEntry, taken: &Taken) -> bool {
         // Every server change touches the entry's parent chain on disk —
         // creating, replacing or removing something inside it — which is
         // exactly what clears those directories' Explorer status. Recorded up
@@ -328,6 +344,10 @@ impl SyncEngine {
         self.mark_dirs_dirty(&root.id, &entry.path, entry.is_dir && !entry.is_deleted);
 
         if let Err(e) = self.apply_server_change(root, entry, Some(taken)).await {
+            // The page comes again as a whole: nothing to note about one entry.
+            if e.is::<PageOutdated>() {
+                return false;
+            }
             record_failure(
                 "apply change", "server_change", &entry.path, &e, 1,
                 |next_retry| {
@@ -342,6 +362,7 @@ impl SyncEngine {
             // detected by identity. Cheap no-op when already set.
             let _ = self.db.set_server_file_id(&root.id, &entry.path, &entry.id);
         }
+        true
     }
 
     /// Mirror server-side renames onto the local disk + DB. For each
@@ -359,10 +380,13 @@ impl SyncEngine {
         root:  &SyncRootEntry,
         plan:  &RenamePlan,
         moves: &[crate::api::PrefixMoveEvent],
-    ) {
+    ) -> bool {
         let matcher = IgnoreMatcher::from_patterns(&self.db.get_ignore_patterns().unwrap_or_default());
         let long_paths = crate::long_paths::enabled();
         for (old, new) in &plan.renames {
+            if !root.read_only && !another_page(&self.db, &root.id) {
+                return false;
+            }
             let prefix_move = moves.iter().any(|m| m.old_prefix == *old && m.new_prefix == *new);
             let (db, root_blk, matcher) = (self.db.clone(), root.clone(), matcher.clone());
             let removes = self.server_initiated_removes.clone();
@@ -380,13 +404,20 @@ impl SyncEngine {
                 warn!("rename failed: {e:#}");
                 None
             });
-            let Some((old, new)) = applied else { continue };
+            let Some((old, new)) = applied else {
+                // Refused only just now: take the page again.
+                if !root.read_only && !another_page(&self.db, &root.id) {
+                    return false;
+                }
+                continue;
+            };
             self.record_transfer(TransferOp::Renamed, &new, &root.name);
             // Both ends of the move lost a child resp. gained one.
             self.mark_dirs_dirty(&root.id, &old, false);
             self.mark_dirs_dirty(&root.id, &new, false);
             info!("renamed locally (server move): {old} -> {new}");
         }
+        true
     }
 
     /// Drain `failed_server_changes` rows for this root whose backoff window
@@ -452,6 +483,8 @@ impl SyncEngine {
                             info!("retry succeeded for '{}'", entry.path);
                             let _ = self.db.delete_failed_server_change(row.id);
                         }
+                        // Not an attempt: the row stays due.
+                        Err(e) if e.is::<PageOutdated>() => {}
                         Err(e) => {
                             let next_attempt = row.attempt_count + 1;
                             let next_retry = compute_next_retry(now, next_attempt);
@@ -637,13 +670,20 @@ impl SyncEngine {
             content_matches,
             is_readonly_mount: root.is_mount() && root.read_only,
         };
+        if !entry.is_deleted {
+            let (db, root_blk, path, rel) = (self.db.clone(), root.clone(), local_path.clone(), entry.path.clone());
+            moves::blocking(move || before_write(&db, &SystemFs, &root_blk, &path, &rel)).await?;
+        }
 
         match decide_server_change(entry, &state) {
             // Tombstones returned above (`apply_tombstone`).
             ServerChangeAction::KeepLocalOverDelete
             | ServerChangeAction::ForgetDeletedRow
             | ServerChangeAction::RemoveLocal => Ok(()),
-            ServerChangeAction::CreateLocalDir => apply_server_dir_entry(&self.db, root, entry),
+            ServerChangeAction::CreateLocalDir => write_gated(
+                &self.db, &SystemFs, root, &local_path, &entry.path,
+                || apply_server_dir_entry(&self.db, root, entry),
+            ),
             ServerChangeAction::Conflict => {
                 // Covers both sub-cases the original code logged separately
                 // (local modified vs. local deleted while the server moved
@@ -727,14 +767,43 @@ impl SyncEngine {
                 .map(|dt| dt.timestamp())
                 .unwrap_or(0);
 
-            let outcome = cloud_files::ensure_placeholder(
-                local_path,
-                &PlaceholderInfo {
-                    relative_path: &entry.path,
-                    size:          entry.size,
-                    mtime,
-                },
-            )?;
+            // Checked and written under one gate: no local move comes up
+            // between the two.
+            let outcome = write_gated(&self.db, &SystemFs, root, local_path, &entry.path, || {
+                if !local_path.exists() && self.db.get_file(&root.id, &entry.path)?.is_some() {
+                    info!("placeholder created again for '{}'", entry.path);
+                }
+                let outcome = cloud_files::ensure_placeholder(
+                    local_path,
+                    &PlaceholderInfo {
+                        relative_path: &entry.path,
+                        size:          entry.size,
+                        mtime,
+                    },
+                )?;
+                if outcome == cloud_files::PlaceholderOutcome::NeedsFullDownload {
+                    return Ok(outcome);
+                }
+
+                // Record the server-side state in the DB immediately. The
+                // placeholder represents "in sync with server" semantically — the
+                // bytes-on-disk part is just a hydration detail. Without this row
+                // a future reconcile_local could see "file on disk, no DB record"
+                // and stage the placeholder for upload (it would skip via
+                // is_dehydrated, but better to set the truth explicitly).
+                // The version travels with the row: each Cloud-Filter hydration is
+                // its own request, and without a version on the placeholder there
+                // is nothing to notice a server-side rewrite against.
+                let server_hash = hex::decode(entry.content_hash.as_deref().unwrap_or(""))
+                    .unwrap_or_default();
+                self.db.upsert_synced_with_version(
+                    &root.id, &entry.path,
+                    entry.size, mtime, &server_hash,
+                    entry.server_version.unwrap_or(-1),
+                )?;
+                refresh_identity(&self.db, &root.id, &entry.path, local_path);
+                Ok(outcome)
+            })?;
 
             // A pinned file may not have its bytes dropped, so no placeholder
             // can stand in for the server's new content — write it out for
@@ -751,24 +820,6 @@ impl SyncEngine {
                 with_retry(&ep, || self.download_file(root, &ep, &lp, ExpectedContent::from_entry(entry))).await?;
                 return Ok(());
             }
-
-            // Record the server-side state in the DB immediately. The
-            // placeholder represents "in sync with server" semantically — the
-            // bytes-on-disk part is just a hydration detail. Without this row
-            // a future reconcile_local could see "file on disk, no DB record"
-            // and stage the placeholder for upload (it would skip via
-            // is_dehydrated, but better to set the truth explicitly).
-            // The version travels with the row: each Cloud-Filter hydration is
-            // its own request, and without a version on the placeholder there
-            // is nothing to notice a server-side rewrite against.
-            let server_hash = hex::decode(entry.content_hash.as_deref().unwrap_or(""))
-                .unwrap_or_default();
-            self.db.upsert_synced_with_version(
-                &root.id, &entry.path,
-                entry.size, mtime, &server_hash,
-                entry.server_version.unwrap_or(-1),
-            )?;
-            refresh_identity(&self.db, &root.id, &entry.path, local_path);
 
             // Count the placeholder as the delivered download. This is the
             // *only* pull path on Windows, so without it the per-cycle
@@ -839,22 +890,26 @@ impl SyncEngine {
         // the bytes and hashed them in the same pass. Publishing it is the
         // rename, which stays atomic exactly as before.
         let (hash, size) = (staged.hash.clone(), staged.size);
-        staged.publish(local_path)?;
+        // A move may have come up during the transfer.
+        write_gated(&self.db, &SystemFs, root, local_path, server_path, move || {
+            staged.publish(local_path)?;
 
-        let mtime = local_path.metadata()?
-            .modified()
-            .unwrap_or(UNIX_EPOCH)
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+            let mtime = local_path.metadata()?
+                .modified()
+                .unwrap_or(UNIX_EPOCH)
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
 
-        self.db.upsert_file(
-            &root.id, server_path,
-            size, mtime, &hash,
-            SyncStatus::Synced, Some(&hash),
-        )?;
-        // The download replaced the file, and with it its identity.
-        refresh_identity(&self.db, &root.id, server_path, local_path);
+            self.db.upsert_file(
+                &root.id, server_path,
+                size, mtime, &hash,
+                SyncStatus::Synced, Some(&hash),
+            )?;
+            // The download replaced the file, and with it its identity.
+            refresh_identity(&self.db, &root.id, server_path, local_path);
+            Ok(())
+        })?;
 
         self.record_transfer(TransferOp::Downloaded, server_path, &root.name);
         info!("downloaded: {server_path}");
@@ -873,26 +928,28 @@ impl SyncEngine {
             })
             .await?;
 
-        let conflict_path = materialise_conflict(
-            &self.db, &root.id, &server_entry.path, local_path, winner, None,
-            |hash, size| {
-                let mtime = local_path.metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(UNIX_EPOCH)
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
-                self.db.upsert_file(
-                    &root.id, &server_entry.path,
-                    size, mtime, hash,
-                    SyncStatus::Synced, Some(hash),
-                )?;
-                refresh_identity(&self.db, &root.id, &server_entry.path, local_path);
-                self.record_transfer(TransferOp::Downloaded, &server_entry.path, &root.name);
-                Ok(())
-            },
-            |payload| { self.app.emit("sync_conflict", payload).ok(); },
-        )?;
+        let conflict_path = write_gated(&self.db, &SystemFs, root, local_path, &server_entry.path, || {
+            materialise_conflict(
+                &self.db, &root.id, &server_entry.path, local_path, winner, None,
+                |hash, size| {
+                    let mtime = local_path.metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(UNIX_EPOCH)
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
+                    self.db.upsert_file(
+                        &root.id, &server_entry.path,
+                        size, mtime, hash,
+                        SyncStatus::Synced, Some(hash),
+                    )?;
+                    refresh_identity(&self.db, &root.id, &server_entry.path, local_path);
+                    self.record_transfer(TransferOp::Downloaded, &server_entry.path, &root.name);
+                    Ok(())
+                },
+                |payload| { self.app.emit("sync_conflict", payload).ok(); },
+            )
+        })?;
 
         warn!("conflict resolved for '{}' — local copy saved as '{}'",
             server_entry.path,
@@ -919,6 +976,65 @@ pub(super) fn may_apply_over(
     db: &crate::db::LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, path: &Path, rel: &str,
 ) -> Result<bool> {
     Ok(moves::settle_occupant(db, fs, root, path, rel)? && !moves::has_remote_work(db, &root.id))
+}
+
+/// The rows are ahead of the page being applied: nothing more of it is taken,
+/// and the cursor stays.
+#[derive(Debug)]
+pub(super) struct PageOutdated;
+
+impl std::fmt::Display for PageOutdated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a local move came up while the page was being applied")
+    }
+}
+
+impl std::error::Error for PageOutdated {}
+
+/// The last look before a live entry creates or replaces something at `path`.
+/// The watcher may have noticed a move since the page was fetched, or not yet:
+/// either way a placeholder there would be a second copy of a file that only
+/// moved, and its row would take the new one's identity.
+pub(super) fn before_write(
+    db: &crate::db::LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, path: &Path, rel: &str,
+) -> Result<()> {
+    if !root.read_only && !another_page(db, &root.id) {
+        return Err(PageOutdated.into());
+    }
+    if !root.read_only && moves::moved_on(db, fs, root, path, rel)? {
+        // As the watcher would: the next cycle finds where it went.
+        if db.get_file(&root.id, rel)?.is_some_and(|r| r.sync_status == SyncStatus::Synced) {
+            db.mark_disappeared(&root.id, rel)?;
+        }
+        anyhow::bail!("the file of this path has just been moved");
+    }
+    Ok(())
+}
+
+/// [`before_write`] and `write` under one gate: no local move comes up between
+/// the check and what relies on it.
+pub(super) fn write_gated<T>(
+    db: &crate::db::LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, path: &Path, rel: &str,
+    write: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let _gate = db.gate();
+    before_write(db, fs, root, path, rel)?;
+    write()
+}
+
+/// Whether [`mirror_server_rename`] would leave this rename alone because it
+/// would hand a row's identity to another file.
+pub(super) fn refuses_rename(
+    db: &crate::db::LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, old: &str, new: &str,
+) -> bool {
+    let base = Path::new(&root.local_path);
+    let abs = |rel: &str| resolve_row_path(db, &root.id, base, rel);
+    match (abs(old), abs(new)) {
+        (Ok(old_abs), Ok(new_abs)) => {
+            moves::takes_another_file(db, fs, root, old, &old_abs, &new_abs).unwrap_or(true)
+        }
+        _ => false,
+    }
 }
 
 /// A live entry whose content is the one the row already has from the server
@@ -1043,6 +1159,11 @@ pub(super) fn mirror_server_rename(
     long_paths:  bool,
     before:      impl FnOnce(&str),
 ) -> Option<(String, String)> {
+    // Checked and renamed under one gate: the watcher runs alongside.
+    let _gate = db.gate();
+    if !root.read_only && !another_page(db, &root.id) {
+        return None;
+    }
     // Our own move coming back: already mirrored and versions raised. A new
     // folder may carry the old name by now, and applying the move again would
     // take it along (ADR-0100).
@@ -1065,6 +1186,10 @@ pub(super) fn mirror_server_rename(
         }
     };
 
+    if moves::takes_another_file(db, fs, root, &old, &old_abs, &new_abs).unwrap_or(true) {
+        warn!("rename '{old}'->'{new}' not applied: another file stands there");
+        return None;
+    }
     before(&old);
 
     if old_abs.exists() && !new_abs.exists() {
@@ -1384,6 +1509,78 @@ mod tests {
         // Other content on the server is judged as before.
         let other = ServerFileEntry { content_hash: Some("00".into()), ..echo };
         assert!(!take_unchanged_content(&db, &NoLocate, "r1", &other, &file).unwrap());
+    }
+
+    /// The page was being applied, the entry for "/zw.bin" not yet, when the
+    /// file moved on to "/b.bin". No placeholder may be made at the old path,
+    /// whether the watcher has reported the move by then or not.
+    #[test]
+    fn a_live_entry_does_not_bring_back_a_file_moved_since_the_page_began() {
+        let (tmp, db, root) = rename_fixture();
+        let fs = crate::sync::local_fs::FakeFs::new(tmp.path());
+        let abs = |rel: &str| Path::new(&root.local_path).join(rel.trim_start_matches('/'));
+        std::fs::create_dir_all(&root.local_path).unwrap();
+        std::fs::write(abs("/zw.bin"), "content").unwrap();
+        db.upsert_synced_with_version("r1", "/zw.bin", 7, 0, b"h", 3).unwrap();
+        db.set_file_identity("r1", "/zw.bin", &fs.identity(&abs("/zw.bin")).unwrap()).unwrap();
+        let gate = |rel: &str| before_write(&db, &fs, &root, &abs(rel), rel);
+        assert!(gate("/zw.bin").is_ok());
+        assert!(gate("/new.bin").is_ok(), "a file new on the server is still taken");
+
+        // Not reported yet: only the file system knows.
+        std::fs::rename(abs("/zw.bin"), abs("/b.bin")).unwrap();
+        let refused = gate("/zw.bin").unwrap_err();
+        assert!(!refused.is::<PageOutdated>());
+        assert_eq!(db.get_file("r1", "/zw.bin").unwrap().unwrap().sync_status, SyncStatus::Disappeared);
+
+        // Reported: the rows are ahead of the page, which ends here.
+        db.record_move("r1", "/zw.bin", "/b.bin", false, true).unwrap();
+        assert!(gate("/zw.bin").unwrap_err().is::<PageOutdated>());
+    }
+
+    /// A row at "/zw.bin" holding the identity of a placeholder made there
+    /// anew must not be moved onto the file the user has at "/b.bin".
+    #[test]
+    fn a_server_rename_hands_no_identity_to_another_file() {
+        let (tmp, db, root) = rename_fixture();
+        let fs = crate::sync::local_fs::FakeFs::new(tmp.path());
+        let abs = |rel: &str| Path::new(&root.local_path).join(rel.trim_start_matches('/'));
+        std::fs::create_dir_all(&root.local_path).unwrap();
+        std::fs::write(abs("/zw.bin"), "placeholder").unwrap();
+        std::fs::write(abs("/b.bin"), "the file").unwrap();
+        db.upsert_synced_with_version("r1", "/zw.bin", 11, 0, b"h", 3).unwrap();
+        db.set_file_identity("r1", "/zw.bin", &fs.identity(&abs("/zw.bin")).unwrap()).unwrap();
+        let matcher = IgnoreMatcher::from_patterns("");
+
+        assert!(refuses_rename(&db, &fs, &root, "/zw.bin", "/b.bin"));
+        let pair = ("/zw.bin", "/b.bin");
+        assert!(mirror_server_rename(&db, &fs, &root, &matcher, pair, false, false, |_| {}).is_none());
+        assert!(db.get_file("r1", "/b.bin").unwrap().is_none());
+        assert!(abs("/zw.bin").exists());
+
+        // Nothing is taken while a local move is open, either.
+        std::fs::remove_file(abs("/b.bin")).unwrap();
+        db.upsert_synced_with_version("r1", "/c.bin", 1, 0, b"h", 1).unwrap();
+        db.record_move("r1", "/c.bin", "/d.bin", false, true).unwrap();
+        assert!(mirror_server_rename(&db, &fs, &root, &matcher, pair, false, false, |_| {}).is_none());
+        assert!(abs("/zw.bin").exists());
+    }
+
+    /// A file deleted or taken out of the folder is brought back as before.
+    #[test]
+    fn a_live_entry_brings_back_a_deleted_file() {
+        let (tmp, db, root) = rename_fixture();
+        let fs = crate::sync::local_fs::FakeFs::new(tmp.path());
+        let abs = Path::new(&root.local_path).join("a.bin");
+        std::fs::create_dir_all(&root.local_path).unwrap();
+        std::fs::write(&abs, "content").unwrap();
+        db.upsert_synced_with_version("r1", "/a.bin", 7, 0, b"h", 3).unwrap();
+        db.set_file_identity("r1", "/a.bin", &fs.identity(&abs).unwrap()).unwrap();
+
+        std::fs::rename(&abs, tmp.path().join("outside.bin")).unwrap();
+        assert!(before_write(&db, &fs, &root, &abs, "/a.bin").is_ok());
+        std::fs::remove_file(tmp.path().join("outside.bin")).unwrap();
+        assert!(before_write(&db, &fs, &root, &abs, "/a.bin").is_ok());
     }
 
     #[test]

@@ -30,6 +30,8 @@ mod moves;
 pub(crate) use moves::hydration_target;
 #[cfg(windows)]
 pub(crate) use moves::repoint_before_free_up;
+#[cfg(windows)]
+use moves::claim_online_only_files;
 #[cfg(test)]
 mod moves_tests;
 #[cfg(test)]

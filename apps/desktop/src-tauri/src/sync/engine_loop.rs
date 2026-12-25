@@ -171,6 +171,11 @@ impl SyncEngine {
                 warn!("Explorer namespace refresh failed: {e:#}");
             }
 
+            // Before the first fetch, upload or walk: rows without a file
+            // identity take it from their online-only files.
+            #[cfg(windows)]
+            super::claim_online_only_files(&self.db, &roots).await;
+
             // Connect Cloud Files hydration callbacks for every root.
             // The lease disconnects (CfDisconnectSyncRoot) when the inner loop
             // ends (watcher restart); removing a root disconnects it earlier,

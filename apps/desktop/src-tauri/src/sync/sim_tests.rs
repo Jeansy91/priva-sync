@@ -8,9 +8,11 @@
 //! transfer of one upload or delete, and downloads of live feed entries (this
 //! user is the only writer, so there is nothing to fetch).
 //!
+//! While a page of the feed is applied, the user goes on working and watcher
+//! events keep arriving.
+//!
 //! `SIM_SEEDS=200000` runs more seeds, `SIM_SEED=17` one with its log,
-//! `SIM_SHOW=20` prints more failures. `SIM_FOLDERS=1` also renames folders;
-//! that mode still fails for some seeds (ADR-0100) and is not part of the test.
+//! `SIM_SHOW=20` prints more failures. A second test also renames folders.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -22,7 +24,10 @@ use super::ignore::IgnoreMatcher;
 use super::local_fs::{FakeFs, LocalFs};
 use super::moves;
 use super::predicates::{detect_renames, merge_prefix_moves, should_persist_upload_result};
-use super::reconcile::{another_page, apply_tombstone, may_apply_over, mirror_server_rename, settled_by_rename, take_unchanged_content};
+use super::reconcile::{
+    another_page, apply_tombstone, may_apply_over, mirror_server_rename, refuses_rename, settled_by_rename,
+    take_unchanged_content, write_gated, PageOutdated,
+};
 use super::reconcile_incoming_delete::{settle_incoming_deletes, Taken};
 use super::resolve_disappeared::resolve_disappeared_for_root;
 use super::transfer_decide::upload_is_settled;
@@ -152,8 +157,8 @@ impl Server {
     }
     fn list(&self, dir: &str) -> serde_json::Value {
         let entries: Vec<_> = self.rows.iter()
-            .filter(|r| !r.deleted && r.path.rsplit_once('/').is_some_and(|(p, _)| p == dir))
-            .map(|r| serde_json::json!({"path": r.path, "is_dir": r.is_dir}))
+            .filter(|r| !r.deleted && r.path.rsplit_once('/').is_some_and(|(p, _)| p == dir.trim_end_matches('/')))
+            .map(|r| serde_json::json!({"path": r.path, "is_dir": r.is_dir, "id": r.id, "content_hash": hex_hash(&r.content)}))
             .collect();
         serde_json::json!({"entries": entries, "next_cursor": ""})
     }
@@ -292,6 +297,23 @@ struct Ops {
     folder_rename: bool,
 }
 
+/// What became of a live entry.
+enum Applied {
+    Done,
+    /// Recorded to be tried again; the cursor moves on.
+    Later,
+    /// A local move came up: the page stays.
+    Outdated,
+}
+
+fn entry_of(r: &Row) -> ServerFileEntry {
+    ServerFileEntry {
+        id: r.id.clone(), path: r.path.clone(), size: r.content.len() as i64, mtime: String::new(),
+        content_hash: Some(hex_hash(&r.content)), is_deleted: r.deleted, updated_at: String::new(),
+        server_version: Some(r.version), is_dir: r.is_dir, seq: r.seq,
+    }
+}
+
 struct Case {
     _area:    tempfile::TempDir,
     base:     PathBuf,
@@ -310,6 +332,11 @@ struct Case {
     /// only contents are held to: none may get lost.
     loose:    bool,
     cursor:   i64,
+    ops:      Ops,
+    /// What the user still has to do.
+    users:    usize,
+    /// Entries that failed, as `failed_server_changes` keeps them.
+    retry:    Vec<String>,
     names:    u64,
     rng:      Rng,
     log:      Vec<String>,
@@ -359,7 +386,7 @@ impl Case {
         let mut case = Self {
             _area: area, base, bin, db, fs, root, server, api,
             removes: ServerRemoves::default(), intended: BTreeMap::new(), events: VecDeque::new(),
-            faults: Vec::new(), loose: ops.folder_rename, cursor: 0, names: 0, rng, log: Vec::new(),
+            faults: Vec::new(), loose: ops.folder_rename, cursor: 0, ops, users: 0, retry: Vec::new(), names: 0, rng, log: Vec::new(),
         };
         let mut paths = FILES.to_vec();
         for _ in 0..2 + case.rng.below(4) {
@@ -397,14 +424,18 @@ impl Case {
         // What older versions and programs leave behind: a row without an
         // identity, a placeholder storing a temporary name. Both at once only
         // with local bytes, or nothing could tell the file again.
-        //
-        // An online-only file without identity is a known gap, left out here:
-        // moved or swapped before a walk has recorded one, only its stored
-        // path tells it, and another file can end up uploaded over its server
-        // copy. SIM_LEGACY_ONLINE=1 includes it (ADR-0100).
-        let legacy = self.rng.chance(15) && (!online || std::env::var_os("SIM_LEGACY_ONLINE").is_some());
+        let legacy = self.rng.chance(15);
         let stale = self.rng.chance(15) && (!legacy || !online);
-        if !legacy {
+        if legacy {
+            // A row without an identity gets an mtime no other file has. A
+            // plain file of the same size and mtime standing at its path is
+            // taken for it unread -- by design: reading all of them at the
+            // first start is not worth that coincidence (ADR-0100).
+            let secs = 1_600_000_000 + self.names;
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+            self.db.upsert_synced_with_version("root-1", rel, content.len() as i64, secs as i64, hash.as_bytes(), 3).unwrap();
+        } else {
             self.db.set_file_identity("root-1", rel, &self.fs.identity(&path).unwrap()).unwrap();
         }
         let blob = if stale { format!("{rel}.save-1234.part") } else { rel.to_string() };
@@ -682,9 +713,20 @@ impl Case {
             return;
         }
         self.log.push("pull".into());
+        for path in std::mem::take(&mut self.retry) {
+            let found = {
+                let s = self.server.lock().unwrap();
+                s.live(&path).map(|i| entry_of(&s.rows[i]))
+            };
+            match found.map(|entry| self.apply_live(&entry)) {
+                Some(Applied::Later | Applied::Outdated) => self.retry.push(path),
+                Some(Applied::Done) | None => {}
+            }
+        }
         let page_size = 1 + self.rng.below(4);
         let mut taken = Taken::default();
         loop {
+            let upto;
             let (changes, events): (Vec<ServerFileEntry>, Vec<PrefixMoveEvent>) = {
                 let s = self.server.lock().unwrap();
                 let mut seqs: Vec<i64> = s.rows.iter().map(|r| r.seq).chain(s.events.iter().map(|e| e.2))
@@ -695,37 +737,60 @@ impl Case {
                 let within = |seq: i64| seq > self.cursor && seq <= last;
                 let mut rows: Vec<&Row> = s.rows.iter().filter(|r| within(r.seq)).collect();
                 rows.sort_by_key(|r| r.seq);
-                let changes = rows.iter().map(|r| ServerFileEntry {
-                    id: r.id.clone(), path: r.path.clone(), size: r.content.len() as i64, mtime: String::new(),
-                    content_hash: Some(hex_hash(&r.content)), is_deleted: r.deleted, updated_at: String::new(),
-                    server_version: Some(r.version), is_dir: r.is_dir, seq: r.seq,
-                }).collect();
+                let changes = rows.iter().map(|r| entry_of(r)).collect();
                 let events = s.events.iter().filter(|e| within(e.2))
                     .map(|e| PrefixMoveEvent { old_prefix: e.0.clone(), new_prefix: e.1.clone(), seq: e.2 })
                     .collect();
-                self.cursor = last;
+                upto = last;
                 (changes, events)
             };
-            let plan = merge_prefix_moves(
+            // As `process_downloads_paged` does it: a page that a local move
+            // overtakes is left alone and the cursor stays.
+            self.meanwhile();
+            if !another_page(&self.db, "root-1") {
+                return;
+            }
+            let mut plan = merge_prefix_moves(
                 detect_renames(&self.db.list_server_file_ids("root-1").unwrap(), &changes), &events);
+            plan.forget_where(|old, new| refuses_rename(&self.db, &*self.fs, &self.root, old, new));
             let matcher = IgnoreMatcher::from_patterns("");
             for (old, new) in &plan.renames {
+                self.meanwhile();
+                if !another_page(&self.db, "root-1") {
+                    return;
+                }
                 let prefix = events.iter().any(|m| m.old_prefix == *old && m.new_prefix == *new);
-                mirror_server_rename(&self.db, &*self.fs, &self.root, &matcher, (old, new), prefix, true, |_| {});
+                let applied = mirror_server_rename(
+                    &self.db, &*self.fs, &self.root, &matcher, (old, new), prefix, true, |_| {});
+                if applied.is_none() && !another_page(&self.db, "root-1") {
+                    return;
+                }
             }
             taken.note(&self.db, "root-1", &changes, &events).unwrap();
             for entry in &changes {
                 if settled_by_rename(&self.db, "root-1", &plan, entry) {
                     continue;
                 }
+                self.meanwhile();
+                if !another_page(&self.db, "root-1") {
+                    return;
+                }
                 if entry.is_deleted {
                     apply_tombstone(&self.db, "root-1", entry, Some(&taken)).unwrap();
                 } else if !entry.is_dir {
-                    self.apply_live(entry);
+                    match self.apply_live(entry) {
+                        Applied::Done => {}
+                        Applied::Later => self.retry.push(entry.path.clone()),
+                        Applied::Outdated => return,
+                    }
                 } else {
                     self.db.set_server_file_id("root-1", &entry.path, &entry.id).unwrap();
                 }
             }
+            if !another_page(&self.db, "root-1") {
+                return;
+            }
+            self.cursor = upto;
             // As `process_downloads_paged` does it: the last page is settled,
             // one that found a local move with more to come is not.
             let more = {
@@ -739,28 +804,57 @@ impl Case {
                 return;
             }
         }
+        self.meanwhile();
         settle_incoming_deletes(&self.db, &self.api, &self.removes, &self.root).await.unwrap();
     }
 
     /// `apply_server_change` for a file, up to where it would transfer bytes:
     /// with nobody else writing, a conflict or a download over a local file is
     /// a fault.
-    fn apply_live(&mut self, entry: &ServerFileEntry) {
+    fn apply_live(&mut self, entry: &ServerFileEntry) -> Applied {
         if moves::is_parked(&entry.path) {
-            return;
+            return Applied::Done;
         }
         self.db.unstage_incoming_delete("root-1", &entry.path, false).unwrap();
         let path = self.abs(&entry.path);
         if path.is_file() && !may_apply_over(&self.db, &*self.fs, &self.root, &path, &entry.path).unwrap() {
-            return;
+            return Applied::Later;
         }
         let row = self.db.get_file("root-1", &entry.path).unwrap();
         if row.as_ref().is_some_and(|r| r.sync_status == SyncStatus::Conflict) {
-            return;
+            return Applied::Done;
+        }
+        if take_unchanged_content(&self.db, &*self.fs, "root-1", entry, &path).unwrap() {
+            self.db.set_server_file_id("root-1", &entry.path, &entry.id).unwrap();
+            return Applied::Done;
+        }
+        // A file that is not there is created, as a placeholder.
+        let content = {
+            let s = self.server.lock().unwrap();
+            s.live(&entry.path).map(|i| s.rows[i].content.clone())
+        };
+        let written = write_gated(&self.db, &*self.fs, &self.root, &path, &entry.path, || {
+            if !path.exists() && row.is_none() {
+                let Some(content) = &content else { return Ok(()) };
+                self.log.push(format!("  pull creates {}", entry.path));
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                std::fs::write(&path, content)?;
+                self.fs.placeholder(&path, &entry.path, true);
+                let version = entry.server_version.unwrap_or(-1);
+                let hash = blake3::hash(content);
+                self.db.upsert_synced_with_version("root-1", &entry.path, entry.size, 0, hash.as_bytes(), version)?;
+                self.db.set_file_identity("root-1", &entry.path, &self.fs.identity(&path)?)?;
+            }
+            Ok(())
+        });
+        match written {
+            Ok(()) => {}
+            Err(e) if e.is::<PageOutdated>() => return Applied::Outdated,
+            Err(_) => return Applied::Later,
         }
         self.db.set_server_file_id("root-1", &entry.path, &entry.id).unwrap();
-        if take_unchanged_content(&self.db, &*self.fs, "root-1", entry, &path).unwrap() || !path.is_file() {
-            return;
+        if !path.is_file() {
+            return Applied::Done;
         }
         let local = (!self.fs.is_dehydrated(&path)).then(|| hex_hash(&std::fs::read(&path).unwrap()));
         if local == entry.content_hash {
@@ -769,6 +863,24 @@ impl Case {
             }
         } else if local.is_some() {
             self.faults.push(format!("pull would treat {} as changed on the server", entry.path));
+        }
+        Applied::Done
+    }
+
+    /// The user and the watcher do not wait for a page to be applied.
+    fn meanwhile(&mut self) {
+        if !self.rng.chance(15) {
+            return;
+        }
+        for _ in 0..1 + self.rng.below(4) {
+            if self.users > 0 && self.rng.chance(50) {
+                self.users -= 1;
+                self.user_op(self.ops);
+            } else if self.rng.chance(90) {
+                self.deliver();
+            } else {
+                self.walk();
+            }
         }
     }
 
@@ -887,12 +999,24 @@ impl Case {
         Ok(())
     }
 
+    fn start(&mut self) {
+        moves::claim_online_only(&self.db, &*self.fs, &self.root).unwrap();
+    }
+
     async fn run(&mut self, ops: Ops) -> Result<(), Failure> {
-        let mut user = 1 + self.rng.below(5);
+        self.users = 1 + self.rng.below(5);
+        // What the user does before the client's first step happens while it is
+        // not running; it starts by claiming the online-only files.
+        let mut started = false;
         for _ in 0..40 {
-            match self.rng.below(12) {
-                0..=2 if user > 0 => {
-                    user -= 1;
+            let step = self.rng.below(12);
+            if !started && (3..=9).contains(&step) {
+                started = true;
+                self.start();
+            }
+            match step {
+                0..=2 if self.users > 0 => {
+                    self.users -= 1;
                     self.user_op(ops);
                 }
                 3..=5 => self.deliver(),
@@ -908,9 +1032,12 @@ impl Case {
             }
             self.check_step()?;
         }
-        while user > 0 {
-            user -= 1;
+        while self.users > 0 {
+            self.users -= 1;
             self.user_op(ops);
+        }
+        if !started {
+            self.start();
         }
         while !self.events.is_empty() {
             self.deliver();
@@ -988,7 +1115,16 @@ fn scenarios_that_once_lost_a_file() {
 
 #[test]
 fn random_scenarios_end_as_the_user_left_them() {
-    let ops = Ops { folder_rename: std::env::var_os("SIM_FOLDERS").is_some() };
+    random_scenarios(Ops::default());
+}
+
+/// Held to contents only: see [`Case::loose`].
+#[test]
+fn random_scenarios_with_folder_renames_keep_every_content() {
+    random_scenarios(Ops { folder_rename: true });
+}
+
+fn random_scenarios(ops: Ops) {
     let seeds = match (std::env::var("SIM_SEED"), std::env::var("SIM_SEEDS")) {
         (Ok(one), _) => {
             let one: u64 = one.parse().unwrap();

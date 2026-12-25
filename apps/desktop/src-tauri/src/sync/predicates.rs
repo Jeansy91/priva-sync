@@ -29,6 +29,21 @@ pub(crate) struct RenamePlan {
     pub rename_targets: HashSet<String>,
 }
 
+impl RenamePlan {
+    /// Take back the renames `refused` names, with what they would settle.
+    pub(crate) fn forget_where(&mut self, refused: impl Fn(&str, &str) -> bool) {
+        let (consumed_old, rename_targets) = (&mut self.consumed_old, &mut self.rename_targets);
+        self.renames.retain(|(old, new)| {
+            let keep = !refused(old, new);
+            if !keep {
+                consumed_old.remove(old);
+                rename_targets.remove(new);
+            }
+            keep
+        });
+    }
+}
+
 /// Match live feed entries to local rows by server file id. An id known
 /// locally at path A but reported live at path B is a rename A→B. Rows whose
 /// id is unknown locally (not yet backfilled, or genuinely new) fall through

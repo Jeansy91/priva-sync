@@ -168,6 +168,8 @@ fn flush_incoming_deletes(
     root_id:    &str,
     local_path: &Path,
 ) -> Result<FlushOutcome> {
+    // No local move comes up while these are removed.
+    let _gate = db.gate();
     let staged = db.list_pending_incoming_deletes(root_id)?;
     let mut outcome = FlushOutcome { applied_paths: Vec::new(), rescued: Vec::new() };
     let held = moves::held_paths(db, root_id)?;

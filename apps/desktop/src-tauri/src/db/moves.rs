@@ -27,6 +27,22 @@ pub struct MoveOp {
 }
 
 impl LocalDb {
+    /// Held while a local move or removal is journaled, and by whoever applies
+    /// server state: from the check that none is open to the write that relies
+    /// on it, no move comes up in between (ADR-0100). Never across an await,
+    /// and not re-entrant.
+    pub fn gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.moves_gate.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Note that the server refused the journal entry `id`; how often by now.
+    pub fn count_refusal(&self, id: i64) -> u32 {
+        let mut counts = self.move_refusals.lock().unwrap_or_else(|e| e.into_inner());
+        let count = counts.entry(id).or_insert(0);
+        *count += 1;
+        *count
+    }
+
     /// Let the rows at `from` (and below) follow their files to `to`, and, with
     /// `journal`, owe the server the same move. One transaction, so a crash
     /// cannot keep one half. Returns `false` when there is no row to move.
@@ -39,6 +55,7 @@ impl LocalDb {
         journal: bool,
     ) -> Result<bool> {
         let subtree = format!("{}/%", escape_like(from));
+        let _gate = self.gate();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let found: i64 = tx.query_row(
@@ -85,6 +102,7 @@ impl LocalDb {
 
     /// Owe the server the deletion of the file a move replaced, and drop its row.
     pub fn record_replaced(&self, root_id: &str, path: &str, version: i64, journal: bool) -> Result<()> {
+        let _gate = self.gate();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         if journal {
