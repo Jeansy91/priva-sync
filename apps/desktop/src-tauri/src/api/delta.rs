@@ -7,12 +7,13 @@
 
 use anyhow::{anyhow, Result};
 use base64::Engine;
+use futures_util::StreamExt as _;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::json;
 use std::time::SystemTime;
 
-use super::{check_status, resource_base, ApiSnapshot, UploadOutcome, UploadResponse};
+use super::{check_status, resource_base, ApiSnapshot, UploadOutcome, UploadResponse, upload_pieces};
 
 /// One block signature of the server's current file, as returned by
 /// `GET …/files/delta`. `strong` holds the 32-byte BLAKE3 digest (the wire form
@@ -153,31 +154,35 @@ impl ApiSnapshot {
             "ops":           wire_ops,
         });
 
-        let mut req = self.http
+        let body = bytes::Bytes::from(serde_json::to_vec(&body)?);
+        let len  = body.len() as u64;
+        let mut req = self.transfer.upload
             .post(&url)
             .header("Authorization", &self.bearer)
-            .json(&body);
+            .header("Content-Type", "application/json");
         if known_server_version >= 0 {
             req = req.header("If-Match", known_server_version.to_string());
         }
 
-        let res = req.send().await?;
+        let pieces = futures_util::stream::iter(upload_pieces(body))
+            .map(Ok::<bytes::Bytes, std::io::Error>);
+        self.transfer.send_upload(req, len, pieces, |res| async move {
+            if res.status() == StatusCode::CONFLICT {
+                let body: serde_json::Value = res.json().await.unwrap_or_default();
+                return Ok(UploadOutcome::Conflict {
+                    server_version: body["server_version"].as_i64().unwrap_or(-1),
+                    server_hash:    body["server_hash"].as_str().unwrap_or("").to_string(),
+                    conflict_path:  body["conflict_path"].as_str().map(String::from),
+                });
+            }
 
-        if res.status() == StatusCode::CONFLICT {
-            let body: serde_json::Value = res.json().await.unwrap_or_default();
-            return Ok(UploadOutcome::Conflict {
-                server_version: body["server_version"].as_i64().unwrap_or(-1),
-                server_hash:    body["server_hash"].as_str().unwrap_or("").to_string(),
-                conflict_path:  body["conflict_path"].as_str().map(String::from),
-            });
-        }
-
-        check_status(res.status(), "delta apply")?;
-        // Only the literal bytes actually crossed the wire — count them so the
-        // bottom transfer-speed bar reflects the delta saving, not the full file.
-        self.stats.add_upload(literal_bytes);
-        let resp: UploadResponse = res.json().await?;
-        Ok(UploadOutcome::Uploaded(resp))
+            check_status(res.status(), "delta apply")?;
+            // Only the literal bytes actually crossed the wire — count them so the
+            // bottom transfer-speed bar reflects the delta saving, not the full file.
+            self.stats.add_upload(literal_bytes);
+            let resp: UploadResponse = res.json().await?;
+            Ok(UploadOutcome::Uploaded(resp))
+        }).await
     }
 }
 
@@ -192,6 +197,7 @@ mod tests {
     fn snap_for(url: String) -> ApiSnapshot {
         ApiSnapshot {
             http:     Client::new(),
+            transfer: Default::default(),
             base_url: url,
             bearer:   "Bearer test-token".to_string(),
             stats:    Arc::new(TransferStats::default()),

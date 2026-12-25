@@ -32,7 +32,7 @@ impl ApiClient {
             urlencoding::encode(server_path)
         );
 
-        let mut req = self.http.get(&url).header("Authorization", self.bearer()?);
+        let mut req = self.transfer.download.get(&url).header("Authorization", self.bearer()?);
         if let Some((offset, length)) = range {
             req = req.header("Range", range_header(offset, length));
         }
@@ -69,37 +69,35 @@ impl ApiSnapshot {
         let stream = ReaderStream::new(file).inspect_ok(move |chunk: &bytes::Bytes| {
             stats.add_upload(chunk.len() as u64);
         });
-        let body   = reqwest::Body::wrap_stream(stream);
         let url    = format!(
             "{}/files?path={}",
             resource_base(&self.base_url, is_mount, root_id), urlencoding::encode(server_path)
         );
 
-        let mut req = self.http
+        let mut req = self.transfer.upload
             .put(&url)
             .header("Authorization", &self.bearer)
-            .header("X-File-Mtime", mtime_rfc)
-            .header("Content-Length", file_size);
+            .header("X-File-Mtime", mtime_rfc);
 
         if known_server_version >= 0 {
             req = req.header("If-Match", known_server_version.to_string());
         }
 
-        let res = req.body(body).send().await?;
+        self.transfer.send_upload(req, file_size, stream, |res| async move {
+            if res.status() == StatusCode::CONFLICT {
+                // Parse the server's conflict payload to get current state.
+                let body: serde_json::Value = res.json().await.unwrap_or_default();
+                return Ok(UploadOutcome::Conflict {
+                    server_version: body["server_version"].as_i64().unwrap_or(-1),
+                    server_hash:    body["server_hash"].as_str().unwrap_or("").to_string(),
+                    conflict_path:  body["conflict_path"].as_str().map(String::from),
+                });
+            }
 
-        if res.status() == StatusCode::CONFLICT {
-            // Parse the server's conflict payload to get current state.
-            let body: serde_json::Value = res.json().await.unwrap_or_default();
-            return Ok(UploadOutcome::Conflict {
-                server_version: body["server_version"].as_i64().unwrap_or(-1),
-                server_hash:    body["server_hash"].as_str().unwrap_or("").to_string(),
-                conflict_path:  body["conflict_path"].as_str().map(String::from),
-            });
-        }
-
-        check_status(res.status(), "upload file")?;
-        let resp: UploadResponse = res.json().await?;
-        Ok(UploadOutcome::Uploaded(resp))
+            check_status(res.status(), "upload file")?;
+            let resp: UploadResponse = res.json().await?;
+            Ok(UploadOutcome::Uploaded(resp))
+        }).await
     }
 
     /// Start a download. `range` is a `(offset, length)` window; `None` asks
@@ -115,7 +113,7 @@ impl ApiSnapshot {
             "{}/files/download?path={}",
             resource_base(&self.base_url, is_mount, root_id), urlencoding::encode(server_path)
         );
-        let mut req = self.http.get(&url).header("Authorization", &self.bearer);
+        let mut req = self.transfer.download.get(&url).header("Authorization", &self.bearer);
         if let Some((offset, length)) = range {
             req = req.header("Range", range_header(offset, length));
         }
@@ -279,9 +277,10 @@ mod tests {
             .await;
 
         let client = client_for(server.url());
-        let bytes  = client.download_stream("share-1", "/a.txt", true, None)
+        let mut bytes = Vec::new();
+        client.download_stream("share-1", "/a.txt", true, None)
             .await.unwrap()
-            .collect().await.unwrap();
+            .drain_to(&mut bytes).await.unwrap();
 
         assert_eq!(&bytes[..], b"payload-bytes");
         assert_eq!(client.stats.snapshot().1, "payload-bytes".len() as u64);
@@ -344,6 +343,7 @@ mod tests {
     fn snap_for(url: String) -> ApiSnapshot {
         ApiSnapshot {
             http:     Client::new(),
+            transfer: Default::default(),
             base_url: url,
             bearer:   "Bearer test-token".to_string(),
             stats:    Arc::new(TransferStats::default()),

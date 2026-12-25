@@ -373,21 +373,57 @@ pub(crate) fn pinnable_version(stored: i64) -> Option<i64> {
     (stored >= 0).then_some(stored)
 }
 
-/// The bytes to hand back for a hydration request, out of what actually
-/// arrived.
+/// `CfExecute` takes offsets and lengths in multiples of this, except at the
+/// end of the file.
+const TRANSFER_ALIGN: usize = 4096;
+/// Size at which arrived bytes are handed to Windows.
+const TRANSFER_BLOCK: usize = 1 << 20;
+/// Hand over sooner than that after this long: Windows gives up on a request
+/// after 60 s without a transfer.
+const TRANSFER_FLUSH: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Hand the bytes `*done..end` of a file to `transfer` while they arrive.
+/// `*done` moves past every block handed over, so after an error the rest of
+/// the request starts there. `false` from `transfer` ends the download.
 ///
-/// A server that honoured the `Range` sent exactly the requested window, and
-/// `data` is already the answer. A server that ignored it answered 200 with
-/// the whole file, and the window has to be cut out here — correct, just not
-/// cheap, which is why the range request exists in the first place.
-/// A window starting at or past the end yields nothing rather than panicking.
-pub(crate) fn hydration_window(data: &[u8], is_partial: bool, offset: i64, length: i64) -> &[u8] {
-    if is_partial {
-        return data;
+/// A server that ignored the `Range` answers 200 with the whole file, and the
+/// window is cut out here.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) async fn stream_window(
+    stream:   &mut crate::api::DownloadStream,
+    done:     &mut i64,
+    end:      i64,
+    mut transfer: impl FnMut(i64, &[u8]) -> bool,
+) -> anyhow::Result<()> {
+    let mut hand_over = |done: &mut i64, buf: &mut Vec<u8>, len: usize| {
+        if len > 0 {
+            anyhow::ensure!(transfer(*done, &buf[..len]), "Windows refused the data at offset {done}");
+            *done += len as i64;
+            buf.drain(..len);
+        }
+        Ok(())
+    };
+    let mut skip = if stream.is_partial { 0 } else { (*done).max(0) as usize };
+    let mut buf = Vec::new();
+    let mut handed = std::time::Instant::now();
+    while *done + (buf.len() as i64) < end {
+        let Some(piece) = stream.next_piece().await? else { break };
+        let from = skip.min(piece.len());
+        skip -= from;
+        let wanted = (end - *done) as usize - buf.len();
+        buf.extend_from_slice(&piece[from..piece.len().min(from.saturating_add(wanted))]);
+        let complete = *done + buf.len() as i64 == end;
+        if !complete && (buf.len() >= TRANSFER_BLOCK || handed.elapsed() >= TRANSFER_FLUSH) {
+            let aligned = buf.len() - buf.len() % TRANSFER_ALIGN;
+            hand_over(done, &mut buf, aligned)?;
+            handed = std::time::Instant::now();
+        }
     }
-    let start = (offset.max(0) as usize).min(data.len());
-    let end   = start.saturating_add(length.max(0) as usize).min(data.len());
-    &data[start..end]
+    let complete = *done + buf.len() as i64 == end;
+    let rest = if complete { buf.len() } else { buf.len() - buf.len() % TRANSFER_ALIGN };
+    hand_over(done, &mut buf, rest)?;
+    anyhow::ensure!(*done == end, "the data ends at offset {done} instead of {end}");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -420,25 +456,68 @@ mod hydration_tests {
         assert_eq!(pinnable_version(7), Some(7));
     }
 
-    #[test]
-    fn a_honoured_range_is_already_exactly_the_window() {
-        assert_eq!(hydration_window(b"2345", true, 2, 4), b"2345");
+    /// Stream `start..end` out of a server answering `body`, and return the
+    /// blocks handed over, where it stopped and how it ended.
+    async fn hydrate(
+        status: usize, body: &[u8], start: i64, end: i64,
+    ) -> (Vec<(i64, Vec<u8>)>, i64, anyhow::Result<()>) {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server.mock("GET", mockito::Matcher::Any)
+            .with_status(status).with_body(body).create_async().await;
+        let mut client = crate::api::ApiClient::new(server.url(), Default::default());
+        client.set_token("t");
+        let mut stream = client.download_stream("r1", "/a", false, None).await.unwrap();
+        let (mut blocks, mut done) = (Vec::new(), start);
+        let result = stream_window(&mut stream, &mut done, end, |offset, data| {
+            blocks.push((offset, data.to_vec()));
+            true
+        }).await;
+        (blocks, done, result)
     }
 
-    #[test]
-    fn an_ignored_range_is_cut_down_to_the_window_locally() {
-        assert_eq!(
-            hydration_window(b"0123456789", false, 2, 4),
-            b"2345",
-            "a server that answers 200 sent the whole file, so the window has to be cut here"
-        );
+    fn bytes(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i / 7) as u8).collect()
     }
 
-    #[test]
-    fn a_window_running_past_the_end_stops_at_the_end() {
-        assert_eq!(hydration_window(b"0123456789", false, 8, 100), b"89");
-        assert_eq!(hydration_window(b"0123456789", false, 10, 4), b"");
-        assert_eq!(hydration_window(b"0123456789", false, 99, 4), b"");
+    #[tokio::test]
+    async fn a_window_arrives_in_aligned_blocks() {
+        let body = bytes(3 * TRANSFER_BLOCK + 123);
+        let end = 4096 + body.len() as i64;
+        let (blocks, done, result) = hydrate(206, &body, 4096, end).await;
+        result.unwrap();
+        assert_eq!(done, end);
+        assert!(blocks.len() > 1, "held back as a whole");
+        let mut next = 4096;
+        for (i, (offset, data)) in blocks.iter().enumerate() {
+            assert_eq!(*offset, next);
+            assert_eq!(offset % 4096, 0);
+            assert!(i == blocks.len() - 1 || data.len() % 4096 == 0);
+            next += data.len() as i64;
+        }
+        assert_eq!(blocks.into_iter().flat_map(|b| b.1).collect::<Vec<_>>(), body);
+    }
+
+    #[tokio::test]
+    async fn an_ignored_range_is_cut_down_to_the_window_locally() {
+        let body = bytes(3 * 4096 + 5);
+        let (blocks, _, result) = hydrate(200, &body, 4096, 8192).await;
+        result.unwrap();
+        assert_eq!(blocks, [(4096, body[4096..8192].to_vec())]);
+    }
+
+    #[tokio::test]
+    async fn data_ending_early_is_an_error_after_the_aligned_part() {
+        let body = bytes(4096 + 100);
+        let (blocks, done, result) = hydrate(206, &body, 0, 3 * 4096).await;
+        assert!(result.is_err());
+        assert_eq!((done, blocks.len()), (4096, 1), "an unaligned tail must not be handed over");
+    }
+
+    #[tokio::test]
+    async fn an_empty_answer_is_an_error() {
+        let (blocks, done, result) = hydrate(206, b"", 0, 4096).await;
+        assert!(result.is_err());
+        assert_eq!((done, blocks.len()), (0, 0));
     }
 
     /// The Cloud Filter API refuses a volume root — registering one anyway is
