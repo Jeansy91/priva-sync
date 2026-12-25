@@ -129,3 +129,4 @@ Positive + negative Folgen, Aufwand, was später anders gemacht werden müsste.
 - [ADR-0097 — Dateizeile und Seiteneffekte in einer Transaktion](0097-zeile-und-seiteneffekte-in-einer-transaktion.md)
 - [ADR-0098 — Outbox in Stapeln abarbeiten](0098-outbox-in-stapeln-abarbeiten.md)
 - [ADR-0099 — Lokale Dateien in jeder Unicode-Schreibweise finden](0099-lokale-pfade-in-jeder-unicode-schreibweise.md)
+- [ADR-0100 — Icons aus SVG-Vorlagen, Tray-Icons in nativen Größen](0100-icons-aus-svg-vorlagen.md)
