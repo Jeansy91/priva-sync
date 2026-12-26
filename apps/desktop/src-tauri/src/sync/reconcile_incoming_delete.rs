@@ -376,16 +376,23 @@ fn changed_under(
         let path = entry.path();
         let rel = row_key(db, root_id, local_path, path)?;
         let row = db.get_file(root_id, &rel)?;
-        if row.is_none() {
-            // Stays where it is, or is junk: nothing to rescue.
-            if path.extension().is_some_and(|e| e == "tmp")
+        // Stays where it is, or is junk: nothing to rescue.
+        if row.is_none()
+            && (path.extension().is_some_and(|e| e == "tmp")
                 || matcher.is_ignored_db_path(&rel, false)
-                || is_system_junk(&rel)
-            {
-                continue;
-            }
-            for other in db.list_rows_by_identity(root_id, &fs.identity(path)?)? {
-                if skip_linked_rel(db, root_id, local_path, &other.path)? {
+                || is_system_junk(&rel))
+        {
+            continue;
+        }
+        // Not the file of the row at its path: it may be another row's, moved
+        // here under a name the deleted folder had.
+        let identity = match &row {
+            Some(r) if r.file_identity.is_none() => None,
+            _ => Some(fs.identity(path)?),
+        };
+        if let Some(identity) = identity.filter(|id| row.as_ref().and_then(|r| r.file_identity.as_ref()) != Some(id)) {
+            for other in db.list_rows_by_identity(root_id, &identity)? {
+                if other.path == rel || skip_linked_rel(db, root_id, local_path, &other.path)? {
                     continue;
                 }
                 if !resolve_row_path(db, root_id, local_path, &other.path)?.exists() {

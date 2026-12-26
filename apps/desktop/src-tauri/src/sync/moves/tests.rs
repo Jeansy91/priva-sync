@@ -3853,6 +3853,14 @@ impl World {
     /// `rmtree(ziel); rename(quelle, ziel)` with the same names inside, as the
     /// watcher reports the removal under load.
     fn replace_a_folder(&self) {
+        self.replace_a_folder_quietly();
+        for rel in ["/ziel/a.txt", "/ziel/sub/b.txt", "/ziel/sub", "/ziel"] {
+            self.gone(rel);
+        }
+    }
+
+    /// The same with no event at all yet.
+    fn replace_a_folder_quietly(&self) {
         for dir in ["/ziel", "/quelle"] {
             self.folder(dir, true);
             self.folder(&format!("{dir}/sub"), true);
@@ -3861,9 +3869,6 @@ impl World {
         }
         std::fs::rename(self.abs("/ziel"), self.tmp.path().join("deleted")).unwrap();
         self.mv("/quelle", "/ziel");
-        for rel in ["/ziel/a.txt", "/ziel/sub/b.txt", "/ziel/sub", "/ziel"] {
-            self.gone(rel);
-        }
     }
 }
 
@@ -4197,4 +4202,35 @@ async fn a_folder_that_still_stands_is_not_removed_when_a_file_leaves_it() {
 
     moved.assert_async().await;
     delete.assert_async().await;
+}
+
+/// The tombstones of a deleted folder come in while another one, with the same
+/// names in it, stands at its place: what the server has there stays.
+#[tokio::test]
+async fn a_folder_delete_coming_back_leaves_the_folder_that_took_the_name() {
+    for noticed in [false, true] {
+        let mut w = World::new().await;
+        w.replace_a_folder_quietly();
+        for rel in ["/ziel", "/ziel/a.txt", "/ziel/sub", "/ziel/sub/b.txt"] {
+            w.db.set_status("root-1", rel, SyncStatus::PendingIncomingDelete).unwrap();
+        }
+        if noticed {
+            for rel in ["/ziel/a.txt", "/ziel/sub/b.txt", "/ziel/sub", "/ziel"] {
+                w.gone(rel);
+            }
+            w.walk();
+        }
+        let _stat = w.server.mock("POST", "/api/v1/sync-roots/srv-1/files/stat")
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"results": []}"#)
+            .create_async().await;
+
+        crate::sync::reconcile_incoming_delete::settle_incoming_deletes(&w.db, &*w.fs, &w.api, &w.removes, &w.root)
+            .await
+            .unwrap();
+
+        for (rel, content) in [("/ziel/a.txt", "content of /quelle/a.txt"), ("/ziel/sub/b.txt", "content of /quelle/sub/b.txt")] {
+            assert_eq!(std::fs::read_to_string(w.abs(rel)).ok().as_deref(), Some(content), "noticed: {noticed}");
+        }
+    }
 }

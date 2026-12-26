@@ -1326,6 +1326,78 @@ impl Case {
         Ok(())
     }
 
+    /// Another client deletes a folder and puts another one at its name, a
+    /// renamed one or new files under the old names, while the user may have
+    /// written to a file in the old one unnoticed. The end here is what the
+    /// server has, and no copy of the user's edit is lost.
+    async fn another_client_replaces_a_folder(&mut self) -> Result<(), Failure> {
+        // No races: the replacement is the only thing that happens.
+        self.others = true;
+        for _ in 0..3 {
+            self.walk();
+            self.resolve().await;
+            self.upload().await;
+            self.pull().await;
+        }
+        let folders: Vec<&str> = FOLDERS.iter().copied()
+            .filter(|d| self.db.get_file("root-1", d).unwrap().is_some() && self.files().iter().any(|k| under(k, d)))
+            .collect();
+        let Some(to) = self.keep.pick(&folders) else { return Ok(()) };
+        let apart: Vec<&str> = folders.iter().copied().filter(|d| !under(d, to) && !under(to, d)).collect();
+        let from = self.keep.pick(&apart).filter(|_| self.keep.chance(60));
+        let old: Vec<String> = self.files().into_iter().filter(|k| under(k, to)).collect();
+        let edited = self.keep.pick(&old).filter(|_| self.keep.chance(50)).map(|rel| {
+            let identity = self.fs.identity(&self.abs(&rel)).unwrap();
+            self.fs.dehydrated.lock().unwrap().remove(&identity);
+            let content = format!("edited {rel}").into_bytes();
+            self.write(&rel, &content);
+            content
+        });
+        {
+            let mut s = self.server.lock().unwrap();
+            s.delete(to, None);
+            match from {
+                Some(from) => {
+                    s.move_entry(from, to, None);
+                }
+                None => {
+                    for rel in &old {
+                        s.insert(rel, format!("theirs {rel}").as_bytes(), false, 1);
+                    }
+                }
+            }
+        }
+        self.log.push(format!("another client replaces {to} by {from:?}, the user's edit: {}", edited.is_some()));
+        let theirs: BTreeMap<String, Vec<u8>> = self.server.lock().unwrap().rows.iter()
+            .filter(|r| !r.deleted && !r.is_dir).map(|r| (r.path.clone(), r.content.clone())).collect();
+        let mut walk_first = self.keep.chance(50);
+        for _ in 0..10 {
+            if walk_first {
+                self.walk();
+            }
+            walk_first = true;
+            self.pull().await;
+            self.resolve().await;
+            self.upload().await;
+        }
+        let disk = self.disk();
+        if let Some(edit) = edited.filter(|e| !disk.values().any(|c| c == e)) {
+            return Err(format!("the edit {} is gone", String::from_utf8_lossy(&edit)));
+        }
+        let s = self.server.lock().unwrap();
+        for (rel, content) in &theirs {
+            if !s.rows.iter().any(|r| !r.deleted && r.content == *content) {
+                return Err(format!("the server lost {rel}"));
+            }
+            // An online-only file at the path fetches it when opened.
+            let path = self.abs(rel);
+            if !disk.values().any(|c| c == content) && !(path.is_file() && self.fs.is_dehydrated(&path)) {
+                return Err(format!("{rel} never arrived"));
+            }
+        }
+        Ok(())
+    }
+
     /// The user and the watcher do not wait for a page to be applied.
     fn meanwhile(&mut self) {
         if !self.rng.chance(15) {
@@ -1678,6 +1750,25 @@ fn run_seeds(seeds: std::ops::Range<u64>, ops: Ops) -> (usize, Vec<(u64, Failure
     // The shortest scenario reads best.
     failures.sort_by_key(|f| f.1.lines().count());
     (failures.len(), failures)
+}
+
+#[test]
+fn a_folder_another_client_replaces_loses_nothing() {
+    let server = Shared::default();
+    let (api, _api_db) = crate::api::authed_for(serve(server.clone()), "token");
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let db = Arc::new(LocalDb::open(":memory:").unwrap());
+    let seeds = std::env::var("SIM_SEEDS").ok().and_then(|n| n.parse().ok()).unwrap_or(150);
+    let mut failures = Vec::new();
+    for seed in 0..seeds {
+        let mut case = Case::new(seed, db.clone(), api.clone(), server.clone(), Ops::default());
+        case.start();
+        if let Err(why) = runtime.block_on(case.another_client_replaces_a_folder()) {
+            failures.push((seed, format!("{why}\n  {}", case.log.join("\n  "))));
+        }
+    }
+    failures.sort_by_key(|f| f.1.lines().count());
+    assert!(failures.is_empty(), "{} failed, seed {}: {}", failures.len(), failures[0].0, failures[0].1);
 }
 
 /// Seeds that once lost a file, far beyond the range run every time.
