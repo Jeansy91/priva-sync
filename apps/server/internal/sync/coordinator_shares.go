@@ -57,23 +57,6 @@ func (c *Impl) revokeSharesTx(ctx context.Context, tx pgx.Tx, batch *outbox.Batc
 	return ids, nil
 }
 
-// revokeSharesUnder revokes the shares at or below path in a transaction of its
-// own. DeleteSubtree uses it up front: its cascade trashes row by row, and the
-// shares must not outlive the first of them.
-func (c *Impl) revokeSharesUnder(ctx context.Context, rootID uuid.UUID, path string) error {
-	var ids []uuid.UUID
-	err := c.withMutationTx(ctx, func(tx pgx.Tx, batch *outbox.Batch) error {
-		var err error
-		ids, err = c.revokeSharesTx(ctx, tx, batch, rootID, path)
-		return err
-	})
-	if err != nil {
-		return err
-	}
-	c.dropShareSidecars(ids)
-	return nil
-}
-
 // dropShareSidecars removes the on-disk snapshots of revoked shares.
 func (c *Impl) dropShareSidecars(ids []uuid.UUID) {
 	if len(ids) == 0 || c.storage == nil {

@@ -170,10 +170,24 @@ func (c *Impl) DeleteSubtree(ctx context.Context, cmd DeleteSubtreeCmd) (DeleteS
 	if err != nil {
 		return DeleteSubtreeResult{}, fmt.Errorf("authorize: %w", err)
 	}
-	// The shares at or below the deleted path end first, before any row is
-	// trashed, so a failure half-way never leaves a live share on a gone folder.
-	if err := c.revokeSharesUnder(ctx, cmd.SyncRootID, cmd.Path); err != nil {
-		return DeleteSubtreeResult{}, err
+	// The shares at or below the deleted path end in the transaction of the
+	// first row that is trashed, so no failure half-way leaves a live share on a
+	// gone folder.
+	var revoked []uuid.UUID
+	ended := false
+	endShares := func(tx pgx.Tx, batch *outbox.Batch) error {
+		if ended {
+			return nil
+		}
+		var err error
+		revoked, err = c.revokeSharesTx(ctx, tx, batch, cmd.SyncRootID, cmd.Path)
+		return err
+	}
+	committed := func() {
+		if !ended {
+			ended = true
+			c.dropShareSidecars(revoked)
+		}
 	}
 	// Walked page by page rather than loaded whole: the cascade soft-deletes
 	// as it goes, so rows leave the result set behind the cursor and the
@@ -184,9 +198,13 @@ func (c *Impl) DeleteSubtree(ctx context.Context, cmd DeleteSubtreeCmd) (DeleteS
 	err = c.files.EachInSubtree(ctx, cmd.SyncRootID, cmd.Path, func(row model.File) error {
 		hasDirs = hasDirs || row.IsDir || row.Path != cmd.Path
 		if row.IsDir {
-			return c.deleteSubtreeDir(ctx, root.ID, cmd.UserID, row)
+			if err := c.deleteSubtreeDir(ctx, root.ID, cmd.UserID, row, endShares); err != nil {
+				return err
+			}
+			committed()
+			return nil
 		}
-		deleted, err := c.deleteSubtreeFile(ctx, root.ID, cmd.UserID, actor, row)
+		deleted, err := c.deleteSubtreeFile(ctx, root.ID, cmd.UserID, actor, row, endShares)
 		// A parallel delete was faster; its request reports the file.
 		if errors.Is(err, repository.ErrNotFound) {
 			return nil
@@ -194,12 +212,20 @@ func (c *Impl) DeleteSubtree(ctx context.Context, cmd DeleteSubtreeCmd) (DeleteS
 		if err != nil {
 			return err
 		}
+		committed()
 		res.Count++
 		res.Bytes += deleted.Size
 		return nil
 	})
 	if err != nil {
 		return DeleteSubtreeResult{}, err
+	}
+	// Nothing was trashed: shares left over at the path still end.
+	if !ended {
+		if err := c.withRootTx(ctx, root.ID, endShares); err != nil {
+			return DeleteSubtreeResult{}, err
+		}
+		committed()
 	}
 	// Enqueued last, so it runs after the files have gone to the trash.
 	if hasDirs {
@@ -213,7 +239,10 @@ func (c *Impl) DeleteSubtree(ctx context.Context, cmd DeleteSubtreeCmd) (DeleteS
 	return res, nil
 }
 
-func (c *Impl) deleteSubtreeFile(ctx context.Context, rootID, userID, actor uuid.UUID, row model.File) (*model.File, error) {
+// txStep is run inside the transaction of a cascade row.
+type txStep func(tx pgx.Tx, batch *outbox.Batch) error
+
+func (c *Impl) deleteSubtreeFile(ctx context.Context, rootID, userID, actor uuid.UUID, row model.File, also txStep) (*model.File, error) {
 	trashPath := storage.BuildTrashPath(row.Path, time.Now())
 
 	var deleted *model.File
@@ -221,6 +250,9 @@ func (c *Impl) deleteSubtreeFile(ctx context.Context, rootID, userID, actor uuid
 		var err error
 		deleted, err = c.trash.SoftDeleteTx(ctx, tx, rootID, row.Path, trashPath, actor)
 		if err != nil {
+			return err
+		}
+		if err := also(tx, batch); err != nil {
 			return err
 		}
 		if err := batch.Add(TrashPayload{
@@ -252,9 +284,12 @@ func (c *Impl) deleteSubtreeFile(ctx context.Context, rootID, userID, actor uuid
 	return deleted, nil
 }
 
-func (c *Impl) deleteSubtreeDir(ctx context.Context, rootID, userID uuid.UUID, row model.File) error {
+func (c *Impl) deleteSubtreeDir(ctx context.Context, rootID, userID uuid.UUID, row model.File, also txStep) error {
 	return c.withRootTx(ctx, rootID, func(tx pgx.Tx, batch *outbox.Batch) error {
 		if err := c.trash.MarkDeletedTx(ctx, tx, rootID, row.Path); err != nil {
+			return err
+		}
+		if err := also(tx, batch); err != nil {
 			return err
 		}
 		return PublishDurable(batch, userID, sseevents.FileDeleted{
