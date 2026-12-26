@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -17,8 +18,21 @@ func shareRepo(t *testing.T) *repository.ShareRepository {
 	return repository.NewShareRepository(getPool(t), storage.NewService(t.TempDir()))
 }
 
+// liveDir creates the directory a share is anchored to.
+func liveDir(t *testing.T, ctx context.Context, ownerID, rootID uuid.UUID, p string) {
+	t.Helper()
+	files := repository.NewFileRepository(getPool(t))
+	if _, err := files.FindByPath(ctx, rootID, p); err == nil {
+		return // a test's own file or folder
+	}
+	if _, err := files.CreateDirectory(ctx, ownerID, rootID, p, time.Now()); err != nil {
+		t.Fatalf("create %s: %v", p, err)
+	}
+}
+
 func publicShareAt(t *testing.T, ctx context.Context, repo *repository.ShareRepository, ownerID, rootID uuid.UUID, p string) *model.Share {
 	t.Helper()
+	liveDir(t, ctx, ownerID, rootID, p)
 	tok := "tok-" + uuid.NewString()
 	s, err := repo.Create(ctx, &model.Share{
 		UserID: ownerID, SyncRootID: &rootID, Path: p,
@@ -125,6 +139,7 @@ func TestRevokeSharesAtOrBelowTx_RevokesTheSubtreeOnly(t *testing.T) {
 	root := createTestSyncRoot(t, u.ID)
 	repo := shareRepo(t)
 
+	liveDir(t, ctx, u.ID, root.ID, "/proj")
 	user, err := repo.EnsureUserShare(ctx, u.ID, root.ID, "/proj")
 	if err != nil {
 		t.Fatal(err)
@@ -183,6 +198,7 @@ func TestDeactivatedOwner_PublicLinksAndMountsStopResolving(t *testing.T) {
 	repo := shareRepo(t)
 
 	pub := publicShareAt(t, ctx, repo, owner.ID, root.ID, "/pub")
+	liveDir(t, ctx, owner.ID, root.ID, "/mount")
 	userShare, err := repo.EnsureUserShare(ctx, owner.ID, root.ID, "/mount")
 	if err != nil {
 		t.Fatal(err)
@@ -236,6 +252,7 @@ func TestClearPublicToken_MigratedIdenticalLinkDoesNotStayValid(t *testing.T) {
 
 	// What migration 026 left behind for a former write link: one URL, two kinds.
 	same := "same-" + uuid.NewString()
+	liveDir(t, ctx, owner.ID, root.ID, "/dir")
 	sh, err := repo.Create(ctx, &model.Share{
 		UserID: owner.ID, SyncRootID: &root.ID, Path: "/dir", ShareType: model.ShareTypePublic,
 		Token: &same, ReadToken: &same, WriteToken: &same,
@@ -272,6 +289,7 @@ func TestClearPublicToken_DistinctLinksKeepTheirTokens(t *testing.T) {
 	repo := shareRepo(t)
 
 	r, w := "r-"+uuid.NewString(), "w-"+uuid.NewString()
+	liveDir(t, ctx, owner.ID, root.ID, "/dir")
 	sh, err := repo.Create(ctx, &model.Share{
 		UserID: owner.ID, SyncRootID: &root.ID, Path: "/dir", ShareType: model.ShareTypePublic,
 		ReadToken: &r, WriteToken: &w,
@@ -302,6 +320,7 @@ func TestUpsertPublicLink_ClearsLegacyTokenColumn(t *testing.T) {
 	repo := shareRepo(t)
 
 	old := "legacy-" + uuid.NewString()
+	liveDir(t, ctx, owner.ID, root.ID, "/dir")
 	sh, err := repo.Create(ctx, &model.Share{
 		UserID: owner.ID, SyncRootID: &root.ID, Path: "/dir", ShareType: model.ShareTypePublic,
 		Token: &old, ReadToken: &old,

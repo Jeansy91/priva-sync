@@ -260,6 +260,47 @@ func TestDelivery_DeltaDeclinesAPendingBase(t *testing.T) {
 	}
 }
 
+// ─── Shares need a live path ─────────────────────────────────────────────────
+
+func TestShares_OnlyOnLivePaths(t *testing.T) {
+	m := newMoveRig(t)
+	bob := makeUser(t, m.env, "share_bob")
+	m.put(t, "/dir/f.txt")
+	sh := m.env.shareH
+	handlers := map[string]struct {
+		h    http.HandlerFunc
+		body func(path string) string
+		want int
+	}{
+		"public share": {sh.CreateShare, func(p string) string { return `{"path":"` + p + `","share_type":"public"}` }, 201},
+		"user share": {sh.CreateShare, func(p string) string {
+			return `{"path":"` + p + `","share_type":"user","target_user_id":"` + bob.UserID.String() + `"}`
+		}, 201},
+		"public link":  {sh.UpsertPublicLink, func(p string) string { return `{"path":"` + p + `"}` }, 200},
+		"public links": {sh.CreatePublicLink, func(p string) string { return `{"path":"` + p + `","kind":"read"}` }, 201},
+	}
+	for name, c := range handlers {
+		for _, p := range []string{"/nothing", "/dir/nothing", "/dir/f.txt/below"} {
+			rec := m.serve(t, c.h, "POST", "", c.body(p))
+			if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), ErrFileNotFound) {
+				t.Errorf("%s on %s: %d %s", name, p, rec.Code, rec.Body)
+			}
+		}
+		for _, p := range []string{"dir/", "/", "/x/../dir/f.txt"} {
+			rec := m.serve(t, c.h, "POST", "", c.body(p))
+			if rec.Code != c.want {
+				t.Errorf("%s on %s: %d %s", name, p, rec.Code, rec.Body)
+			}
+		}
+	}
+	var stored string
+	if err := m.env.pool.QueryRow(context.Background(),
+		`SELECT string_agg(DISTINCT path, ' ' ORDER BY path) FROM shares WHERE sync_root_id = $1`, m.root,
+	).Scan(&stored); err != nil || stored != "/ /dir /dir/f.txt" {
+		t.Errorf("stored paths = %q, %v", stored, err)
+	}
+}
+
 // ─── Mount conflicts stay inside the mount ───────────────────────────────────
 
 func TestMountConflicts_CopyOutsideTheMountIsHidden(t *testing.T) {

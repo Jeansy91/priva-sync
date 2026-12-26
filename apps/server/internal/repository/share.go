@@ -52,19 +52,32 @@ func scanShare(row interface{ Scan(...any) error }, s *model.Share) error {
 	)
 }
 
+// Create inserts a share on a live path of its sync root (see onLivePath).
 func (r *ShareRepository) Create(ctx context.Context, s *model.Share) (*model.Share, error) {
 	var out model.Share
-	err := scanShare(r.db.QueryRow(ctx, `
-		INSERT INTO shares (user_id, sync_root_id, target_user_id, path, share_type, token, read_token, write_token, expires_at, can_write)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		RETURNING `+shareColumns,
-		s.UserID, s.SyncRootID, s.TargetUserID, s.Path, s.ShareType, s.Token, s.ReadToken, s.WriteToken, s.ExpiresAt, s.CanWrite,
-	), &out)
-	if err != nil {
+	insert := func(tx pgx.Tx) error {
+		err := scanShare(tx.QueryRow(ctx, `
+			INSERT INTO shares (user_id, sync_root_id, target_user_id, path, share_type, token, read_token, write_token, expires_at, can_write)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			RETURNING `+shareColumns,
+			s.UserID, s.SyncRootID, s.TargetUserID, s.Path, s.ShareType, s.Token, s.ReadToken, s.WriteToken, s.ExpiresAt, s.CanWrite,
+		), &out)
 		if isUniqueViolation(err) {
-			return nil, ErrConflict
+			return ErrConflict
 		}
-		return nil, fmt.Errorf("creating share: %w", err)
+		if err != nil {
+			return fmt.Errorf("creating share: %w", err)
+		}
+		return nil
+	}
+	var err error
+	if s.SyncRootID != nil {
+		err = r.onLivePath(ctx, *s.SyncRootID, s.Path, insert)
+	} else {
+		err = inTx(ctx, r.db, insert)
+	}
+	if err != nil {
+		return nil, err
 	}
 	r.writeMeta(&out)
 	return &out, nil
@@ -75,60 +88,14 @@ func (r *ShareRepository) Create(ctx context.Context, s *model.Share) (*model.Sh
 // recipients live in share_grants — so one editable share holds many users.
 // See ADR-0015.
 func (r *ShareRepository) EnsureUserShare(ctx context.Context, ownerID, syncRootID uuid.UUID, path string) (*model.Share, error) {
-	var s model.Share
-	err := scanShare(r.db.QueryRow(ctx,
-		`SELECT `+shareColumns+` FROM shares
-		 WHERE user_id = $1 AND sync_root_id = $2 AND path = $3 AND share_type = 'user'
-		 ORDER BY created_at LIMIT 1`,
-		ownerID, syncRootID, path,
-	), &s)
-	if err == nil {
-		return &s, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return nil, fmt.Errorf("finding user share aggregate: %w", err)
-	}
-	err = scanShare(r.db.QueryRow(ctx,
-		`INSERT INTO shares (user_id, sync_root_id, path, share_type)
-		 VALUES ($1, $2, $3, 'user')
-		 RETURNING `+shareColumns,
-		ownerID, syncRootID, path,
-	), &s)
-	if err != nil {
-		return nil, fmt.Errorf("creating user share aggregate: %w", err)
-	}
-	r.writeMeta(&s)
-	return &s, nil
+	return r.ensureShare(ctx, ownerID, syncRootID, path, "user")
 }
 
 // EnsurePublicShare get-or-creates the single public share aggregate for
 // (owner, sync_root, path). Tokens are added later per kind, so a read-only
 // and a write link have independent lifecycles. See ADR-0015.
 func (r *ShareRepository) EnsurePublicShare(ctx context.Context, ownerID, syncRootID uuid.UUID, path string) (*model.Share, error) {
-	var s model.Share
-	err := scanShare(r.db.QueryRow(ctx,
-		`SELECT `+shareColumns+` FROM shares
-		 WHERE user_id = $1 AND sync_root_id = $2 AND path = $3 AND share_type = 'public'
-		 ORDER BY created_at LIMIT 1`,
-		ownerID, syncRootID, path,
-	), &s)
-	if err == nil {
-		return &s, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return nil, fmt.Errorf("finding public share: %w", err)
-	}
-	err = scanShare(r.db.QueryRow(ctx,
-		`INSERT INTO shares (user_id, sync_root_id, path, share_type)
-		 VALUES ($1, $2, $3, 'public')
-		 RETURNING `+shareColumns,
-		ownerID, syncRootID, path,
-	), &s)
-	if err != nil {
-		return nil, fmt.Errorf("creating public share: %w", err)
-	}
-	r.writeMeta(&s)
-	return &s, nil
+	return r.ensureShare(ctx, ownerID, syncRootID, path, "public")
 }
 
 // FindPublicShare returns the public share aggregate for a path, or

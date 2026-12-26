@@ -370,6 +370,10 @@ func (h *ShareHandler) CreateShare(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, ErrShareTypeInvalid, "share_type must be 'public' or 'user'")
 		return
 	}
+	if req.Path, err = sanitizePath(req.Path); err != nil {
+		writeError(w, http.StatusBadRequest, ErrInvalidPath, "invalid path")
+		return
+	}
 
 	expiresAt, ok := parseOptionalExpiry(req.ExpiresAt)
 	if !ok {
@@ -413,7 +417,7 @@ func (h *ShareHandler) CreateShare(w http.ResponseWriter, r *http.Request) {
 		}
 		created, err := h.shares.Create(r.Context(), pub)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+			writeLookupError(w, err, ErrFileNotFound, "file not found")
 			return
 		}
 		_ = h.audits.Log(r.Context(), audit.FromRequest(r, &claims.UserID, audit.EventShareCreated, map[string]any{
@@ -466,7 +470,7 @@ func (h *ShareHandler) CreateShare(w http.ResponseWriter, r *http.Request) {
 
 	agg, err := h.shares.EnsureUserShare(r.Context(), claims.UserID, root.ID, req.Path)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+		writeLookupError(w, err, ErrFileNotFound, "file not found")
 		return
 	}
 	grant, err := h.shares.AddGrant(r.Context(), agg.ID, targetID, canWrite, expiresAt)

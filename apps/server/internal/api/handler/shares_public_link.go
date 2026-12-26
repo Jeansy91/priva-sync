@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -14,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 
 	"privasync/server/internal/api/middleware"
 	"privasync/server/internal/audit"
@@ -57,6 +59,12 @@ func (h *ShareHandler) UpsertPublicLink(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, ErrShareFieldsMiss, "path required")
 		return
 	}
+	cleanPath, err := sanitizePath(req.Path)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, ErrInvalidPath, "invalid path")
+		return
+	}
+	req.Path = cleanPath
 	if req.CanWrite {
 		isFile, err := isFileShare(r.Context(), h.files, &model.Share{SyncRootID: &rootID, Path: req.Path})
 		if err != nil {
@@ -98,7 +106,7 @@ func (h *ShareHandler) UpsertPublicLink(w http.ResponseWriter, r *http.Request) 
 
 	agg, err := h.shares.EnsurePublicShare(r.Context(), claims.UserID, rootID, req.Path)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+		writeLookupError(w, err, ErrFileNotFound, "file not found")
 		return
 	}
 	created := agg.ReadToken == nil && agg.WriteToken == nil
@@ -150,7 +158,7 @@ func (h *ShareHandler) DeletePublicLinkAll(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, ErrShareFieldsMiss, "path required")
 		return
 	}
-	share, err := h.shares.FindPublicShare(r.Context(), claims.UserID, rootID, path)
+	share, err := h.findPublicShare(r.Context(), claims.UserID, rootID, path)
 	if errors.Is(err, repository.ErrNotFound) {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -168,6 +176,21 @@ func (h *ShareHandler) DeletePublicLinkAll(w http.ResponseWriter, r *http.Reques
 	}))
 	syncpkg.PublishEphemeral(h.hub, claims.UserID, sseevents.ShareRevoked{ShareID: share.ID})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// findPublicShare looks a link up by the path as given, which matches shares
+// stored before paths were cleaned, and then by the cleaned one, under which
+// they are created now.
+func (h *ShareHandler) findPublicShare(ctx context.Context, ownerID, rootID uuid.UUID, p string) (*model.Share, error) {
+	share, err := h.shares.FindPublicShare(ctx, ownerID, rootID, p)
+	if !errors.Is(err, repository.ErrNotFound) {
+		return share, err
+	}
+	clean, cerr := sanitizePath(p)
+	if cerr != nil || clean == p {
+		return nil, err
+	}
+	return h.shares.FindPublicShare(ctx, ownerID, rootID, clean)
 }
 
 // POST /api/v1/public/shares/{token}/unlock  body {password}

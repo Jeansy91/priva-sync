@@ -94,6 +94,9 @@ func TestCoordinator_DeleteSubtree_RevokesSharesOfTheFolder(t *testing.T) {
 
 	pub := r.publicShare(t, owner, root, "/proj")
 	keep := r.publicShare(t, owner, root, "/other")
+	if _, err := r.files.CreateDirectory(ctx, owner.ID, root.ID, "/proj/sub", time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	userShare, err := repo.EnsureUserShare(ctx, owner.ID, root.ID, "/proj/sub")
 	if err != nil {
 		t.Fatal(err)
