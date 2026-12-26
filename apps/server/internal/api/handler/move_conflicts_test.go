@@ -259,6 +259,36 @@ func TestDeleteFile_TwiceInOneSecondKeepsBothVersions(t *testing.T) {
 	}
 }
 
+// Two conflicts on one path within the same second keep both losing versions.
+func TestUpload_TwoConflictsInOneSecondKeepBothCopies(t *testing.T) {
+	m := newMoveRig(t)
+	m.put(t, "/a.txt")
+	want := []string{"first loser", "second loser"}
+	for _, body := range want {
+		rec := m.serve(t, m.env.handler.UploadFile, "PUT", "path=/a.txt", body)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("upload: %d %s", rec.Code, rec.Body)
+		}
+		m.env.drainOutbox(t)
+	}
+	list, err := m.env.conflicts.ListOpenConflicts(context.Background(), m.claims.UserID, m.root)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("conflicts = %d, %v", len(list), err)
+	}
+	var got []string
+	for _, c := range list {
+		b, err := os.ReadFile(filepath.Join(m.env.storDir, m.claims.UserID.String(), m.root.String(), c.ConflictPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, string(b))
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("copies hold %q, want %q", got, want)
+	}
+}
+
 func TestRestoreTrash_PathInUseIsNot500(t *testing.T) {
 	m := newMoveRig(t)
 	for range 2 {
@@ -273,8 +303,7 @@ func TestRestoreTrash_PathInUseIsNot500(t *testing.T) {
 	for i, f := range trashed {
 		rec := m.serve(t, m.env.handler.RestoreTrash, "POST", "", "", "fileID", f.ID.String())
 		m.env.drainOutbox(t)
-		// Within one second both conflict copies would get one name.
-		if rec.Code != http.StatusOK && !(i == 1 && rec.Code == http.StatusConflict) {
+		if rec.Code != http.StatusOK {
 			t.Fatalf("restore %d: %d %s", i+1, rec.Code, rec.Body)
 		}
 	}

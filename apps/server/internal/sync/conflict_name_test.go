@@ -5,6 +5,24 @@ import (
 	"testing"
 )
 
+// Copies of one path made within one second, also concurrently, get their own
+// names.
+func TestBuildConflictPath_NeverRepeats(t *testing.T) {
+	const n = 200
+	got := make(chan string, n)
+	for range n {
+		go func() { got <- buildConflictPath("/d/a.txt") }()
+	}
+	seen := map[string]bool{}
+	for range n {
+		p := <-got
+		if seen[p] || !IsConflictCopyOf(p, "/d/a.txt") {
+			t.Fatalf("name %q repeated or malformed", p)
+		}
+		seen[p] = true
+	}
+}
+
 func TestIsConflictCopyOf(t *testing.T) {
 	for _, orig := range []string{
 		"/a.txt", "/d/report.final.pdf", "/d/noext", "/.env",
