@@ -388,51 +388,51 @@ impl LocalDb {
     /// `pending_delete` directory row additionally counts every descendant
     /// still known in the index — a `LIKE`-prefix scan, not a filesystem walk.
     pub fn count_pending_deletes(&self, sync_root_id: &str) -> Result<usize> {
+        self.count_with_descendants(sync_root_id, "pending_delete")
+    }
+
+    /// The rows in `status` plus everything below a directory among them, each
+    /// counted once.
+    fn count_with_descendants(&self, sync_root_id: &str, status: &str) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
-        let base: i64 = conn.query_row(
+        let mut total: i64 = conn.query_row(
             "SELECT COUNT(*) FROM local_files
-              WHERE sync_root_id = ?1 AND sync_status = 'pending_delete'",
-            params![sync_root_id],
+              WHERE sync_root_id = ?1 AND sync_status = ?2",
+            params![sync_root_id, status],
             |r| r.get(0),
         )?;
 
         let mut stmt = conn.prepare(
             "SELECT path FROM local_files
-              WHERE sync_root_id = ?1 AND sync_status = 'pending_delete' AND is_dir = 1"
+              WHERE sync_root_id = ?1 AND sync_status = ?2 AND is_dir = 1"
         )?;
-        let dir_paths = stmt.query_map(params![sync_root_id], |r| r.get::<_, String>(0))?;
+        let dirs = stmt
+            .query_map(params![sync_root_id, status], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+        // A directory below another one is covered by it.
+        let covered = |dir: &str| dir.match_indices('/').any(|(i, _)| dirs.contains(&dir[..i]));
 
-        let mut descendants: i64 = 0;
-        for dir_path in dir_paths {
-            let pattern = format!("{}/%", escape_like(&dir_path?));
-            let n: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM local_files
-                  WHERE sync_root_id = ?1 AND path LIKE ?2 ESCAPE '\\'",
-                params![sync_root_id, pattern],
-                |r| r.get(0),
-            )?;
-            descendants += n;
+        // The rows in `status` are in the total already. The range is exact,
+        // unlike a case-folding LIKE, and rides the primary key.
+        let mut below = conn.prepare(
+            "SELECT COUNT(*) FROM local_files
+              WHERE sync_root_id = ?1 AND path > ?2 || '/' AND path < ?2 || '0'
+                AND sync_status != ?3",
+        )?;
+        for dir in dirs.iter().filter(|d| !covered(d)) {
+            total += below.query_row(params![sync_root_id, dir, status], |r| r.get::<_, i64>(0))?;
         }
 
-        Ok((base + descendants) as usize)
+        Ok(total as usize)
     }
 
     /// Counterpart to [`Self::count_pending_deletes`] for the inbound
-    /// direction: how many rows are staged as `pending_incoming_delete`
-    /// — the guard's numerator before it applies a wave of server-initiated
-    /// deletions. No directory-descendant expansion is needed here (contrast
-    /// `count_pending_deletes`): the server already cascades one tombstone
-    /// per real descendant file into the changes feed, so every row that
-    /// should count already has its own row.
+    /// direction: how many rows the `pending_incoming_delete` rows will
+    /// remove — the guard's numerator before it applies a wave of
+    /// server-initiated deletions. A directory row counts its descendants too:
+    /// the guard must not rely on the server naming each of them.
     pub fn count_pending_incoming_deletes(&self, sync_root_id: &str) -> Result<usize> {
-        let conn = self.conn.lock().unwrap();
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM local_files
-              WHERE sync_root_id = ?1 AND sync_status = 'pending_incoming_delete'",
-            params![sync_root_id],
-            |r| r.get(0),
-        )?;
-        Ok(count as usize)
+        self.count_with_descendants(sync_root_id, "pending_incoming_delete")
     }
 
     /// One keyset page of a root's tracked file paths: up to `limit` paths
@@ -2220,5 +2220,26 @@ mod tests {
         assert_eq!(got.attempt_count, 0);
         assert!(got.last_error.is_none());
         assert!(got.next_retry_at.is_none());
+    }
+    #[test]
+    fn a_staged_folder_counts_its_descendants_each_once() {
+        let db = test_db();
+        for (path, status) in [
+            ("/d", SyncStatus::PendingIncomingDelete),
+            ("/d/sub", SyncStatus::PendingIncomingDelete),
+        ] {
+            db.upsert_dir("r1", path, status).unwrap();
+        }
+        for path in ["/d/a", "/d/sub/b", "/d/sub/c", "/D/other", "/dd"] {
+            db.upsert_file("r1", path, 1, 1, b"h", SyncStatus::Synced, None).unwrap();
+        }
+        db.set_status("r1", "/d/a", SyncStatus::PendingIncomingDelete).unwrap();
+        assert_eq!(db.count_pending_incoming_deletes("r1").unwrap(), 5);
+
+        for path in ["/d", "/d/sub"] {
+            db.set_status("r1", path, SyncStatus::PendingDelete).unwrap();
+        }
+        db.set_status("r1", "/d/a", SyncStatus::PendingDelete).unwrap();
+        assert_eq!(db.count_pending_deletes("r1").unwrap(), 5);
     }
 }
