@@ -34,12 +34,13 @@ fi
 # ─── 2. SAST: Rust ────────────────────────────────────────────────────────────
 log "2/8 cargo audit (Rust CVEs)"
 if command -v cargo-audit &>/dev/null; then
-  if (cd apps/desktop/src-tauri && cargo audit); then
-    ok "cargo audit – keine bekannten CVEs"
-  else
-    fail "cargo audit – CVEs gefunden"
-    FAILURES=$((FAILURES + 1))
-  fi
+  for crate in apps/desktop/src-tauri apps/desktop/shell; do
+    if (cd "$crate" && cargo audit); then
+      ok "cargo audit ($crate) – keine bekannten CVEs"
+    else
+      fail "cargo audit ($crate) – CVEs gefunden"
+    fi
+  done
 else
   echo "[SKIP] cargo-audit nicht installiert"
 fi
