@@ -34,6 +34,9 @@ type Resolve func(from, to string, occupied bool) (Verdict, error)
 // entries still at the source have their destination taken.
 var ErrMergeBlocked = fmt.Errorf("merging directory: entries exist at the destination: %w", fs.ErrExist)
 
+// ErrInvalidMove reports a directory move that no retry can perform.
+var ErrInvalidMove = errors.New("invalid directory move")
+
 // supersededDir keeps the bytes of superseded files. No row points there, and
 // recovery skips it: the directory above a file is no deletion timestamp.
 const supersededDir = TrashDirName + "/.superseded"
@@ -57,11 +60,11 @@ func (s *Service) Move(userID uuid.UUID, rootID, fromPath, toPath string, resolv
 	from, to := cleanRel(fromPath), cleanRel(toPath)
 	for _, p := range []string{from, to} {
 		if p == "." || p == TrashDirName || strings.HasPrefix(p, TrashDirName+"/") {
-			return fmt.Errorf("invalid directory move path %q", p)
+			return fmt.Errorf("%w: path %q", ErrInvalidMove, p)
 		}
 	}
 	if strings.HasPrefix(to+"/", from+"/") && to != from {
-		return fmt.Errorf("invalid directory move: destination inside source")
+		return fmt.Errorf("%w: destination inside source", ErrInvalidMove)
 	}
 
 	// Opened at the sync root, so no symlink leads a write out of it.

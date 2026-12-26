@@ -113,6 +113,12 @@ func (c *Impl) DeleteFile(ctx context.Context, cmd DeleteCmd) (DeleteResult, err
 		if err != nil {
 			return err
 		}
+		if deleted.IsDir {
+			return repository.ErrPathIsDirectory
+		}
+		if err := c.files.KeepDirectoryTx(ctx, tx, cmd.SyncRootID, cmd.Path); err != nil {
+			return err
+		}
 		// Shares anchored at the path die with it (no stale access for a
 		// later folder of the same name).
 		revoked, err = c.revokeSharesTx(ctx, tx, batch, cmd.SyncRootID, cmd.Path)

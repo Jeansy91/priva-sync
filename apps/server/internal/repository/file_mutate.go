@@ -123,6 +123,66 @@ func createDirectory(ctx context.Context, q querier, userID, syncRootID uuid.UUI
 	return &out, nil
 }
 
+// keepDirectoryTx gives path a directory row again when live rows still lie
+// below it.
+func keepDirectoryTx(ctx context.Context, tx pgx.Tx, syncRootID uuid.UUID, path string) error {
+	_, lo, hi := subtreeRange(path)
+	_, err := tx.Exec(ctx, `
+		INSERT INTO files (user_id, sync_root_id, path, size, mtime, is_dir, is_deleted)
+		SELECT sr.user_id, sr.id, $2, 0, NOW(), TRUE, FALSE
+		FROM sync_roots sr
+		WHERE sr.id = $1 AND EXISTS(SELECT 1 FROM files
+		      WHERE sync_root_id = $1 AND is_deleted = FALSE AND path ~>=~ $3 AND path ~<~ $4)
+		ON CONFLICT (sync_root_id, path) WHERE is_deleted = FALSE DO NOTHING`,
+		syncRootID, path, lo, hi,
+	)
+	return err
+}
+
+// KeepDirectoryTx is for a file removed from path while rows lie below it, a
+// state older versions could write.
+func (r *FileRepository) KeepDirectoryTx(ctx context.Context, tx pgx.Tx, syncRootID uuid.UUID, path string) error {
+	return keepDirectoryTx(ctx, tx, syncRootID, path)
+}
+
+// RetireFolderTrash takes the folder record at trashPath out of the trash
+// listing and keeps the folder alive while it has live rows. It reports false
+// when the record at trashPath is a file's. A record already purged counts as a
+// folder's: there is nothing to keep.
+func (r *FileRepository) RetireFolderTrash(ctx context.Context, syncRootID uuid.UUID, dirPath, trashPath string) (bool, error) {
+	retired := false
+	err := inTx(ctx, r.db, func(tx pgx.Tx) error {
+		if err := LockSyncRootTx(ctx, tx, syncRootID); err != nil {
+			return err
+		}
+		var isFile bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(SELECT 1 FROM files
+			              WHERE sync_root_id = $1 AND trash_path = $2 AND is_dir = FALSE)`,
+			syncRootID, trashPath,
+		).Scan(&isFile); err != nil || isFile {
+			return err
+		}
+		// The tombstone keeps its place in the changes feed: a new seq would
+		// announce the delete again, after the folder that is kept.
+		if _, err := tx.Exec(ctx, `SET LOCAL app.suppress_seq_bump = 'on'`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE files SET trash_path = NULL WHERE sync_root_id = $1 AND trash_path = $2 AND is_deleted`,
+			syncRootID, trashPath,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `RESET app.suppress_seq_bump`); err != nil {
+			return err
+		}
+		retired = true
+		return keepDirectoryTx(ctx, tx, syncRootID, dirPath)
+	})
+	return retired && err == nil, err
+}
+
 // DirectoryCreator is the minimal interface CreateDirectoryWithStorage needs
 // for the DB step — satisfied by *FileRepository directly (webdav) and by
 // any narrower per-handler seam interface (ADR-0029) that carries the same
