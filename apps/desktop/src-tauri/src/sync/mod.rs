@@ -34,8 +34,6 @@ pub(crate) use moves::free_up;
 #[cfg(windows)]
 use moves::claim_online_only_files;
 #[cfg(test)]
-mod moves_tests;
-#[cfg(test)]
 mod feed_tests;
 #[cfg(test)]
 mod sim_tests;

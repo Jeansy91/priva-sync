@@ -7,14 +7,14 @@ use std::sync::Arc;
 
 use mockito::{Matcher, Mock, ServerGuard};
 
-use super::predicates::{merge_prefix_moves, RenamePlan};
-use super::reconcile::{earlier_in_page, mirror_server_rename, settle_move_echoes};
-use super::events::{record_rename, stage_delete, stage_dir_created_with, stage_upload_with};
-use super::local_fs::{FakeFs, LocalFs};
-use super::moves;
-use super::resolve_disappeared::resolve_disappeared_for_root;
-use super::walk::reconcile_local_with;
-use super::ServerRemoves;
+use crate::sync::predicates::{merge_prefix_moves, RenamePlan};
+use crate::sync::reconcile::{earlier_in_page, mirror_server_rename, settle_move_echoes};
+use crate::sync::events::{record_rename, stage_delete, stage_dir_created_with, stage_upload_with};
+use crate::sync::local_fs::{FakeFs, LocalFs};
+use crate::sync::moves;
+use crate::sync::resolve_disappeared::resolve_disappeared_for_root;
+use crate::sync::walk::reconcile_local_with;
+use crate::sync::ServerRemoves;
 use crate::api::AuthedApi;
 use crate::db::{LocalDb, SyncRootEntry, SyncStatus};
 use crate::test_support::{sync_root, temp_dir};
@@ -77,7 +77,7 @@ impl World {
         let path = self.abs(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, content).unwrap();
-        let hash = super::hash_file(&path).unwrap();
+        let hash = crate::sync::hash_file(&path).unwrap();
         let mtime = path.metadata().unwrap().modified().unwrap()
             .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         self.db.upsert_synced_with_version("root-1", rel, content.len() as i64, mtime, &hash, 3).unwrap();
@@ -904,7 +904,7 @@ async fn server_removals_and_read_only_roots_stage_nothing() {
     let moved = w.server.mock("PATCH", FILES).expect(0).create_async().await;
     let no_delete = w.no_delete().await;
 
-    super::mark_server_initiated_remove(&w.removes, "root-1", "/a.bin");
+    crate::sync::mark_server_initiated_remove(&w.removes, "root-1", "/a.bin");
     std::fs::rename(w.abs("/a.bin"), w.tmp.path().join("away")).unwrap();
     w.gone("/a.bin");
     assert_eq!(w.db.get_file("root-1", "/a.bin").unwrap().unwrap().sync_status, SyncStatus::Synced);
@@ -1102,7 +1102,7 @@ impl World {
         let id = self.fs.identity(&self.abs(rel)).unwrap();
         // Gone with a write or a rename, as Windows takes it away.
         let ever = self.fs.marked.lock().unwrap().contains_key(&id);
-        ever.then(|| super::local_fs::LocalFs::is_in_sync(&*self.fs, &self.abs(rel)))
+        ever.then(|| crate::sync::local_fs::LocalFs::is_in_sync(&*self.fs, &self.abs(rel)))
     }
 }
 
@@ -3221,7 +3221,7 @@ async fn a_new_file_put_at_the_path_while_it_is_freed_keeps_its_bytes() {
         w.hydrated("/a.bin");
         std::fs::write(w.abs("/new"), "never uploaded").unwrap();
         let new = w.fs.identity(&w.abs("/new")).unwrap();
-        *w.fs.race.lock().unwrap() = Some(super::local_fs::Race {
+        *w.fs.race.lock().unwrap() = Some(crate::sync::local_fs::Race {
             reads,
             from: w.abs("/new"),
             to:   w.abs("/a.bin"),
@@ -3245,7 +3245,7 @@ async fn a_file_replaced_while_a_move_is_applied_does_not_give_the_row_its_ident
         let own = w.fs.identity(&w.abs("/a.bin")).unwrap();
         std::fs::rename(w.abs("/a.bin"), w.abs("/b.bin")).unwrap();
         std::fs::write(w.abs("/new"), "never uploaded").unwrap();
-        *w.fs.race.lock().unwrap() = Some(super::local_fs::Race {
+        *w.fs.race.lock().unwrap() = Some(crate::sync::local_fs::Race {
             reads,
             from: w.abs("/new"),
             to:   w.abs("/b.bin"),
@@ -3335,7 +3335,7 @@ async fn a_file_moved_over_another_out_of_a_vanished_folder_is_deleted_at_its_ol
 
 /// `/from` replaces `/to` after the given number of looks at the disk.
 fn replaced_after(w: &World, reads: usize, from: &str, to: &str) {
-    *w.fs.race.lock().unwrap() = Some(super::local_fs::Race {
+    *w.fs.race.lock().unwrap() = Some(crate::sync::local_fs::Race {
         reads,
         from: w.abs(from),
         to:   w.abs(to),
@@ -3724,13 +3724,13 @@ impl World {
     }
 
     /// The pull: the feed's tombstone, and the end of the cycle.
-    async fn server_deletes(&mut self, rel: &str) -> super::reconcile_incoming_delete::FlushOutcome {
+    async fn server_deletes(&mut self, rel: &str) -> crate::sync::reconcile_incoming_delete::FlushOutcome {
         self.db.mark_pending_incoming_delete("root-1", rel).unwrap();
         let _stat = self.server.mock("POST", "/api/v1/sync-roots/srv-1/files/stat")
             .with_header("content-type", "application/json")
             .with_body(serde_json::json!({"results": [{"path": rel, "found": false}]}).to_string())
             .create_async().await;
-        super::reconcile_incoming_delete::settle_incoming_deletes(
+        crate::sync::reconcile_incoming_delete::settle_incoming_deletes(
             &self.db, &*self.fs, &self.api, &self.removes, &self.root,
         ).await.unwrap().0
     }
@@ -3796,7 +3796,7 @@ async fn a_server_delete_of_a_folder_keeps_what_was_written_to() {
 
 #[tokio::test]
 async fn server_content_does_not_go_over_what_was_written_meanwhile() {
-    use super::reconcile::{ensure_unchanged, seen_file};
+    use crate::sync::reconcile::{ensure_unchanged, seen_file};
     for edit in [Edit::None, Edit::KeepingSizeAndTime, Edit::Ordinary] {
         let w = World::new().await;
         w.hydrated("/a.bin");
@@ -3817,20 +3817,20 @@ async fn server_content_does_not_go_over_what_was_written_meanwhile() {
 
 #[tokio::test]
 async fn a_server_change_over_an_edited_or_unknown_file_is_a_conflict() {
-    use super::LocalChange;
+    use crate::sync::LocalChange;
     for edit in [Edit::None, Edit::KeepingSizeAndTime, Edit::Ordinary] {
         let w = World::new().await;
         w.hydrated("/a.bin");
         w.edit("/a.bin", edit);
-        let hash = super::hash_file(&w.abs("/a.bin")).unwrap();
+        let hash = crate::sync::hash_file(&w.abs("/a.bin")).unwrap();
 
-        let change = super::local_change_of(&w.db, "root-1", "/a.bin", Some(&hash)).unwrap();
+        let change = crate::sync::local_change_of(&w.db, "root-1", "/a.bin", Some(&hash)).unwrap();
 
         let expected = if edit == Edit::None { LocalChange::None } else { LocalChange::Modified };
         assert_eq!(change, expected, "{edit:?}");
     }
     let w = World::new().await;
-    let change = super::local_change_of(&w.db, "root-1", "/unknown.bin", Some(b"hash")).unwrap();
+    let change = crate::sync::local_change_of(&w.db, "root-1", "/unknown.bin", Some(b"hash")).unwrap();
     assert_eq!(change, LocalChange::Modified);
 }
 
