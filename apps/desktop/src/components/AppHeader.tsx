@@ -124,7 +124,7 @@ export default function AppHeader({ page, onNavigate, onAfterWipe }: Props) {
   ];
 
   return (
-    <header className="flex items-center justify-between border-b border-border bg-card px-3 py-2">
+    <header className="flex shrink-0 items-center justify-between border-b border-border bg-card px-3 py-2">
       <div className="relative" ref={menuRef}>
         <button
           onClick={() => setMenuOpen((v) => !v)}

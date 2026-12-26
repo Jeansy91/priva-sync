@@ -27,7 +27,7 @@ export default function UpdateBanner({ info }: Props) {
   }
 
   return (
-    <div className="flex items-center gap-3 border-b border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/40 px-4 py-2.5 text-sm">
+    <div className="flex shrink-0 items-center gap-3 border-b border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/40 px-4 py-2.5 text-sm">
       <Download className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
       <div className="min-w-0 flex-1">
         <p className="font-medium text-blue-900 dark:text-blue-200">

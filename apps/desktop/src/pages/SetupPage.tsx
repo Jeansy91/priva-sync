@@ -25,25 +25,27 @@ function SetupShell({
 }) {
   const { t } = useTranslation();
   return (
-    <div className="relative flex h-screen flex-col items-center justify-center bg-background px-4">
-      <div className="absolute right-4 top-4 flex items-center gap-2">
-        <PreLoginLanguagePicker />
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          aria-label={t("desktop.header.nav.settings")}
-          title={t("desktop.header.nav.settings")}
-          className="rounded-lg p-1.5 text-muted-foreground/70 hover:bg-accent/50 hover:text-foreground"
-        >
-          <Settings className="h-4 w-4" />
-        </button>
+    <div className="h-full overflow-y-auto bg-background">
+      <div className="relative flex min-h-full flex-col items-center justify-center px-4 py-14">
+        <div className="absolute right-4 top-4 flex items-center gap-2">
+          <PreLoginLanguagePicker />
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            aria-label={t("desktop.header.nav.settings")}
+            title={t("desktop.header.nav.settings")}
+            className="rounded-lg p-1.5 text-muted-foreground/70 hover:bg-accent/50 hover:text-foreground"
+          >
+            <Settings className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="mb-8 flex flex-col items-center gap-2">
+          <img src="/logo.png" alt="PrivaSync" className="h-20 w-20" />
+          <h1 className="text-2xl font-bold text-foreground">PrivaSync</h1>
+          <p className="text-sm text-muted-foreground">{subtitle}</p>
+        </div>
+        {children}
       </div>
-      <div className="mb-8 flex flex-col items-center gap-2">
-        <img src="/logo.png" alt="PrivaSync" className="h-20 w-20" />
-        <h1 className="text-2xl font-bold text-foreground">PrivaSync</h1>
-        <p className="text-sm text-muted-foreground">{subtitle}</p>
-      </div>
-      {children}
     </div>
   );
 }
