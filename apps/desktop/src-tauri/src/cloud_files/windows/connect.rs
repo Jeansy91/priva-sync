@@ -10,13 +10,16 @@ use anyhow::{Context, Result};
 use tracing::{error, info, warn};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::NTSTATUS;
+use windows::Win32::Foundation::{
+    NTSTATUS, STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE, STATUS_CLOUD_FILE_NOT_IN_SYNC,
+    STATUS_CLOUD_FILE_UNSUCCESSFUL, STATUS_SUCCESS,
+};
 use windows::Win32::Storage::CloudFilters::{
     CfConnectSyncRoot, CfExecute, CfUpdateSyncProviderStatus,
     CF_CALLBACK_REGISTRATION,
     CF_CALLBACK_TYPE_CANCEL_FETCH_DATA,
     CF_CALLBACK_TYPE_FETCH_DATA, CF_CALLBACK_TYPE_NONE,
-    CF_CONNECT_FLAG_NONE, CF_CONNECTION_KEY,
+    CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, CF_CONNECTION_KEY,
     CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
     CF_OPERATION_TYPE_TRANSFER_DATA,
     CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
@@ -50,7 +53,8 @@ pub fn connect(local_path: &Path, ctx: Arc<HydrationCtx>) -> Result<Connection> 
             PCWSTR(path_w.as_ptr()),
             callbacks.as_ptr(),
             Some(ctx_ptr),
-            CF_CONNECT_FLAG_NONE,
+            // Without it `NormalizedPath` is NULL in the callbacks.
+            CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,
         )
         .context("CfConnectSyncRoot")?
     };
@@ -72,6 +76,11 @@ pub fn connect(local_path: &Path, ctx: Arc<HydrationCtx>) -> Result<Connection> 
     Ok(Connection::__new(key, ctx))
 }
 
+/// `None` for a NULL pointer, which reading would be an access violation.
+unsafe fn wide_string(p: PCWSTR) -> Option<String> {
+    if p.is_null() { None } else { p.to_string().ok() }
+}
+
 // ─── FETCH_DATA callback ──────────────────────────────────────────────────────
 
 unsafe extern "system" fn fetch_data_callback(
@@ -84,8 +93,9 @@ unsafe extern "system" fn fetch_data_callback(
     let ctx = &*(info.CallbackContext as *const HydrationCtx);
 
     // File identity bytes hold the server-relative path we stored at
-    // placeholder creation time.
-    let server_path = if info.FileIdentityLength > 0 {
+    // placeholder creation time. Left empty without them, then the location
+    // of the file has to do.
+    let blob = if info.FileIdentityLength > 0 && !info.FileIdentity.is_null() {
         std::str::from_utf8(std::slice::from_raw_parts(
             info.FileIdentity as *const u8,
             info.FileIdentityLength as usize,
@@ -93,10 +103,7 @@ unsafe extern "system" fn fetch_data_callback(
         .unwrap_or("")
         .to_string()
     } else {
-        PCWSTR(info.NormalizedPath.0)
-            .to_string()
-            .unwrap_or_default()
-            .replace('\\', "/")
+        String::new()
     };
 
     let required_offset = params.Anonymous.FetchData.RequiredFileOffset;
@@ -107,12 +114,20 @@ unsafe extern "system" fn fetch_data_callback(
 
     // Read the placeholder's row before the transfer, not after: this takes
     // the SQLite mutex, and doing it afterwards would queue it behind whatever
-    // else the process is transferring.
-    let placeholder_version = ctx.db
-        .get_file_by_server_path(&ctx.server_root_id, &server_path)
-        .ok()
-        .flatten()
-        .and_then(|rec| cloud_files::pinnable_version(rec.server_version));
+    // else the process is transferring. A renamed placeholder may still store
+    // its old path (ADR-0101).
+    // Volume-relative, without a drive letter.
+    let on_disk = wide_string(info.NormalizedPath).unwrap_or_default();
+    let target = crate::sync::hydration_target(
+        &ctx.db, &ctx.server_root_id, &blob, &on_disk, info.FileId,
+    );
+    let Some((server_path, placeholder_version)) = target else {
+        warn!("hydration of '{blob}' at '{on_disk}' refused: no unambiguous server path");
+        // A later read succeeds.
+        fail_transfer(connection_key, transfer_key, request_key,
+                      required_offset, required_length, STATUS_CLOUD_FILE_NOT_IN_SYNC);
+        return;
+    };
 
     // Ask for the window Explorer touched, not the whole file. Downloading the
     // whole file per FETCH_DATA meant a sequential read of a large file pulled
@@ -122,7 +137,7 @@ unsafe extern "system" fn fetch_data_callback(
     // executor threads.
     let result = ctx.rt.block_on(async {
         let range = Some((required_offset.max(0) as u64, required_length.max(0) as u64));
-        let stream = ctx.api
+        ctx.api
             .call_client(|c| {
                 let server_path = &server_path;
                 async move {
@@ -131,53 +146,89 @@ unsafe extern "system" fn fetch_data_callback(
                         .await
                 }
             })
-            .await?;
-        let is_partial     = stream.is_partial;
-        let server_version = stream.server_version;
-        // Bounded by the requested window, so this stays in memory: it has to,
-        // CfExecute takes a slice.
-        let data = stream.collect().await?;
-        anyhow::Ok((data, is_partial, server_version))
+            .await
     });
 
-    match result {
-        Ok((data, is_partial, server_version)) => {
-            if !cloud_files::hydration_version_matches(placeholder_version, server_version) {
-                warn!(
-                    "hydration of '{server_path}' aborted: placeholder is version {placeholder_version:?}, server answered {server_version:?}"
-                );
-                // STATUS_CLOUD_FILE_NOT_IN_SYNC = 0xC000_0392. Windows fails
-                // the read; the next reconcile cycle refreshes the placeholder
-                // and a retry then hydrates from one consistent version.
-                do_transfer(connection_key, transfer_key, request_key,
-                            required_offset, &[],
-                            NTSTATUS(0xC000_0392_u32 as i32));
-                return;
-            }
-
-            let window = cloud_files::hydration_window(
-                &data, is_partial, required_offset, required_length,
-            );
-            do_transfer(connection_key, transfer_key, request_key,
-                        required_offset, window, NTSTATUS(0));
-
-            // Deliberately no DB write here. The placeholder's row already
-            // carries the server's hash and version from the moment it was
-            // created (see `SyncEngine::apply_server_file_entry`), so there is
-            // nothing to learn from a window — and the write that used to
-            // happen here was unconditional, which reset an open `conflict`
-            // row to `synced` and orphaned its `.conflict.` copy.
-        }
+    let mut stream = match result {
+        Ok(stream) => stream,
         Err(e) => {
-            error!("hydration failed for '{server_path}': {e}");
-            // STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE = 0xC000_00B5
-            do_transfer(connection_key, transfer_key, request_key,
-                        required_offset, &[],
-                        NTSTATUS(0xC000_00B5_u32 as i32));
+            error!("hydration failed for '{server_path}': {e:#}");
+            fail_transfer(connection_key, transfer_key, request_key,
+                          required_offset, required_length, STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE);
+            return;
         }
+    };
+
+    // Checked on the headers, before the first byte is handed over: the body is
+    // then read from the one file the server opened for it.
+    //
+    // A move recorded meanwhile may have put another file at the path asked
+    // for.
+    let server_version = stream.server_version;
+    let again = crate::sync::hydration_target(
+        &ctx.db, &ctx.server_root_id, &blob, &on_disk, info.FileId,
+    );
+    let moved = again.is_none_or(|(path, _)| path != server_path);
+    let healed = !moved
+        && !cloud_files::hydration_version_matches(placeholder_version, server_version)
+        && server_version.is_some_and(|v| heal_by_stat(ctx, &server_path, v));
+    if moved || !healed && !cloud_files::hydration_version_matches(placeholder_version, server_version) {
+        warn!(
+            "hydration of '{server_path}' aborted: placeholder is version {placeholder_version:?}, server answered {server_version:?}"
+        );
+        // Windows fails the read; the next reconcile cycle refreshes the
+        // placeholder and a retry then hydrates from one consistent version.
+        fail_transfer(connection_key, transfer_key, request_key,
+                      required_offset, required_length, STATUS_CLOUD_FILE_NOT_IN_SYNC);
+        return;
     }
+
+    let required_end = required_offset.saturating_add(required_length);
+    let mut done = required_offset;
+    let streamed = ctx.rt.block_on(cloud_files::stream_window(
+        &mut stream, &mut done, required_end.min(info.FileSize),
+        |offset, block| do_transfer(connection_key, transfer_key, request_key,
+                                    offset, block, STATUS_SUCCESS),
+    ));
+    // A failure has to reach Windows, or it keeps the read waiting.
+    if let Err(e) = streamed {
+        error!("hydration failed for '{server_path}': {e:#}");
+        let status = if e.is::<reqwest::Error>() {
+            STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE
+        } else {
+            STATUS_CLOUD_FILE_UNSUCCESSFUL
+        };
+        fail_transfer(connection_key, transfer_key, request_key,
+                      done, required_end - done, status);
+    }
+
+    // Deliberately no DB write here. The placeholder's row already carries the
+    // server's hash and version from the moment it was created (see
+    // `SyncEngine::apply_server_file_entry`), so there is nothing to learn from
+    // a window — and the write that used to happen here was unconditional,
+    // which reset an open `conflict` row to `synced` and orphaned its
+    // `.conflict.` copy.
 }
 
+/// The server is at `version`: when it still is the file and content the row
+/// knows, the row takes the version over and the read goes on.
+fn heal_by_stat(ctx: &HydrationCtx, server_path: &str, version: i64) -> bool {
+    let paths = [server_path.to_string()];
+    let stats = ctx.rt.block_on(ctx.api.call_client(|c| {
+        let paths = &paths;
+        async move { c.read().await.stat_files(&ctx.server_root_id, ctx.is_mount, paths).await }
+    }));
+    stats.ok().is_some_and(|stats| {
+        stats.iter().any(|s| {
+            s.path == server_path
+                && s.server_version == version
+                && crate::sync::heal_version(&ctx.db, &ctx.server_root_id, server_path, s)
+        })
+    })
+}
+
+/// Nothing to do: `CfExecute` fails for a cancelled request, which ends the
+/// download at the next block.
 unsafe extern "system" fn cancel_fetch_callback(
     _info:   *const windows::Win32::Storage::CloudFilters::CF_CALLBACK_INFO,
     _params: *const windows::Win32::Storage::CloudFilters::CF_CALLBACK_PARAMETERS,
@@ -192,7 +243,34 @@ fn do_transfer(
     offset:         i64,
     data:           &[u8],
     status:         NTSTATUS,
+) -> bool {
+    execute_transfer(connection_key, transfer_key, request_key,
+                     data.as_ptr() as *const c_void, offset, data.len() as i64, status)
+}
+
+/// Fail the requested range. `offset` and `length` have to name it: a length of
+/// 0 is rejected (0x8007017C), and Windows then waits out its own timeout.
+fn fail_transfer(
+    connection_key: CF_CONNECTION_KEY,
+    transfer_key:   i64,
+    request_key:    i64,
+    offset:         i64,
+    length:         i64,
+    status:         NTSTATUS,
 ) {
+    execute_transfer(connection_key, transfer_key, request_key,
+                     std::ptr::null(), offset, length, status);
+}
+
+fn execute_transfer(
+    connection_key: CF_CONNECTION_KEY,
+    transfer_key:   i64,
+    request_key:    i64,
+    buffer:         *const c_void,
+    offset:         i64,
+    length:         i64,
+    status:         NTSTATUS,
+) -> bool {
     let op_info = CF_OPERATION_INFO {
         StructSize:        std::mem::size_of::<CF_OPERATION_INFO>() as u32,
         Type:              CF_OPERATION_TYPE_TRANSFER_DATA,
@@ -212,13 +290,13 @@ fn do_transfer(
         td.Flags            = CF_OPERATION_TRANSFER_DATA_FLAG_NONE;
         td.CompletionStatus = status;
         td.Offset           = offset;
-        td.Buffer           = data.as_ptr() as *const c_void;
-        td.Length           = data.len() as i64;
+        td.Buffer           = buffer;
+        td.Length           = length;
     }
 
     unsafe {
-        if let Err(e) = CfExecute(&op_info, &mut op_params) {
-            warn!("CfExecute failed: {e}");
-        }
+        CfExecute(&op_info, &mut op_params)
+            .inspect_err(|e| warn!("CfExecute failed: {e}"))
+            .is_ok()
     }
 }

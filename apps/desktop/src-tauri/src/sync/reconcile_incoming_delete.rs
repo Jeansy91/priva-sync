@@ -6,12 +6,19 @@
 //! `reconcile_decide.rs` (ADR-0024), one boundary further out: everything here
 //! that can be pure is pure and unit-tested without a `SyncEngine`.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use anyhow::Result;
 use tracing::warn;
-use crate::db::LocalDb;
+use crate::api::{AuthedApi, PrefixMoveEvent, ServerFileEntry};
+use crate::db::{LocalDb, SyncRootEntry, SyncStatus};
+use super::ignore::IgnoreMatcher;
+use super::local_fs::LocalFs;
+use super::moves::{self, has_local_change, read_unheld, Read};
+use super::retry_decide::{decide_retry_outcome, RetryOutcome};
+use super::RETRY_STAT_BATCH_SIZE;
 use super::{mark_server_initiated_remove, remove_local_entry, ServerRemoves};
-use super::paths::{canonicalize_server_path, make_conflict_path, resolve_row_path};
+use super::paths::{canonicalize_server_path, make_conflict_path, resolve_row_path, row_key};
 use super::transfer::bulk_delete_should_trigger;
 
 /// What a pull cycle should do about its currently-staged
@@ -59,28 +66,132 @@ pub(super) struct FlushOutcome {
     pub rescued:        Vec<(String, PathBuf)>,
 }
 
+/// What the feed of one pull cycle says the server has put somewhere, and at
+/// which seq. A tombstone older than that is about something gone since.
+///
+/// This, not the check at the end of the cycle, is what keeps a moved file: an
+/// older server answers that check with any row of the path, a tombstone
+/// included.
+#[derive(Default)]
+pub(super) struct Taken {
+    /// Paths with a live entry, and the folders above them.
+    paths: HashMap<String, i64>,
+    /// Destinations of folder moves; their content gets no entry of its own.
+    moved: Vec<(String, i64)>,
+}
+
+impl Taken {
+    /// Record a page and call off the deletes it makes obsolete, whatever
+    /// happens to the entries afterwards.
+    pub(super) fn note(
+        &mut self,
+        db:      &LocalDb,
+        root_id: &str,
+        changes: &[ServerFileEntry],
+        moves:   &[PrefixMoveEvent],
+    ) -> Result<()> {
+        for entry in changes.iter().filter(|e| !e.is_deleted) {
+            let Some(path) = canonicalize_server_path(&entry.path) else { continue };
+            db.unstage_incoming_delete(root_id, &path, false)?;
+            let mut at = path.as_str();
+            while !at.is_empty() {
+                let seq = self.paths.entry(at.to_string()).or_insert(entry.seq);
+                *seq = entry.seq.max(*seq);
+                at = at.rsplit_once('/').map_or("", |(parent, _)| parent);
+            }
+        }
+        for event in moves {
+            let Some(path) = canonicalize_server_path(&event.new_prefix) else { continue };
+            db.unstage_incoming_delete(root_id, &path, true)?;
+            self.moved.push((path, event.seq));
+        }
+        Ok(())
+    }
+
+    /// Whether something came to `path` after `seq`.
+    pub(super) fn after(&self, path: &str, seq: i64) -> bool {
+        self.paths.get(path).is_some_and(|s| *s > seq)
+            || self.moved.iter().any(|(prefix, s)| {
+                *s > seq && path.strip_prefix(prefix.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/'))
+            })
+    }
+}
+
+/// The end of a pull cycle: ask the server once more about every staged path,
+/// in batches, and flush only what has nothing live there. A tombstone says
+/// what was at a path at some point; a move, a replace or a swap may have put a
+/// file there since, locally or on the server, whatever order the feed had it
+/// in. Returns the server's entries for the paths that are taken again, which
+/// the caller applies like any other change.
+///
+/// A failed request leaves everything staged for the next cycle.
+pub(super) async fn settle_incoming_deletes(
+    db:      &LocalDb,
+    fs:      &dyn LocalFs,
+    api:     &AuthedApi,
+    removes: &ServerRemoves,
+    root:    &SyncRootEntry,
+) -> Result<(FlushOutcome, Vec<ServerFileEntry>)> {
+    let staged: Vec<String> = db
+        .list_pending_incoming_deletes(&root.id)?
+        .into_iter()
+        .map(|r| r.path)
+        // Never a path the flush refuses anyway.
+        .filter(|p| canonicalize_server_path(p).as_deref() == Some(p.as_str()))
+        .collect();
+    let mut live = Vec::new();
+    for paths in staged.chunks(RETRY_STAT_BATCH_SIZE) {
+        let stats = api
+            .call_client(|c| async move {
+                c.read().await.stat_files(&root.server_root_id, root.is_mount(), paths).await
+            })
+            .await?;
+        for stat in stats.iter().filter(|s| !s.is_deleted) {
+            if let RetryOutcome::Apply(entry) = decide_retry_outcome(stat) {
+                db.set_status(&root.id, &entry.path, SyncStatus::Synced)?;
+                live.push(entry);
+            }
+        }
+    }
+    let outcome = flush_incoming_deletes(db, fs, removes, &root.id, Path::new(&root.local_path))?;
+    Ok((outcome, live))
+}
+
 /// Apply-all half of the guard, once a pull cycle either clears the
 /// threshold or the user confirms: for every row staged as
 /// `pending_incoming_delete`, suppress the watcher immediately before the
 /// real unlink (not at staging time — the gap between staging and this call
 /// can be arbitrarily long, e.g. waiting on user confirmation, and the
-/// suppression TTL is only 30s), rescue any never-uploaded descendants of a
-/// staged directory (its removal is recursive, so it would otherwise take
-/// local work nowhere else with it), then remove the entry and its DB row.
-pub(super) fn flush_incoming_deletes(
+/// suppression TTL is only 30s), then remove the entry and its DB row. Nothing
+/// the server never had goes with it: an edited file stays and is uploaded as
+/// new, and out of a staged directory (its removal is recursive) such files are
+/// copied aside first.
+fn flush_incoming_deletes(
     db:         &LocalDb,
+    fs:         &dyn LocalFs,
     removes:    &ServerRemoves,
     root_id:    &str,
     local_path: &Path,
 ) -> Result<FlushOutcome> {
+    let reads = read_doubtful(db, fs, root_id, local_path)?;
+    let matcher = IgnoreMatcher::from_patterns(&db.get_ignore_patterns().unwrap_or_default());
+    // No local move comes up while these are removed.
+    let _gate = db.gate();
     let staged = db.list_pending_incoming_deletes(root_id)?;
     let mut outcome = FlushOutcome { applied_paths: Vec::new(), rescued: Vec::new() };
+    let held = moves::held_paths(db, root_id)?;
     for row in staged {
         // A row addressing the root (or spelled non-canonically) must never
         // reach `remove_local_entry`: it would resolve to the whole sync
         // folder. Drop the row, leave the disk alone.
         if canonicalize_server_path(&row.path).as_deref() != Some(row.path.as_str()) {
             db.delete_file_record(root_id, &row.path)?;
+            continue;
+        }
+        // A local move not yet sent brought something here (or into this
+        // folder): wait until the server has it.
+        let under = |a: &str, b: &str| a == b || a.strip_prefix(b).is_some_and(|r| r.starts_with('/'));
+        if held.iter().any(|h| under(&row.path, h) || under(h, &row.path)) {
             continue;
         }
         // An unresolvable path leaves the row staged for the next pull.
@@ -91,10 +202,52 @@ pub(super) fn flush_incoming_deletes(
                 continue;
             }
         };
-        mark_server_initiated_remove(removes, root_id, &row.path);
-        if row.is_dir {
-            outcome.rescued.extend(rescue_unsynced_descendants(db, root_id, local_path, &row.path, &abs)?);
+        // Another file has taken the row's path: the tombstone is not about
+        // it. The row goes and the file stays, to be matched to the row it
+        // came from or to be uploaded as new. Kept, the row would call the
+        // file in sync with something the server has deleted.
+        if !row.is_dir
+            && abs.is_file()
+            && row.file_identity.as_deref().is_some_and(|own| {
+                crate::identity::read(&abs).is_ok_and(|current| current != own)
+            })
+        {
+            db.delete_file_record(root_id, &row.path)?;
+            continue;
         }
+        if !row.is_dir && abs.is_file() {
+            match has_local_change(fs, Some(&row), &abs, reads.get(&abs)) {
+                Ok(Some(false)) => {}
+                Ok(Some(true)) => {
+                    keep_as_new(db, fs, root_id, &row.path, &abs, reads.get(&abs))?;
+                    continue;
+                }
+                // Written to right now: judged again by the next pull.
+                Ok(None) => continue,
+                Err(e) => {
+                    warn!("incoming delete of '{}': cannot check the file: {e:#}", row.path);
+                    continue;
+                }
+            }
+        }
+        if row.is_dir && abs.is_dir() {
+            let rescued = changed_under(db, fs, &matcher, root_id, local_path, &abs, &reads)
+                .and_then(|changed| match changed {
+                    Some(changed) => {
+                        rescue_descendants(db, root_id, local_path, &row.path, &abs, changed).map(Some)
+                    }
+                    None => Ok(None),
+                });
+            match rescued {
+                Ok(Some(rescued)) => outcome.rescued.extend(rescued),
+                Ok(None) => continue,
+                Err(e) => {
+                    warn!("incoming delete of '{}': not removed: {e:#}", row.path);
+                    continue;
+                }
+            }
+        }
+        mark_server_initiated_remove(removes, root_id, &row.path);
         remove_local_entry(&abs)?;
         db.delete_file_record(root_id, &row.path)?;
         outcome.applied_paths.push(row.path);
@@ -102,54 +255,130 @@ pub(super) fn flush_incoming_deletes(
     Ok(outcome)
 }
 
-/// Copy every not-yet-uploaded file under `dir_path` out of the way before
-/// the directory is removed. Extracted from the executor's own
-/// `rescue_unsynced_descendants` — same rescue-root convention (a
-/// `.conflict.<ts>` sibling of the doomed directory, keeping the subtree
-/// layout inside it), just DB/FS-only so the flush step needs no
-/// `SyncEngine`/`AppHandle`. Best-effort per file: one failed copy is
-/// skipped, not fatal to the rest of the removal.
-fn rescue_unsynced_descendants(
+/// Read, before the gate is taken, every file a staged delete would remove and
+/// that only its content can clear: a large one takes long.
+fn read_doubtful(
+    db: &LocalDb, fs: &dyn LocalFs, root_id: &str, local_path: &Path,
+) -> Result<HashMap<PathBuf, Read>> {
+    let mut reads = HashMap::new();
+    for row in db.list_pending_incoming_deletes(root_id)? {
+        if canonicalize_server_path(&row.path).as_deref() != Some(row.path.as_str()) {
+            continue;
+        }
+        let Ok(abs) = resolve_row_path(db, root_id, local_path, &row.path) else { continue };
+        for file in walkdir::WalkDir::new(abs).into_iter().filter_map(|e| e.ok()) {
+            if !file.file_type().is_file() {
+                continue;
+            }
+            let Ok(rel) = row_key(db, root_id, local_path, file.path()) else { continue };
+            let known = db.get_file(root_id, &rel)?;
+            if matches!(has_local_change(fs, known.as_ref(), file.path(), None), Ok(None)) {
+                // Unreadable: the delete waits.
+                if let Ok(read) = read_unheld(fs, file.path()) {
+                    reads.insert(file.path().to_path_buf(), read);
+                }
+            }
+        }
+    }
+    Ok(reads)
+}
+
+/// The server has deleted the file, the user has written to it since: it stays,
+/// as a new file.
+fn keep_as_new(
+    db: &LocalDb, fs: &dyn LocalFs, root_id: &str, rel: &str, abs: &Path, read: Option<&Read>,
+) -> Result<()> {
+    warn!("'{rel}' was deleted on the server but has local changes: kept, to be uploaded as new");
+    let stamp = fs.stamp(abs)?;
+    let mtime = abs.metadata()?.modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let hash = read.map_or(&[][..], |r| &r.hash);
+    db.delete_file_record(root_id, rel)?;
+    db.upsert_file(root_id, rel, stamp.size, mtime, hash, SyncStatus::Pending, None)?;
+    db.set_file_identity(root_id, rel, &stamp.identity)?;
+    Ok(())
+}
+
+/// The files under `dir_abs` with something the server never had. `None` while
+/// one of them cannot be judged: written to right now, or brought here by a move
+/// no row has followed yet.
+fn changed_under(
+    db: &LocalDb, fs: &dyn LocalFs, matcher: &IgnoreMatcher, root_id: &str, local_path: &Path,
+    dir_abs: &Path, reads: &HashMap<PathBuf, Read>,
+) -> Result<Option<Vec<(String, PathBuf)>>> {
+    let mut changed = Vec::new();
+    for entry in walkdir::WalkDir::new(dir_abs) {
+        let entry = entry?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let rel = row_key(db, root_id, local_path, path)?;
+        let row = db.get_file(root_id, &rel)?;
+        if row.is_none() {
+            if path.extension().is_some_and(|e| e == "tmp") || matcher.is_ignored_db_path(&rel, false) {
+                continue;
+            }
+            for other in db.list_rows_by_identity(root_id, &fs.identity(path)?)? {
+                if !resolve_row_path(db, root_id, local_path, &other.path)?.exists() {
+                    return Ok(None);
+                }
+            }
+        }
+        match has_local_change(fs, row.as_ref(), path, reads.get(path))? {
+            Some(true) => changed.push((rel, path.to_path_buf())),
+            Some(false) => {}
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(changed))
+}
+
+/// Copy the `changed` files and every not-yet-uploaded one under `dir_path` out
+/// of the way before the directory is removed: a `.conflict.<ts>` sibling of
+/// it, keeping the layout inside. A copy that fails keeps the directory.
+fn rescue_descendants(
     db: &LocalDb, root_id: &str, root_local_path: &Path, dir_path: &str, dir_abs: &Path,
+    mut changed: Vec<(String, PathBuf)>,
 ) -> Result<Vec<(String, PathBuf)>> {
-    let unsynced = db.list_unsynced_under(root_id, dir_path)?;
-    if unsynced.is_empty() {
+    let known: HashSet<PathBuf> = changed.iter().map(|(_, path)| path.clone()).collect();
+    for rel in db.list_unsynced_under(root_id, dir_path)? {
+        // Propagated: the directory must not be removed around a file that
+        // could not be looked at.
+        let src = resolve_row_path(db, root_id, root_local_path, &rel)?;
+        if src.is_file() && !known.contains(&src) {
+            changed.push((rel, src));
+        }
+    }
+    if changed.is_empty() {
         return Ok(Vec::new());
     }
 
     let rescue_root = make_conflict_path(dir_abs);
     let mut rescued = Vec::new();
-    for rel in &unsynced {
+    for (rel, src) in changed {
         // `rel` is rooted at the sync root; the part below `dir_path` is what
         // gets recreated inside the rescue directory.
         let Some(below) = rel.strip_prefix(dir_path).map(|s| s.trim_start_matches('/')) else {
             continue;
         };
-        // Propagated: the directory must not be removed around a file that
-        // could not be looked at.
-        let src = resolve_row_path(db, root_id, root_local_path, rel)?;
-        if !src.is_file() {
-            continue;
-        }
         let dest = rescue_root.join(below);
         if let Some(parent) = dest.parent() {
-            if std::fs::create_dir_all(parent).is_err() {
-                continue;
-            }
+            std::fs::create_dir_all(parent)?;
         }
-        if std::fs::copy(&src, &dest).is_ok() {
-            rescued.push((rel.clone(), dest));
-        }
+        std::fs::copy(&src, &dest)?;
+        rescued.push((rel, dest));
     }
     Ok(rescued)
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::db::SyncStatus;
     use super::*;
     use crate::test_support::temp_dir;
     use crate::sync::is_server_initiated_remove;
+    use crate::sync::local_fs::NoLocate;
 
     #[test]
     fn decide_incoming_bulk_delete_pauses_over_threshold_unconfirmed() {
@@ -187,12 +416,14 @@ mod tests {
         let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
         let file_abs = tmp.path().join("a.txt");
         std::fs::write(&file_abs, b"bytes").unwrap();
-        db.upsert_file("r1", "/a.txt", 5, 1, b"h", SyncStatus::PendingIncomingDelete, None).unwrap();
+        // The bytes are the server's.
+        let hash = blake3::hash(b"bytes");
+        db.upsert_file("r1", "/a.txt", 5, 1, b"h", SyncStatus::PendingIncomingDelete, Some(hash.as_bytes())).unwrap();
 
         let removes: ServerRemoves = std::sync::Mutex::new(std::collections::HashMap::new());
         assert!(!is_server_initiated_remove(&removes, "r1", "/a.txt"), "nothing suppressed before flush");
 
-        let outcome = flush_incoming_deletes(&db, &removes, "r1", tmp.path()).unwrap();
+        let outcome = flush_incoming_deletes(&db, &NoLocate, &removes, "r1", tmp.path()).unwrap();
 
         assert_eq!(outcome.applied_paths, vec!["/a.txt".to_string()]);
         assert!(!file_abs.exists(), "flush must remove the file from disk");
@@ -214,7 +445,7 @@ mod tests {
         db.upsert_dir("r1", "//docs/", SyncStatus::PendingIncomingDelete).unwrap();
 
         let removes: ServerRemoves = std::sync::Mutex::new(std::collections::HashMap::new());
-        let outcome = flush_incoming_deletes(&db, &removes, "r1", &root).unwrap();
+        let outcome = flush_incoming_deletes(&db, &NoLocate, &removes, "r1", &root).unwrap();
 
         assert!(outcome.applied_paths.is_empty());
         assert!(root.join("docs/a.txt").exists(), "nothing on disk may be removed");
@@ -238,7 +469,7 @@ mod tests {
         db.upsert_file("r1", "/docs/never-uploaded.txt", 10, 1, b"h", SyncStatus::Pending, None).unwrap();
 
         let removes: ServerRemoves = std::sync::Mutex::new(std::collections::HashMap::new());
-        let outcome = flush_incoming_deletes(&db, &removes, "r1", tmp.path()).unwrap();
+        let outcome = flush_incoming_deletes(&db, &NoLocate, &removes, "r1", tmp.path()).unwrap();
 
         assert!(!dir_abs.exists(), "the directory itself must still be removed");
         assert_eq!(outcome.rescued.len(), 1, "the never-uploaded descendant must be rescued, not lost");
@@ -256,10 +487,11 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("cafe\u{0301}.txt"), b"x").unwrap();
         let rel = "/\u{00F6}/caf\u{00E9}.txt";
-        db.upsert_file("r1", rel, 1, 1, b"h", SyncStatus::PendingIncomingDelete, None).unwrap();
+        let hash = blake3::hash(b"x");
+        db.upsert_file("r1", rel, 1, 1, b"h", SyncStatus::PendingIncomingDelete, Some(hash.as_bytes())).unwrap();
 
         let removes: ServerRemoves = std::sync::Mutex::new(std::collections::HashMap::new());
-        flush_incoming_deletes(&db, &removes, "r1", tmp.path()).unwrap();
+        flush_incoming_deletes(&db, &NoLocate, &removes, "r1", tmp.path()).unwrap();
 
         assert!(!dir.join("cafe\u{0301}.txt").exists());
         assert!(db.get_file("r1", rel).unwrap().is_none());

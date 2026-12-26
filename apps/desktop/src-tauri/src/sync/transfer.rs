@@ -16,6 +16,8 @@ use tracing::{debug, info, warn};
 
 use super::engine_placeholders::record_dirty_dirs;
 use super::failure::{leave_pending_on_auth_failure, record_failure};
+use super::local_fs::SystemFs;
+use super::moves;
 use super::retry::with_retry_throttled;
 use super::snapshot;
 use super::transfer_decide::{
@@ -36,6 +38,11 @@ impl SyncEngine {
     pub(super) async fn process_uploads(&self, root: &SyncRootEntry) -> Result<()> {
         // Read-only roots never push anything to the server.
         if root.read_only {
+            // A refused re-pointing after a server rename still wants a retry.
+            let (db, root) = (self.db.clone(), root.clone());
+            if let Err(e) = moves::blocking(move || moves::retarget_finished(&db, &SystemFs, &root)).await {
+                warn!("cannot re-point moved placeholders: {e:#}");
+            }
             return Ok(());
         }
 
@@ -52,7 +59,24 @@ impl SyncEngine {
         // One batch per cycle, not the whole queue (ADR-0056): during a first
         // sync the detached walk keeps staging rows while these upload, and
         // reading the full pending set each cycle would grow with the root.
-        let pending = self.db.list_pending_batch(&root.id, UPLOAD_BATCH_LIMIT)?;
+        let mut pending = self.db.list_pending_batch(&root.id, UPLOAD_BATCH_LIMIT)?;
+        // A staged "new" file may be a moved one the resolve step came too
+        // early for; its row takes over and the move goes first.
+        let listed = pending.len();
+        let (db, root_blk) = (self.db.clone(), root.clone());
+        let mut pending = moves::blocking(move || {
+            moves::prepare_upload_batch(&db, &SystemFs, &root_blk, &mut pending);
+            Ok(pending)
+        })
+        .await?;
+        // Nothing under a path whose server move is still outstanding goes out
+        // (ADR-0101): an upload would occupy the destination, a delete could
+        // hit the file under its old name.
+        let held = moves::held_paths(&self.db, &root.id)?;
+        pending.retain(|f| !moves::is_held(&held, &f.path));
+        if pending.is_empty() && listed > 0 {
+            return Ok(());
+        }
         if pending.is_empty() {
             // The queue really is empty — this drain is over. Reset the
             // cross-batch tally and clear the UI's progress row; the "done"
@@ -72,6 +96,7 @@ impl SyncEngine {
         // this batch, so ask for another cycle rather than waiting for the
         // poll tick. A full batch says so by its size; a preempted one by
         // having stopped early.
+        // (Not when rows are held back: they would fill every batch again.)
         let mut more_waiting = pending.len() == UPLOAD_BATCH_LIMIT;
 
         // The lane as it stood when this batch was read (ADR-0059). The batch
@@ -186,6 +211,8 @@ impl SyncEngine {
                 continue;
             }
 
+            let identity = crate::identity::read(&local_path).ok();
+            let sent = moves::in_flight(&self.db, &root.id, &file.path, identity);
             match hash_file(&local_path) {
                 Ok(current_hash) => {
                     // server_hash is what the server last acknowledged
@@ -195,7 +222,14 @@ impl SyncEngine {
                         .map(|sh| sh == current_hash.as_slice())
                         .unwrap_or(false);
 
-                    if already_synced {
+                    // Not when it was renamed while being read: the row at this
+                    // path may be another file's by now.
+                    let _gate = self.db.gate();
+                    let here = matches!(
+                        moves::arrived_at(&self.db, &root.id, &file.path, &sent),
+                        Ok(Some(now)) if now == file.path
+                    );
+                    if already_synced && here {
                         if let Err(error) = self.snapshot_store.discard_session(
                             &self.db,
                             &root.server_root_id,
@@ -208,8 +242,12 @@ impl SyncEngine {
                         let _ = self.db.set_synced(&root.id, &file.path, &current_hash);
                         // Convert to an in-sync placeholder so the Status column
                         // shows "Available on this device" instead of no info.
-                        let _ = cloud_files::convert_to_placeholder(&local_path, &file.path, true);
-                    } else {
+                        super::upload::log_convert(
+                            &local_path, cloud_files::convert_to_placeholder(&local_path, &file.path, false),
+                        );
+                        super::refresh_identity(&self.db, &root.id, &file.path, &local_path);
+                        let _ = moves::mark_synced(&self.db, &super::local_fs::SystemFs, &root.id, &local_path, &file.path);
+                    } else if !already_synced {
                         // Carry the hash that was just computed, not the one
                         // the database happens to hold: the upload states it
                         // to the server, which has no other way to verify what
@@ -414,6 +452,7 @@ impl SyncEngine {
         let dirty = self.dirty_dirs.clone();
         let snapshot_store = self.snapshot_store.clone();
 
+        let task_root = root.clone();
         // Owned root fields needed inside 'static tasks.
         let root_id = root.id.clone();
         let root_name = root.name.clone();
@@ -440,6 +479,7 @@ impl SyncEngine {
             let root_name = root_name.clone();
             let root_server_id = root_server_id.clone();
             let root_local = root_local.clone();
+            let task_root = task_root.clone();
 
             join_set.spawn(async move {
                 // No task-wide permit here: each network attempt below
@@ -497,27 +537,45 @@ impl SyncEngine {
                     }
                 };
 
-                match decide_upload_action(file.is_dir, is_delete) {
+                // The file may have turned up elsewhere since it was queued;
+                // the move detection takes the row from here. Off the worker:
+                // this locates and may hash the file.
+                let decided = decide_upload_action(file.is_dir, is_delete);
+                let skipped = matches!(decided, UploadAction::Delete) && root_is_skipped(&db, &root_id);
+                let held_back = matches!(decided, UploadAction::Delete)
+                    && !skipped
+                    && {
+                        let (db, root, row) = (db.clone(), task_root.clone(), file.clone());
+                        !moves::blocking(move || Ok(moves::may_delete(&db, &SystemFs, &root, &row)))
+                            .await
+                            .unwrap_or(false)
+                    };
+
+                match decided {
                     UploadAction::CreateDir => {
                         // Leerer Ordner: kein File-Upload, sondern POST /directories.
                         let path = file.path.clone();
                         let (rsid, p) = (&root_server_id, &path);
+                        let identity = crate::identity::read(&local_path).ok();
+                        let sent = moves::in_flight(&db, &root_id, &file.path, identity);
                         match with_retry_throttled(&sem, &path, || {
                             announce();
                             api.call(|snap| async move { snap.create_directory(rsid, p, root_is_mount).await })
                         }).await {
                             Ok(server_id) => {
                                 // Synced ohne Server-Hash — Dirs haben keinen Inhalt.
-                                let _ = db.set_synced_with_version(
-                                    &root_id, &file.path, &[], 0,
-                                );
+                                let _gate = db.gate();
+                                let now = moves::record_upload(&db, &root_id, &file.path, &sent, &[], 0)
+                                    .ok()
+                                    .flatten()
+                                    .map(|r| r.path);
                                 // Persist the server file id right away so a later
                                 // move of this (possibly empty) directory is
                                 // recognised as a rename instead of delete+create —
                                 // without it an empty-dir move toasts as "gelöscht"
                                 //. Skipped when the endpoint returned no id.
-                                if !server_id.is_empty() {
-                                    let _ = db.set_server_file_id(&root_id, &file.path, &server_id);
+                                if let Some(now) = now.filter(|_| !server_id.is_empty()) {
+                                    let _ = db.set_server_file_id(&root_id, &now, &server_id);
                                 }
                                 if let Ok(mut v) = transfers.lock() {
                                     v.push(TransferRecord {
@@ -542,7 +600,12 @@ impl SyncEngine {
                     // Checked here, after the row was read and the file
                     // probed: a deletion caused by removing the root can only
                     // be seen once the root is already paused. The row stays.
-                    UploadAction::Delete if root_is_skipped(&db, &root_id) => {}
+                    UploadAction::Delete if skipped || root_is_skipped(&db, &root_id) => {}
+                    UploadAction::Delete if held_back => {
+                        if let Err(e) = db.set_status(&root_id, &file.path, SyncStatus::Disappeared) {
+                            warn!("cannot hold back the delete of '{}': {e:#}", file.path);
+                        }
+                    }
                     UploadAction::Delete => {
                         if let Err(error) = snapshot_store.discard_session(
                             &db, &root_server_id, &file.path,
@@ -552,12 +615,13 @@ impl SyncEngine {
                         let path = file.path.clone();
                         let known_version = file.server_version;
                         let (rsid, p) = (&root_server_id, &path);
+                        let sent = moves::in_flight(&db, &root_id, &file.path, file.file_identity.clone());
                         match with_retry_throttled(&sem, &path, || {
                             announce();
                             api.call(|snap| async move { snap.delete_file(rsid, p, known_version, root_is_mount).await })
                         }).await {
                             Ok(crate::api::DeleteOutcome::Deleted) => {
-                                let _ = db.delete_file_record(&root_id, &file.path);
+                                let _ = moves::forget_deleted(&db, &task_root, &file.path, &sent);
                                 // A row the server never held (retired rename
                                 // source) deleted nothing visible.
                                 if delete_reached_server(&file) {
@@ -583,7 +647,7 @@ impl SyncEngine {
                                      — keeping the server's copy, dropping the local delete",
                                     file.path,
                                 );
-                                let _ = db.delete_file_record(&root_id, &file.path);
+                                let _ = moves::forget_deleted(&db, &task_root, &file.path, &sent);
                                 app.emit("sync_conflict", serde_json::json!({
                                     "path":   file.path,
                                     "reason": "delete_version_conflict",

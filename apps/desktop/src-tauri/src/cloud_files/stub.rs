@@ -85,3 +85,23 @@ pub fn is_dehydrated(_path: &Path) -> bool {
     false
 }
 
+pub fn is_in_sync(_path: &Path) -> bool {
+    false
+}
+
+pub fn lost_in_sync(_path: &Path) -> bool {
+    false
+}
+
+
+/// The server path in a placeholder's identity (none on non-Windows).
+pub fn placeholder_identity(_path: &Path) -> Option<String> {
+    None
+}
+
+/// Re-point a placeholder's identity (no-op on non-Windows).
+pub fn set_placeholder_identity(
+    _path: &Path, _server_path: &str, _mark_in_sync: bool,
+) -> Result<()> {
+    Ok(())
+}

@@ -55,7 +55,7 @@ Shared Mounts —, läuft die Hydration durch: eine Prüfung, die nicht möglich
 darf nicht als Fehlschlag gelten.
 
 **Ein 200 auf einen Range-Request wird lokal zurechtgeschnitten.** Ein Server,
-der den Header ignoriert, liefert die ganze Datei; `hydration_window` schneidet
+der den Header ignoriert, liefert die ganze Datei; `stream_window` schneidet
 dann hier. Korrekt, nur nicht billig — weshalb der Range-Request überhaupt
 existiert.
 

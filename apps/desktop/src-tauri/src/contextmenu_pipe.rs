@@ -290,7 +290,20 @@ impl MenuBackend for DaemonBackend {
             }
             MenuVerb::FreeUpSpace => {
                 require_in_sync_root(&roots, path)?;
-                crate::cloud_files::set_resident(path, false).map_err(|e| e.to_string())
+                // Only what the server has; the rest stays, and is reported.
+                let kept = crate::sync::free_up(&self.db, path);
+                let lc = self.locale();
+                let mut why = Vec::new();
+                if kept.unsynced > 0 {
+                    why.push(rust_i18n::t!("contextmenu.notFreed", locale = lc.as_str(), count = kept.unsynced).to_string());
+                }
+                if kept.failed > 0 {
+                    why.push(rust_i18n::t!("contextmenu.freeRefused", locale = lc.as_str(), count = kept.failed).to_string());
+                }
+                if why.is_empty() {
+                    return Ok(());
+                }
+                Err(why.join(" "))
             }
             MenuVerb::ResolveConflict => self.navigate("conflicts"),
             MenuVerb::Synchronize     => self.start_add_root(path),

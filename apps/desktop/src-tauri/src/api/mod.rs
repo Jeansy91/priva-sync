@@ -13,7 +13,10 @@ mod sync_roots;
 mod shared_mounts;
 mod files;
 mod chunked;
+mod transfer;
 pub(crate) mod delta;
+
+use transfer::Transfer;
 
 pub use authed::AuthedApi;
 pub(crate) use chunked::{await_assembly, UploadSessionGone, ASSEMBLY_POLL_WAIT};
@@ -153,6 +156,12 @@ pub enum DeleteOutcome {
 #[derive(Debug)]
 pub enum MoveOutcome {
     Moved,
+    /// The server has no such source.
+    NotFound,
+    /// The server refuses this move and will keep refusing it.
+    Rejected(u16),
+    /// The server failed on it (5xx). Passing, or it would be this move for ever.
+    ServerFault(u16),
     Conflict {
         server_version: i64,
         current_path:   String,
@@ -242,6 +251,25 @@ pub struct PrefixMoveEvent {
     pub seq:        i64,
 }
 
+/// One page of a folder listing.
+#[derive(Debug, Deserialize)]
+pub struct DirPage {
+    pub entries:     Vec<DirEntry>,
+    #[serde(default)]
+    pub next_cursor: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DirEntry {
+    pub path:   String,
+    #[serde(default)]
+    pub is_dir: bool,
+    #[serde(default)]
+    pub id:     String,
+    #[serde(default)]
+    pub content_hash: String,
+}
+
 /// One page of the changes-feed (ADR-0036), owned sync-root and Shared Mount
 /// alike. `next_cursor` is present only when there is more past this page --
 /// absent means the caller has caught up. `moves` (ADR-0065) carries any
@@ -293,20 +321,31 @@ struct FilesStatResponse {
 pub struct ApiClient {
     pub base_url:     String,
     pub(super) http:  Client,
+    pub(super) transfer: Transfer,
     pub access_token: Option<String>,
     pub stats:        Arc<TransferStats>,
 }
 
 impl ApiClient {
     pub fn new(base_url: impl Into<String>, stats: Arc<TransferStats>) -> Self {
+        Self::with_limits(base_url, stats, transfer::REQUEST_TIMEOUT, Transfer::default())
+    }
+
+    fn with_limits(
+        base_url: impl Into<String>,
+        stats:    Arc<TransferStats>,
+        request:  std::time::Duration,
+        transfer: Transfer,
+    ) -> Self {
         let http = Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
+            .timeout(request)
             .connect_timeout(std::time::Duration::from_secs(10))
             .build()
             .expect("failed to build reqwest client");
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             http,
+            transfer,
             access_token: None,
             stats,
         }
@@ -335,6 +374,7 @@ impl ApiClient {
     pub fn snapshot(&self) -> Result<ApiSnapshot> {
         Ok(ApiSnapshot {
             http:     self.http.clone(),
+            transfer: self.transfer.clone(),
             base_url: self.base_url.clone(),
             bearer:   self.bearer()?,
             stats:    self.stats.clone(),
@@ -350,6 +390,7 @@ impl ApiClient {
 #[derive(Clone)]
 pub struct ApiSnapshot {
     pub(super) http:     Client,
+    pub(super) transfer: Transfer,
     pub(super) base_url: String,
     pub(super) bearer:   String,
     pub(super) stats:    Arc<TransferStats>,
@@ -397,13 +438,14 @@ impl DownloadStream {
         stream_body_counted(self.res, &self.stats, out).await
     }
 
-    /// Collect the body into memory. Only for bodies that are bounded by
-    /// something other than the file size — a range window, in practice.
-    /// Anything that lands on disk uses [`DownloadStream::drain_to`].
-    pub async fn collect(self) -> Result<bytes::Bytes> {
-        let mut buf = Vec::new();
-        stream_body_counted(self.res, &self.stats, &mut buf).await?;
-        Ok(bytes::Bytes::from(buf))
+    /// The next piece of the body, for a consumer that is not a writer.
+    /// `None` at its end.
+    pub async fn next_piece(&mut self) -> Result<Option<bytes::Bytes>> {
+        let piece = self.res.chunk().await?;
+        if let Some(piece) = &piece {
+            self.stats.add_download(piece.len() as u64);
+        }
+        Ok(piece)
     }
 }
 
@@ -713,6 +755,7 @@ mod tests {
     fn snap_for(url: String) -> ApiSnapshot {
         ApiSnapshot {
             http:     Client::new(),
+            transfer: Default::default(),
             base_url: url,
             bearer:   "Bearer test-token".to_string(),
             stats:    Arc::new(TransferStats::default()),

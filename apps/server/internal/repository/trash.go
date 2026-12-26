@@ -282,6 +282,10 @@ func (r *TrashRepository) RestoreFromTrashTx(ctx context.Context, tx pgx.Tx, fil
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
+	// The path got taken after the caller looked.
+	if isUniqueViolation(err) {
+		return nil, ErrConflict
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -338,6 +342,10 @@ func (r *TrashRepository) RestoreFromTrashAtPathTx(ctx context.Context, tx pgx.T
 	), &out)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
+	}
+	// The path got taken after the caller looked.
+	if isUniqueViolation(err) {
+		return nil, ErrConflict
 	}
 	if err != nil {
 		return nil, err

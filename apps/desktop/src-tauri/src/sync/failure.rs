@@ -20,6 +20,8 @@ use crate::db::LocalDb;
 use super::retry::compute_next_retry;
 use super::paths::make_conflict_path;
 use super::download::StagedDownload;
+use super::local_fs::SystemFs;
+use super::reconcile::{ensure_unchanged, seen_file};
 
 /// An auth failure says nothing about the file: recording it would
 /// back the row off and, after a few rounds, park it until the next client
@@ -129,7 +131,13 @@ pub(super) fn materialise_conflict(
 ) -> Result<PathBuf> {
     let conflict_path = make_conflict_path(local_path);
     if local_path.exists() {
+        let seen = seen_file(&SystemFs, local_path);
         std::fs::copy(local_path, &conflict_path)?;
+        // Written to meanwhile, the copy is not what would be written over.
+        if let Err(e) = ensure_unchanged(&SystemFs, local_path, &seen) {
+            let _ = std::fs::remove_file(&conflict_path);
+            return Err(e);
+        }
     }
 
     let (hash, size) = (winner.hash.clone(), winner.size);

@@ -1,4 +1,7 @@
-//! Resolving `disappeared` rows against freshly staged files (ADR-0063).
+//! Settling `disappeared` rows and sending the moves found (ADR-0063, ADR-0101).
+//!
+//! Where the filesystem can find a file by identity (Windows), [`moves`] asks
+//! it. Elsewhere the join below against freshly staged files applies.
 //!
 //! Runs immediately before each upload batch is snapshotted (`transfer.rs`):
 //! a `disappeared` row (a path the watcher lost) is joined against a freshly
@@ -17,24 +20,51 @@
 
 use crate::db::SyncStatus;
 use std::collections::HashSet;
-use tracing::{info, warn};
+use tracing::warn;
 
-use crate::api::{AuthedApi, MoveOutcome};
+use crate::api::AuthedApi;
 use crate::db::{LocalDb, SyncRootEntry};
 use super::{SyncEngine, match_disappeared_to_staged, MoveMatch};
+use super::local_fs::{LocalFs, SystemFs};
+use super::moves;
 use super::paths::resolve_row_path;
+use std::sync::Arc;
 
 impl SyncEngine {
     pub(super) async fn resolve_disappeared(&self, root: &SyncRootEntry) -> anyhow::Result<()> {
-        resolve_disappeared_for_root(&self.db, &self.api, root).await
+        let fs: Arc<dyn LocalFs> = Arc::new(SystemFs);
+        if resolve_disappeared_for_root(&self.db, &fs, &self.api, root).await? {
+            // Some rows can only be decided by a full walk; a running one
+            // is left alone.
+            self.spawn_reconcile_local(root, false);
+        }
+        Ok(())
     }
 }
 
+/// Returns whether a full walk is needed.
 pub(super) async fn resolve_disappeared_for_root(
-    db:   &LocalDb,
+    db:   &Arc<LocalDb>,
+    fs:   &Arc<dyn LocalFs>,
     api:  &AuthedApi,
     root: &SyncRootEntry,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
+    let (db_blk, fs_blk, root_blk) = (db.clone(), fs.clone(), root.clone());
+    // Off the workers: locating, hashing and walking all block.
+    let needs_walk = moves::blocking(move || {
+        if fs_blk.can_locate() {
+            moves::resolve_vacated(&db_blk, &*fs_blk, &root_blk)
+        } else {
+            join_staged(&db_blk, &*fs_blk, &root_blk)?;
+            Ok(false)
+        }
+    })
+    .await?;
+    moves::execute_moves(db, api, fs, root).await?;
+    Ok(needs_walk)
+}
+
+fn join_staged(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry) -> anyhow::Result<()> {
     let disappeared = db.list_disappeared(&root.id)?;
     if disappeared.is_empty() {
         return Ok(());
@@ -44,7 +74,7 @@ pub(super) async fn resolve_disappeared_for_root(
     let matched: HashSet<&str> = matches.iter().map(|m| m.from_rel.as_str()).collect();
 
     for m in &matches {
-        apply_disappeared_move(db, api, root, m).await;
+        apply_disappeared_move(db, fs, root, m)?;
     }
 
     for d in &disappeared {
@@ -86,15 +116,17 @@ pub(super) async fn resolve_disappeared_for_root(
     Ok(())
 }
 
-async fn apply_disappeared_move(db: &LocalDb, api: &AuthedApi, root: &SyncRootEntry, m: &MoveMatch) {
-    let Ok(Some(from_row)) = db.get_file(&root.id, &m.from_rel) else { return };
+fn apply_disappeared_move(
+    db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, m: &MoveMatch,
+) -> anyhow::Result<()> {
+    let Some(from_row) = db.get_file(&root.id, &m.from_rel)? else { return Ok(()) };
 
-    if from_row.server_version < 0 {
+    if !from_row.is_dir && from_row.server_version < 0 {
         // Never reached the server -- nothing to move there. The row
         // already staged at the new path carries the right content and
         // uploads normally; just drop the stale source row.
-        let _ = db.delete_file_record(&root.id, &m.from_rel);
-        return;
+        db.delete_file_record(&root.id, &m.from_rel)?;
+        return Ok(());
     }
 
     let target_known_to_server = matches!(
@@ -106,42 +138,27 @@ async fn apply_disappeared_move(db: &LocalDb, api: &AuthedApi, root: &SyncRootEn
         // scratch file onto the original), not a rename. A server move onto
         // an occupied path would spawn a conflict copy. Retire the source;
         // the staged target uploads as a regular overwrite.
-        let _ = db.upsert_file(&root.id, &m.from_rel, 0, 0, &[], SyncStatus::PendingDelete, None);
-        return;
+        db.upsert_file(&root.id, &m.from_rel, 0, 0, &[], SyncStatus::PendingDelete, None)?;
+        return Ok(());
     }
 
-    let moved = api
-        .call(|snap| async move {
-            snap.move_file(&root.server_root_id, &m.from_rel, &m.to_rel, from_row.server_version, root.is_mount()).await
-        })
-        .await;
-    match moved {
-        Ok(MoveOutcome::Moved) => {
-            let _ = db.rename_file(&root.id, &m.from_rel, &m.to_rel);
-            let _ = db.set_synced(&root.id, &m.to_rel, &from_row.content_hash);
-            info!("server move (resolved from disappeared): {} → {}", m.from_rel, m.to_rel);
-        }
-        Ok(MoveOutcome::Conflict { server_version, current_path, conflict_path }) => {
-            warn!(
-                "resolve_disappeared move conflict: '{}' -> '{}' \
-                 (server current='{current_path}' v={server_version}, conflict_copy={conflict_path:?})",
-                m.from_rel, m.to_rel
-            );
-        }
-        Err(e) => {
-            warn!("resolve_disappeared: server move failed for '{}' -> '{}': {e}", m.from_rel, m.to_rel);
-        }
-    }
+    moves::apply_move(db, fs, root, &m.from_rel, &m.to_rel)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::sync_root;
+    use super::super::local_fs::NoLocate;
 
-    fn test_db() -> LocalDb {
+    fn no_locate() -> Arc<dyn LocalFs> {
+        Arc::new(NoLocate)
+    }
+
+    fn test_db() -> Arc<LocalDb> {
         let tmp = tempfile::tempdir().unwrap();
-        LocalDb::open(tmp.path().join("db.sqlite")).unwrap()
+        Arc::new(LocalDb::open(tmp.path().join("db.sqlite")).unwrap())
     }
 
     fn api_for(url: String) -> (AuthedApi, tempfile::TempDir) {
@@ -183,7 +200,7 @@ mod tests {
 
         let (api, _api_db) = api_for(server.url());
         let root = test_root();
-        resolve_disappeared_for_root(&db, &api, &root).await.unwrap();
+        resolve_disappeared_for_root(&db, &no_locate(), &api, &root).await.unwrap();
 
         mock.assert_async().await;
         assert!(db.get_file("root-1", "/old.txt").unwrap().is_none(), "the old row must be gone, collapsed into the new path");
@@ -211,7 +228,7 @@ mod tests {
         let server = mockito::Server::new_async().await;
         let (api, _api_db) = api_for(server.url());
         let root   = test_root();
-        resolve_disappeared_for_root(&db, &api, &root).await.unwrap();
+        resolve_disappeared_for_root(&db, &no_locate(), &api, &root).await.unwrap();
 
         assert!(db.get_file("root-1", "/old.txt").unwrap().is_none());
         let staged = db.get_file("root-1", "/new.txt").unwrap().expect("staged row untouched");
@@ -249,7 +266,7 @@ mod tests {
             .await;
 
         let (api, _api_db) = api_for(server.url());
-        resolve_disappeared_for_root(&db, &api, &test_root()).await.unwrap();
+        resolve_disappeared_for_root(&db, &no_locate(), &api, &test_root()).await.unwrap();
 
         mv.assert_async().await;
         let source = db.get_file("root-1", "/X.3mf.new").unwrap().expect("source row kept for the delete");
@@ -272,12 +289,12 @@ mod tests {
         let (api, _api_db) = api_for(server.url());
         let root   = test_root();
 
-        resolve_disappeared_for_root(&db, &api, &root).await.unwrap();
+        resolve_disappeared_for_root(&db, &no_locate(), &api, &root).await.unwrap();
         let after_first = db.get_file("root-1", "/gone.txt").unwrap().unwrap();
         assert_eq!(after_first.sync_status, SyncStatus::Disappeared, "one miss is not enough yet");
         assert!(after_first.disappeared_seen);
 
-        resolve_disappeared_for_root(&db, &api, &root).await.unwrap();
+        resolve_disappeared_for_root(&db, &no_locate(), &api, &root).await.unwrap();
         let after_second = db.get_file("root-1", "/gone.txt").unwrap().unwrap();
         assert_eq!(after_second.sync_status, SyncStatus::PendingDelete, "survived a full pass unmatched -- a real deletion");
     }
@@ -297,8 +314,8 @@ mod tests {
         let mut root = test_root();
         root.local_path = tmp.path().to_string_lossy().into_owned();
 
-        resolve_disappeared_for_root(&db, &api, &root).await.unwrap();
-        resolve_disappeared_for_root(&db, &api, &root).await.unwrap();
+        resolve_disappeared_for_root(&db, &no_locate(), &api, &root).await.unwrap();
+        resolve_disappeared_for_root(&db, &no_locate(), &api, &root).await.unwrap();
 
         let row = db.get_file("root-1", rel).unwrap().unwrap();
         assert_eq!(row.sync_status, SyncStatus::Pending);

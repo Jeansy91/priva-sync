@@ -24,6 +24,19 @@ mod events;
 mod failure;
 pub(crate) mod ignore;
 pub mod mount_commands;
+mod local_fs;
+mod moves;
+#[cfg(windows)]
+pub(crate) use moves::{heal_version, hydration_target};
+pub(crate) use moves::free_up;
+#[cfg(windows)]
+use moves::claim_online_only_files;
+#[cfg(test)]
+mod moves_tests;
+#[cfg(test)]
+mod feed_tests;
+#[cfg(test)]
+mod sim_tests;
 mod notify;
 mod paths;
 mod placeholder_pass;
@@ -45,7 +58,7 @@ pub(crate) use chunked::{upload_file_chunked, ChunkedUploadRequest};
 pub(crate) use predicates::{
     delete_reached_server, match_disappeared_to_staged, mount_read_only_changes,
     root_accepts_local_mutations, root_still_on_server, should_attempt_server_move,
-    should_mark_disappeared, should_persist_upload_result, sync_root_name_changes, MoveMatch,
+    should_mark_disappeared, sync_root_name_changes, MoveMatch,
 };
 
 // Re-export for the test module + other crates that referenced the old paths.
@@ -168,6 +181,20 @@ pub(super) fn mark_server_initiated_remove(removes: &ServerRemoves, root_id: &st
         map.retain(|_, t| now.duration_since(*t) < SERVER_REMOVE_SUPPRESS_TTL);
         map.insert((root_id.to_string(), rel.to_string()), now);
     }
+}
+
+/// Liefert true, wenn der Pfad gerade durch einen Server-Delete entfernt
+/// wurde — der Watcher-Delete soll dann ignoriert werden. Konsumiert den
+/// Eintrag, damit ein späterer echter lokaler Delete wieder durchgeht.
+pub(super) fn consume_server_initiated_remove(removes: &ServerRemoves, root_id: &str, rel: &str) -> bool {
+    if let Ok(mut map) = removes.lock() {
+        let now = Instant::now();
+        map.retain(|_, t| now.duration_since(*t) < SERVER_REMOVE_SUPPRESS_TTL);
+        return map
+            .remove(&(root_id.to_string(), rel.to_string()))
+            .is_some();
+    }
+    false
 }
 
 pub struct SyncEngine {
@@ -306,27 +333,6 @@ impl SyncEngine {
         }
     }
 
-    /// Markiert `(root_id, rel)` als gerade vom Server-Pull gelöscht, damit der
-    /// nachfolgende Watcher-`Deleted`-Event nicht in `pending_delete` landet.
-    /// Räumt dabei abgelaufene Einträge auf (kein eigener Timer nötig).
-    pub(super) fn note_server_initiated_remove(&self, root_id: &str, rel: &str) {
-        mark_server_initiated_remove(&self.server_initiated_removes, root_id, rel);
-    }
-
-    /// Liefert true, wenn der Pfad gerade durch einen Server-Delete entfernt
-    /// wurde — der Watcher-Delete soll dann ignoriert werden. Konsumiert den
-    /// Eintrag, damit ein späterer echter lokaler Delete wieder durchgeht.
-    pub(super) fn consume_server_initiated_remove(&self, root_id: &str, rel: &str) -> bool {
-        if let Ok(mut map) = self.server_initiated_removes.lock() {
-            let now = Instant::now();
-            map.retain(|_, t| now.duration_since(*t) < SERVER_REMOVE_SUPPRESS_TTL);
-            return map
-                .remove(&(root_id.to_string(), rel.to_string()))
-                .is_some();
-        }
-        false
-    }
-
     pub(super) fn record_transfer(&self, op: TransferOp, path: &str, root_name: &str) {
         if let Ok(mut v) = self.transfers.lock() {
             v.push(TransferRecord {
@@ -366,23 +372,31 @@ impl SyncEngine {
         path: &str,
         current_hash: Option<&[u8]>,
     ) -> Result<LocalChange> {
-        let Some(f) = self.db.get_file(&root.id, path)? else {
-            return Ok(LocalChange::None);
-        };
-        match current_hash {
-            Some(hash) => {
-                let unchanged = f.server_hash.as_deref() == Some(hash);
-                Ok(if unchanged {
-                    LocalChange::None
-                } else {
-                    LocalChange::Modified
-                })
-            }
-            None => Ok(match f.sync_status {
-                SyncStatus::PendingDelete => LocalChange::Deleted,
-                _ => LocalChange::None,
-            }),
+        local_change_of(&self.db, &root.id, path, current_hash)
+    }
+}
+
+/// [`SyncEngine::is_locally_modified`].
+pub(super) fn local_change_of(
+    db: &LocalDb, root_id: &str, path: &str, current_hash: Option<&[u8]>,
+) -> Result<LocalChange> {
+    let Some(f) = db.get_file(root_id, path)? else {
+        // Bytes no row knows of are the user's own: never written over.
+        return Ok(current_hash.map_or(LocalChange::None, |_| LocalChange::Modified));
+    };
+    match current_hash {
+        Some(hash) => {
+            let unchanged = f.server_hash.as_deref() == Some(hash);
+            Ok(if unchanged {
+                LocalChange::None
+            } else {
+                LocalChange::Modified
+            })
         }
+        None => Ok(match f.sync_status {
+            SyncStatus::PendingDelete => LocalChange::Deleted,
+            _ => LocalChange::None,
+        }),
     }
 }
 
@@ -403,6 +417,7 @@ pub(crate) fn apply_server_dir_entry(
     std::fs::create_dir_all(&local_path)?;
 
     db.upsert_dir(&root.id, &entry.path, SyncStatus::Synced)?;
+    refresh_identity(db, &root.id, &entry.path, &local_path);
     Ok(())
 }
 
@@ -498,10 +513,22 @@ pub(crate) fn adopt_server_files(
             &local_hash,
             entry.server_version.unwrap_or(-1),
         )?;
+        refresh_identity(db, &root.id, &entry.path, &local_path);
         adopted += 1;
     }
 
     Ok(adopted)
+}
+
+/// Record the identity of the entry now at `path` on the row `rel` (ADR-0101):
+/// after anything that created or replaced the file. Never hydrates; a
+/// filesystem without identities leaves the row as it is.
+pub(crate) fn refresh_identity(db: &LocalDb, root_id: &str, rel: &str, path: &Path) {
+    if let Ok(identity) = crate::identity::read(path) {
+        if let Err(e) = moves::take_identity(db, &local_fs::SystemFs, root_id, rel, path, &identity) {
+            warn!("cannot record the file identity of '{rel}': {e:#}");
+        }
+    }
 }
 
 /// Compute the BLAKE3 hash of a file by streaming it through a 64 KiB buffer.

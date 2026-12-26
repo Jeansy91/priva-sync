@@ -2,6 +2,7 @@ package sync
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -42,6 +43,13 @@ func OutboxEffect(kind outbox.Kind, raw json.RawMessage) outbox.Effect {
 				(kind == outbox.KindStorageRename && storage.IsStagingPath(p.From)),
 			Paths: []string{diskPath(p.UserID, p.RootID, p.From), diskPath(p.UserID, p.RootID, p.To)},
 		}
+	case outbox.KindStoragePrune:
+		var p PrunePayload
+		if json.Unmarshal(raw, &p) != nil {
+			break
+		}
+		// Only empty directories are removed, so running it again is harmless.
+		return outbox.Effect{Deferrable: true, Paths: []string{diskPath(p.UserID, p.RootID, p.From)}}
 	case outbox.KindStorageDelete:
 		var p DeletePayload
 		if json.Unmarshal(raw, &p) != nil {
@@ -55,4 +63,33 @@ func OutboxEffect(kind outbox.Kind, raw json.RawMessage) outbox.Effect {
 
 func diskPath(userID, rootID uuid.UUID, p string) string {
 	return userID.String() + "/" + rootID.String() + "/" + p
+}
+
+// OutboxHolds tells the outbox worker what a failed row still needs (ADR-0102).
+// Without a source there is nothing left to do. A directory merge that is only
+// blocked by taken destinations needs the files still at its source; everything
+// else needs its paths as a whole, so that nothing new gets into the source
+// before the row has run. Wired once in main.go.
+func OutboxHolds(stor *storage.Service) func(outbox.Kind, json.RawMessage, string) ([]string, bool) {
+	return func(kind outbox.Kind, raw json.RawMessage, lastError string) ([]string, bool) {
+		paths := OutboxEffect(kind, raw).Paths
+		var p RenamePayload
+		if kind == outbox.KindStorageDelete || kind == outbox.KindStoragePrune || json.Unmarshal(raw, &p) != nil {
+			return paths, false
+		}
+		rels, exists := stor.Held(p.UserID, p.RootID.String(), p.From)
+		if !exists {
+			return nil, true
+		}
+		if !strings.Contains(lastError, storage.ErrMergeBlocked.Error()) {
+			return paths, false
+		}
+		held := make([]string, 0, 2*len(rels))
+		for _, rel := range rels {
+			held = append(held,
+				diskPath(p.UserID, p.RootID, p.From+"/"+rel),
+				diskPath(p.UserID, p.RootID, p.To+"/"+rel))
+		}
+		return held, false
+	}
 }

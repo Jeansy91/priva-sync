@@ -177,7 +177,7 @@ func newTestEnv(t *testing.T, officeCfg ...officedoc.Config) *testEnv {
 	t.Cleanup(domainBus.Close)
 	hub := sse.NewHub()
 	outRep := outbox.NewRepository(pool)
-	handlers := syncpkg.BuildHandlers(stor, hub, nil, users, outRep, "http://test")
+	handlers := syncpkg.BuildHandlers(stor, hub, nil, users, files, outRep, "http://test")
 	worker := outbox.NewWorker(outRep, handlers)
 	worker.PollInterval = time.Hour // tests drain by hand
 	coord := syncpkg.NewCoordinator(pool, files, syncRoots, conflicts, trash, outRep, worker, q, domainBus, stor)

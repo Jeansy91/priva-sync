@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -92,6 +93,10 @@ func (c *Impl) RestoreFromTrash(ctx context.Context, cmd RestoreCmd) (RestoreRes
 			UserID: cmd.UserID, RootID: root.ID, FileID: restored.ID, Bytes: restored.Size,
 		})
 	})
+	if errors.Is(err, repository.ErrConflict) {
+		// Race: the original path got taken after the pre-flight.
+		return c.realRestoreConflict(ctx, cmd, root.ID, trashed)
+	}
 	if err != nil {
 		return RestoreResult{}, err
 	}

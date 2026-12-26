@@ -165,5 +165,5 @@ func (h *FileHandler) ServeMediaStream(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", contentDispositionAttachment(path.Base(grant.Path)))
 	}
-	serveFileContent(w, r, h.storage, grant.OwnerID, grant.RootID.String(), grant.Path, dbFile.MTime)
+	serveFileContent(w, r, h.storage, grant.OwnerID, grant.RootID.String(), grant.Path, dbFile)
 }

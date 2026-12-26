@@ -5,11 +5,12 @@
 
 use crate::db::SyncStatus;
 use std::path::{Path, PathBuf};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::cloud_files::{self, ConvertOutcome};
 use crate::db::{LocalDb, SyncRootEntry};
 
+use super::moves::mark_synced;
 use super::SyncEngine;
 use super::paths::{is_row_file, relative_path, row_key};
 
@@ -378,7 +379,9 @@ fn convert_chunk(
             // An untracked file (never synced, excluded, a stray temp copy)
             // has no server state to point a placeholder at. Reconcile stages
             // it, and the cycle that uploads it converts it.
-            let Some(status) = open.tracked.get(&rel) else { continue };
+            if !open.tracked.contains_key(&rel) {
+                continue;
+            }
             // A second spelling holds bytes the row knows nothing about;
             // marking it in sync would let them be freed up.
             if !is_row_file(base, &path, &rel) {
@@ -387,7 +390,20 @@ fn convert_chunk(
 
             touched += 1;
             stats.files_processed += 1;
-            match cloud_files::convert_to_placeholder(&path, &rel, *status == SyncStatus::Synced) {
+            // A placeholder in sync: converting it again is a no-op that keeps
+            // its stored path, so the file need not be opened at all.
+            if super::local_fs::LocalFs::is_in_sync(&super::local_fs::SystemFs, &path) {
+                stats.files_already += 1;
+                continue;
+            }
+            let outcome = cloud_files::convert_to_placeholder(&path, &rel, false);
+            // Marked only as the very file the row has, on an exclusive handle.
+            if matches!(outcome, ConvertOutcome::Succeeded | ConvertOutcome::AlreadyPlaceholder) {
+                if let Err(e) = mark_synced(db, &super::local_fs::SystemFs, &root.id, &path, &rel) {
+                    debug!("cannot mark '{rel}' in sync: {e:#}");
+                }
+            }
+            match outcome {
                 ConvertOutcome::Succeeded          => stats.files_succeeded += 1,
                 ConvertOutcome::AlreadyPlaceholder => stats.files_already += 1,
                 ConvertOutcome::NotUnderSyncRoot   => stats.files_not_under_root += 1,

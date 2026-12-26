@@ -80,13 +80,22 @@ type DeletePayload struct {
 
 func (DeletePayload) Kind() outbox.Kind { return outbox.KindStorageDelete }
 
+// PrunePayload removes the empty directories a folder delete leaves behind.
+type PrunePayload struct {
+	UserID uuid.UUID `json:"user_id"`
+	RootID uuid.UUID `json:"root_id"`
+	From   string    `json:"from"`
+}
+
+func (PrunePayload) Kind() outbox.Kind { return outbox.KindStoragePrune }
+
 // BuildHandlers returns the worker registry for all kinds the coordinator
 // emits. Wired once in main.go.
-func BuildHandlers(stor *storage.Service, hub *sse.Hub, mailer *mail.Mailer, users *repository.UserRepository, ob *outbox.Repository, baseURL string) outbox.Registry {
+func BuildHandlers(stor *storage.Service, hub *sse.Hub, mailer *mail.Mailer, users *repository.UserRepository, files *repository.FileRepository, ob *outbox.Repository, baseURL string) outbox.Registry {
 	reg := outbox.Registry{}
 
-	outbox.Register(reg, func(_ context.Context, p RenamePayload) error {
-		return stor.MoveFile(p.UserID, p.RootID.String(), p.From, p.To)
+	outbox.Register(reg, func(ctx context.Context, p RenamePayload) error {
+		return stor.Move(p.UserID, p.RootID.String(), p.From, p.To, mergeResolver(ctx, stor, files, ob, p))
 	})
 	outbox.Register(reg, func(_ context.Context, p CopyPayload) error {
 		if p.Tree {
@@ -99,6 +108,15 @@ func BuildHandlers(stor *storage.Service, hub *sse.Hub, mailer *mail.Mailer, use
 	})
 	outbox.Register(reg, func(_ context.Context, p UntrashPayload) error {
 		return stor.MoveFile(p.UserID, p.RootID.String(), p.From, p.To)
+	})
+	outbox.Register(reg, func(ctx context.Context, p PrunePayload) error {
+		return stor.PruneEmptyDirs(p.UserID, p.RootID.String(), p.From, func(dir string) (bool, error) {
+			row, err := files.FindByPath(ctx, p.RootID, dir)
+			if errors.Is(err, repository.ErrNotFound) {
+				return false, nil
+			}
+			return err == nil && row.IsDir, err
+		})
 	})
 	outbox.Register(reg, func(_ context.Context, p DeletePayload) error {
 		if err := stor.DeleteTrash(p.UserID, p.RootID.String(), p.TrashPath); err != nil && !errors.Is(err, os.ErrNotExist) {

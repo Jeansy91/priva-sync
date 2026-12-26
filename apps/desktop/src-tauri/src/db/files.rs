@@ -70,8 +70,60 @@ fn pending_lane(
 /// folder named `50%_off` is unremarkable — and both are LIKE wildcards.
 /// `_` in particular ("any one character") is a footgun, since it is an
 /// extremely common filename character.
-fn escape_like(path: &str) -> String {
+pub(super) fn escape_like(path: &str) -> String {
     path.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// [`LocalDb::rename_file`] inside the caller's transaction.
+pub(super) fn rename_rows(
+    tx: &Connection, sync_root_id: &str, from_path: &str, to_path: &str, keep_unrelated: bool,
+) -> Result<()> {
+    // The whole subtree moves, not just the named row. A directory rename
+    // relocates every descendant on disk and server-side in one step
+    // (repository.MoveDirectory does the same rewrite), so leaving the
+    // child rows at their old paths would orphan them: nothing walks a
+    // directory that no longer exists, so they are never revisited, while
+    // the files under the new path look untracked and get blind-uploaded.
+    //
+    // `substr` is 1-indexed and counts characters, matching `length`, so
+    // the tail after the old prefix is carried over verbatim.
+    let from_subtree = format!("{}/%", escape_like(from_path));
+    let to_subtree   = format!("{}/%", escape_like(to_path));
+
+    // Clear whatever occupies the destination first. A row there is a
+    // stale duplicate -- typically one a full walk created for the moved
+    // content before the pull got a chance to recognise the rename -- and
+    // without this the UPDATE below would hit the UNIQUE(sync_root_id,
+    // path) constraint and abandon the rename entirely.
+    //
+    // With `keep_unrelated` (a local move) only rows that collide go: others
+    // below the destination are new files staged there, which stay queued.
+    tx.execute(
+        "DELETE FROM local_files
+         WHERE sync_root_id = ?1
+           AND (path = ?2 OR path LIKE ?3 ESCAPE '\\')
+           AND (?4 = 0 OR EXISTS(
+                 SELECT 1 FROM local_files AS source
+                  WHERE source.sync_root_id = ?1
+                    AND source.path = ?5 || substr(local_files.path, length(?2) + 1)))",
+        params![sync_root_id, to_path, to_subtree, keep_unrelated, from_path],
+    )?;
+
+    // A row staged `pending_incoming_delete` that turns out to be
+    // the near side of a rename was never actually deleted -- clearing
+    // the flag here, at the primitive that moves a row's path, closes
+    // that off for every caller instead of relying on call sites to know
+    // about it.
+    tx.execute(
+        "UPDATE local_files
+         SET path = ?3 || substr(path, length(?2) + 1),
+             sync_status = CASE WHEN sync_status = 'pending_incoming_delete'
+                                THEN 'synced' ELSE sync_status END
+         WHERE sync_root_id = ?1
+           AND (path = ?2 OR path LIKE ?4 ESCAPE '\\')",
+        params![sync_root_id, from_path, to_path, from_subtree],
+    )?;
+    Ok(())
 }
 
 impl LocalDb {
@@ -96,7 +148,10 @@ impl LocalDb {
                mtime        = excluded.mtime,
                content_hash = excluded.content_hash,
                sync_status  = excluded.sync_status,
-               server_hash  = excluded.server_hash,
+               -- Staging a local change says nothing about what the server
+               -- has: forgetting it would make the next feed entry for this
+               -- path look like a change there (`reset_to_new` clears it).
+               server_hash  = COALESCE(excluded.server_hash, local_files.server_hash),
                updated_at   = unixepoch()",
             params![sync_root_id, path, size, mtime, hash, sync_status, server_hash],
         )?;
@@ -104,15 +159,16 @@ impl LocalDb {
     }
 
     /// Record that a staged file is still being written: refresh its size and
-    /// mtime without touching status, hash or server state.
+    /// mtime without touching status or server state. The hash of the bytes
+    /// that are gone is dropped: matched against what the server has, it would
+    /// pass the edit off as uploaded.
     ///
     /// Used by the write-settling check — a staged row whose size/mtime no
     /// longer match the disk means the file moved on since it was staged, so
     /// it is not ready to upload yet. Only the two fields the next settle
-    /// comparison reads are updated; the row's `content_hash` goes stale on
-    /// purpose, because nothing consumes a staged row's hash (the upload path
-    /// re-hashes right before sending, `reconcile` hashes the file itself).
-    /// Hashing a multi-gigabyte file again on every write event would cost far
+    /// comparison reads are updated; nothing consumes a staged row's hash (the
+    /// upload path re-hashes right before sending, `reconcile` hashes the file
+    /// itself). Hashing a multi-gigabyte file again on every write event would cost far
     /// more than the value it produces.
     ///
     /// Deliberately no status predicate. Which rows are eligible is the
@@ -129,7 +185,7 @@ impl LocalDb {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE local_files
-                SET size = ?3, mtime = ?4, updated_at = unixepoch()
+                SET size = ?3, mtime = ?4, content_hash = X'', updated_at = unixepoch()
               WHERE sync_root_id = ?1 AND path = ?2",
             params![sync_root_id, path, size, mtime],
         )?;
@@ -543,11 +599,14 @@ impl LocalDb {
         }
     }
 
+    /// A row that is missing or to be deleted stays so: what the server has is
+    /// noted, the delete goes on.
     pub fn set_synced(&self, sync_root_id: &str, path: &str, server_hash: &[u8]) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE local_files
-             SET sync_status   = 'synced',
+             SET sync_status   = CASE WHEN sync_status IN ('disappeared', 'pending_delete')
+                                      THEN sync_status ELSE 'synced' END,
                  server_hash   = ?1,
                  last_error    = NULL,
                  attempt_count = 0,
@@ -604,7 +663,8 @@ impl LocalDb {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE local_files
-             SET sync_status   = 'synced',
+             SET sync_status   = CASE WHEN sync_status IN ('disappeared', 'pending_delete')
+                                      THEN sync_status ELSE 'synced' END,
                  server_hash   = ?1,
                  server_version = ?2,
                  last_error    = NULL,
@@ -672,49 +732,11 @@ impl LocalDb {
 
     /// Rename a local file record after a successful server-side move.
     /// Updates `path` in-place so the DB stays consistent with the server.
+    #[cfg(test)]
     pub fn rename_file(&self, sync_root_id: &str, from_path: &str, to_path: &str) -> Result<()> {
-        // The whole subtree moves, not just the named row. A directory rename
-        // relocates every descendant on disk and server-side in one step
-        // (repository.MoveDirectory does the same rewrite), so leaving the
-        // child rows at their old paths would orphan them: nothing walks a
-        // directory that no longer exists, so they are never revisited, while
-        // the files under the new path look untracked and get blind-uploaded.
-        //
-        // `substr` is 1-indexed and counts characters, matching `length`, so
-        // the tail after the old prefix is carried over verbatim.
-        let from_subtree = format!("{}/%", escape_like(from_path));
-        let to_subtree   = format!("{}/%", escape_like(to_path));
-
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-
-        // Clear whatever occupies the destination first. A row there is a
-        // stale duplicate -- typically one a full walk created for the moved
-        // content before the pull got a chance to recognise the rename -- and
-        // without this the UPDATE below would hit the UNIQUE(sync_root_id,
-        // path) constraint and abandon the rename entirely.
-        tx.execute(
-            "DELETE FROM local_files
-             WHERE sync_root_id = ?1
-               AND (path = ?2 OR path LIKE ?3 ESCAPE '\\')",
-            params![sync_root_id, to_path, to_subtree],
-        )?;
-
-        // A row staged `pending_incoming_delete` that turns out to be
-        // the near side of a rename was never actually deleted -- clearing
-        // the flag here, at the primitive that moves a row's path, closes
-        // that off for every caller instead of relying on call sites to know
-        // about it.
-        tx.execute(
-            "UPDATE local_files
-             SET path = ?3 || substr(path, length(?2) + 1),
-                 sync_status = CASE WHEN sync_status = 'pending_incoming_delete'
-                                    THEN 'synced' ELSE sync_status END
-             WHERE sync_root_id = ?1
-               AND (path = ?2 OR path LIKE ?4 ESCAPE '\\')",
-            params![sync_root_id, from_path, to_path, from_subtree],
-        )?;
-
+        rename_rows(&tx, sync_root_id, from_path, to_path, false)?;
         tx.commit()?;
         Ok(())
     }
@@ -726,6 +748,29 @@ impl LocalDb {
         conn.execute(
             "UPDATE local_files SET server_file_id = ?3 WHERE sync_root_id = ?1 AND path = ?2",
             params![sync_root_id, path, server_file_id],
+        )?;
+        Ok(())
+    }
+
+    /// The server id recorded for a row, if any.
+    pub fn server_file_id(&self, sync_root_id: &str, path: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT server_file_id FROM local_files WHERE sync_root_id = ?1 AND path = ?2",
+                params![sync_root_id, path],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Take over the version the server reports for a row.
+    pub fn set_server_version(&self, sync_root_id: &str, path: &str, version: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE local_files SET server_version = ?3 WHERE sync_root_id = ?1 AND path = ?2",
+            params![sync_root_id, path, version],
         )?;
         Ok(())
     }
@@ -786,6 +831,21 @@ impl LocalDb {
         Ok(())
     }
 
+    /// The server has something at `path` again (or, with `below`, moved a
+    /// folder there): a delete staged for it, or for a folder above it, is off.
+    pub fn unstage_incoming_delete(&self, sync_root_id: &str, path: &str, below: bool) -> Result<()> {
+        let subtree = format!("{}/%", escape_like(path));
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE local_files SET sync_status = 'synced'
+             WHERE sync_root_id = ?1 AND sync_status = 'pending_incoming_delete'
+               AND (path = ?2 OR substr(?2, 1, length(path) + 1) = path || '/'
+                    OR (?3 AND path LIKE ?4 ESCAPE '\\'))",
+            params![sync_root_id, path, below, subtree],
+        )?;
+        Ok(())
+    }
+
     /// Every row staged as `pending_incoming_delete` for a root --
     /// what the flush step actually removes from disk + DB once a pull
     /// cycle clears the guard without tripping it.
@@ -807,7 +867,8 @@ impl LocalDb {
     pub fn mark_disappeared_missed(&self, sync_root_id: &str, path: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "UPDATE local_files SET disappeared_seen = 1 WHERE sync_root_id = ?1 AND path = ?2",
+            "UPDATE local_files SET disappeared_seen = MAX(disappeared_seen, 1)
+             WHERE sync_root_id = ?1 AND path = ?2",
             params![sync_root_id, path],
         )?;
         Ok(())

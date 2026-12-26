@@ -198,6 +198,8 @@ impl LocalDb {
         // Remove all file tracking records first so no pending_delete operations
         // can leak into a future sync cycle and accidentally delete server files.
         conn.execute("DELETE FROM local_files WHERE sync_root_id = ?1", params![id])?;
+        conn.execute("DELETE FROM local_moves WHERE sync_root_id = ?1", params![id])?;
+        conn.execute("DELETE FROM local_move_echoes WHERE sync_root_id = ?1", params![id])?;
         // Drop any queued server-change retries — otherwise the retry sweep
         // would keep trying to apply downloads/deletes for a root that no
         // longer exists.

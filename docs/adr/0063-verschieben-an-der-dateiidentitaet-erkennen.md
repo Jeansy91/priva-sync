@@ -126,6 +126,10 @@ Migration, die einen Millionen-Root durchstattet, gibt es nicht. Der Index auf
 die Spalte entsteht erst nach dem Erstsync — sonst zahlt genau der Lauf, den
 ADR-0037 schnell gemacht hat, die Indexpflege für eine Million Inserts.
 
+*Nachtrag:* Gefüllt wurde sie zunächst nur beim Staging. Seit
+[ADR-0101](0101-verschieben-von-online-dateien-und-offene-move-auftraege.md) geschieht es wie hier beschrieben;
+dort steht auch, wie ein Verschieben ohne gestagte Zielzeile erkannt wird.
+
 ## Konsequenzen
 
 **Positiv**

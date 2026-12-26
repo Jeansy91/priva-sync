@@ -178,15 +178,11 @@ impl ApiSnapshot {
             .inspect(move |piece: &bytes::Bytes| stats.add_upload(piece.len() as u64))
             .map(Ok::<bytes::Bytes, std::io::Error>);
 
-        let res = self.http
-            .put(&url)
-            .header("Authorization", &self.bearer)
-            .header("Content-Length", chunk_len)
-            .body(reqwest::Body::wrap_stream(stream))
-            .send()
-            .await?;
-        check_session_status(res, "upload chunk").await?;
-        Ok(())
+        let req = self.transfer.upload.put(&url).header("Authorization", &self.bearer);
+        self.transfer.send_upload(req, chunk_len as u64, stream, |res| async move {
+            check_session_status(res, "upload chunk").await?;
+            Ok(())
+        }).await
     }
 
     /// Query the session: which chunks the server has received (for resume),
@@ -278,6 +274,7 @@ mod tests {
     fn snap_for(url: String) -> ApiSnapshot {
         ApiSnapshot {
             http:     Client::new(),
+            transfer: Default::default(),
             base_url: url,
             bearer:   "Bearer test-token".to_string(),
             stats:    Arc::new(TransferStats::default()),

@@ -9,6 +9,8 @@ mod chunked_uploads;
 pub(crate) use chunked_uploads::ChunkedSessionMetadata;
 mod failed_changes;
 mod files;
+mod moves;
+pub use moves::MoveOp;
 mod sync_roots;
 mod sync_status;
 pub use sync_status::SyncStatus;
@@ -19,6 +21,10 @@ pub struct LocalDb {
     /// OS credential store for the auth tokens; unset = tokens stay in the
     /// `config` table (see `crate::secret_store`).
     pub(crate) secrets: std::sync::OnceLock<std::sync::Arc<dyn crate::secret_store::SecretStore>>,
+    /// See [`LocalDb::gate`].
+    moves_gate: moves::Gate,
+    /// How often the server has refused each journal entry, this session.
+    pub(crate) move_refusals: std::sync::Mutex<std::collections::HashMap<i64, u32>>,
 }
 
 // ─── Migrations ───────────────────────────────────────────────────────────────
@@ -226,6 +232,40 @@ const MIGRATIONS: &[Migration] = &[
              WHERE snapshot_id IS NULL OR content_hash IS NULL OR length(content_hash) != 32;
         ",
     },
+    Migration {
+        version: 20,
+        description: "journal of server moves still owed, and identity lookup for them (ADR-0101)",
+        sql: "
+            CREATE TABLE IF NOT EXISTS local_moves (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                sync_root_id TEXT    NOT NULL,
+                from_path    TEXT    NOT NULL,
+                to_path      TEXT    NOT NULL,
+                is_delete    INTEGER NOT NULL,
+                is_dir       INTEGER NOT NULL,
+                version      INTEGER NOT NULL DEFAULT -1,
+                remote_done  INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS local_move_echoes (
+                sync_root_id TEXT NOT NULL,
+                from_path    TEXT NOT NULL,
+                to_path      TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_local_files_identity
+                ON local_files(sync_root_id, file_identity) WHERE file_identity IS NOT NULL;
+        ",
+    },
+    Migration {
+        version: 21,
+        description: "what a journaled delete removes, to look for that file again before it is sent (ADR-0101)",
+        sql: "
+            ALTER TABLE local_moves ADD COLUMN file_identity BLOB;
+            ALTER TABLE local_moves ADD COLUMN server_hash BLOB;
+            ALTER TABLE local_moves ADD COLUMN server_file_id TEXT;
+            ALTER TABLE local_moves ADD COLUMN size INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE local_moves ADD COLUMN mtime INTEGER NOT NULL DEFAULT 0;
+        ",
+    },
 ];
 
 /// Inspect an existing database that predates the migration system and return
@@ -265,6 +305,21 @@ fn detect_legacy_version(conn: &Connection) -> i64 {
 }
 
 impl LocalDb {
+    /// Empty every table: far cheaper for the randomized sync test than
+    /// migrating a new database per scenario.
+    #[cfg(test)]
+    pub(crate) fn clear_for_test(&self) {
+        let conn = self.conn.lock().unwrap();
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT IN ('schema_migrations', 'sqlite_sequence')")
+            .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+            .unwrap();
+        self.move_refusals.lock().unwrap().clear();
+        for table in tables {
+            conn.execute(&format!("DELETE FROM {table}"), []).unwrap();
+        }
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         if let Some(parent) = path.as_ref().parent() {
             std::fs::create_dir_all(parent)?;
@@ -325,6 +380,8 @@ impl LocalDb {
         Ok(Self {
             conn: std::sync::Mutex::new(conn),
             secrets: std::sync::OnceLock::new(),
+            moves_gate: Default::default(),
+            move_refusals: Default::default(),
         })
     }
 }

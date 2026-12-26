@@ -10,10 +10,14 @@ use std::time::UNIX_EPOCH;
 use anyhow::Result;
 use tracing::{debug, error, info, warn};
 
-use crate::cloud_files;
 use crate::db::{LocalDb, SyncRootEntry};
 use crate::watcher::FileEvent;
-use super::{SyncEngine, hash_file, should_attempt_server_move, should_mark_disappeared, root_accepts_local_mutations};
+use super::{
+    SyncEngine, ServerRemoves, consume_server_initiated_remove, hash_file, should_attempt_server_move,
+    should_mark_disappeared, root_accepts_local_mutations,
+};
+use super::local_fs::{LocalFs, SystemFs};
+use super::moves;
 use super::ignore::IgnoreMatcher;
 use super::paths::{
     find_root, is_row_file, raw_relative_path, row_key, surviving_spelling,
@@ -51,82 +55,19 @@ impl SyncEngine {
                     return;
                 }
                 if root_from.id == root_to.id {
-                    let base = Path::new(&root_from.local_path);
-                    // A rename that only changed the normalisation: the row
-                    // and the server path stay as they are.
-                    if is_respelling(&self.db, &root_from.id, base, from, to) {
-                        let kind = if to.is_dir() { StageKind::DirCreated } else { StageKind::Upload };
-                        self.stage_one(roots, to, kind);
-                        self.sync_now.notify_one();
-                        return;
-                    }
-                    if let Some((from_rel, to_rel)) =
-                        movable_rows(&self.db, &root_from.id, base, from, to)
-                    {
-                        // Only attempt a server-side move when the source is
-                        // confirmed `synced` server-side. For pending / pending_delete
-                        // / unknown sources the upload either never reached the
-                        // server or is mid-flight — move_file would 404 and the
-                        // fallback delete+upload duplicates the file (phantom
-                        // re-appear after copy+rename).
-                        if !should_attempt_server_move(&self.db, &root_from.id, &from_rel) {
-                            // Source was never confirmed synced, but its upload
-                            // may already be on the wire. Keep the from-row as
-                            // `pending_delete` so a late upload result is not
-                            // persisted and the delete pass removes the orphan
-                            //; the destination is staged as a fresh upload.
-                            warn!(
-                                "rename '{from_rel}' → '{to_rel}': source not synced \
-                                 server-side — skipping server move, staging \
-                                 destination as fresh upload"
-                            );
-                            let _ = self.db.mark_pending_delete(&root_from.id, &from_rel);
-                            // Only the destination is staged, so this goes
-                            // through the same funnel as any other upload
-                            // rather than re-implementing it.
-                            self.stage_one(roots, to, StageKind::Upload);
+                    match off_worker(|| record_rename(&self.db, &SystemFs, root_from, from, to)) {
+                        Ok(RenameStep::Done) => {
                             self.sync_now.notify_one();
                             return;
                         }
-                        let server_id = root_from.server_root_id.clone();
-                        let root_id   = root_from.id.clone();
-                        // Send the last server_version we know so the server can
-                        // detect a move-move race.
-                        let known_version = self.db
-                            .get_file(&root_id, &from_rel)
-                            .ok()
-                            .flatten()
-                            .map(|f| f.server_version)
-                            .unwrap_or(-1);
-                        let is_mount = root_from.is_mount();
-                        let (sid, from, to) = (&server_id, &from_rel, &to_rel);
-                        let moved = self.api
-                            .call(|snap| async move {
-                                snap.move_file(sid, from, to, known_version, is_mount).await
-                            })
-                            .await;
-                        match moved {
-                            Ok(crate::api::MoveOutcome::Moved) => {
-                                let _ = self.db.rename_file(&root_id, &from_rel, &to_rel);
-                                info!("server move: {from_rel} → {to_rel}");
-                                self.sync_now.notify_one();
-                                return;
-                            }
-                            Ok(crate::api::MoveOutcome::Conflict { server_version, current_path, conflict_path }) => {
-                                // Another client moved or edited the file in parallel.
-                                // The server has placed a conflict copy at to_path and
-                                // pushed SSE conflict_added; the next sync cycle will
-                                // pull the canonical state.
-                                warn!("move conflict: '{from_rel}' -> '{to_rel}' \
-                                       (server current='{current_path}' v={server_version}, \
-                                       conflict_copy={conflict_path:?})");
-                                self.sync_now.notify_one();
-                                return;
-                            }
-                            Err(e) => {
-                                warn!("server move failed, falling back to delete+upload: {e}");
-                            }
+                        Ok(RenameStep::StageTarget) => {
+                            let kind = if to.is_dir() { StageKind::DirCreated } else { StageKind::Upload };
+                            self.stage_one(roots, to, kind);
+                            self.sync_now.notify_one();
+                            return;
                         }
+                        Ok(RenameStep::StageBoth) => {}
+                        Err(e) => warn!("rename of '{}' not recorded: {e:#}", from.display()),
                     }
                 }
             }
@@ -164,11 +105,13 @@ impl SyncEngine {
     /// line of code rather than an invariant spread over four match arms.
     fn stage_one(&self, roots: &[SyncRootEntry], path: &Path, kind: StageKind) {
         let Some(root) = find_root(roots, path) else { return };
-        let staged = match kind {
+        let staged = off_worker(|| match kind {
             StageKind::Upload     => stage_upload(&self.db, root, path),
-            StageKind::Delete     => self.stage_delete(root, path),
+            StageKind::Delete     => stage_delete(
+                &self.db, &SystemFs, &self.server_initiated_removes, root, path,
+            ),
             StageKind::DirCreated => stage_dir_created(&self.db, root, path),
-        };
+        });
         match staged {
             Ok(Some(rel)) => self.enter_lane(&root.id, &rel),
             // Staging declined to write a row — an ignored path, a dehydrated
@@ -192,61 +135,148 @@ impl SyncEngine {
             Err(e)    => warn!("priority lane update failed for '{rel}': {e}"),
         }
     }
+}
 
-    /// Stage a local deletion — DB only, no network call. Skipped when the
-    /// entire sync-root directory is gone: that's not a per-file delete but a
-    /// folder removal, handled by the sync cycle's missing-root check.
-    ///
-    /// Returns the staged row's root-relative path, or `None` for each of the
-    /// reasons this declines to stage. The caller needs those apart: only a
-    /// row that was actually written can enter the priority lane, and the
-    /// path it returns is the one this already computed.
-    fn stage_delete(&self, root: &SyncRootEntry, path: &Path) -> Result<Option<String>> {
-        // Read-only mounts never delete server-side; reconcile re-downloads
-        // anything removed locally (ADR-0011).
-        if !root_accepts_local_mutations(root) {
-            return Ok(None);
-        }
-        if !Path::new(&root.local_path).is_dir() {
-            return Ok(None);
-        }
-        let base = Path::new(&root.local_path);
-        let rel = row_key(&self.db, &root.id, base, path)?;
-        // The row's file is still there under another spelling: nothing was
-        // deleted, at most its content changed hands.
-        if let Some(other) = surviving_spelling(&self.db, &root.id, base, &rel, path)? {
-            return if other.is_file() { stage_upload(&self.db, root, &other) } else { Ok(None) };
-        }
-        // Global exclusions: an ignored path is never synced, so there is
-        // no server-side copy to delete — drop the watcher delete event.
-        if IgnoreMatcher::from_patterns(&self.db.get_ignore_patterns().unwrap_or_default())
-            .is_ignored_db_path(&rel, false)
-        {
-            return Ok(None);
-        }
-        // Wenn reconcile die Datei gerade selbst entfernt hat (Server-Delete),
-        // ist dies kein echter lokaler Löschwunsch — Watcher-Event ignorieren.
-        // Noted under the server's spelling, which may be the exact one even
-        // when the row, and with it the exact key, is already gone.
-        let raw = raw_relative_path(base, path)?;
-        if self.consume_server_initiated_remove(&root.id, &rel)
-            || (raw != rel && self.consume_server_initiated_remove(&root.id, &raw))
-        {
-            info!("stage_delete: skip '{rel}' (server-initiated remove)");
-            return Ok(None);
-        }
-        // A row with a known identity might be the near side of a rename
-        // (ADR-0063): don't tell the server anything yet, just mark it gone
-        // from this path. The next sync cycle's join resolves it against a
-        // freshly staged path, or -- surviving a cycle without a partner --
-        // falls back to `pending_delete` itself.
-        if should_mark_disappeared(&self.db, &root.id, &rel) {
-            self.db.mark_disappeared(&root.id, &rel)?;
-        } else {
-            self.db.upsert_file(&root.id, &rel, 0, 0, &[], SyncStatus::PendingDelete, None)?;
-        }
-        Ok(Some(rel))
+/// What is left to do for a rename inside one sync folder.
+pub(super) enum RenameStep {
+    Done,
+    /// Only the destination has to be staged.
+    StageTarget,
+    /// Treat it as a removal and a new file.
+    StageBoth,
+}
+
+/// Let the rows follow a rename the watcher saw as one.
+pub(super) fn record_rename(
+    db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, from: &Path, to: &Path,
+) -> Result<RenameStep> {
+    // What is checked here still holds when the move is recorded.
+    let _gate = db.gate();
+    let base = Path::new(&root.local_path);
+    // A rename that only changed the normalisation: the row and the server
+    // path stay as they are.
+    if is_respelling(db, &root.id, base, from, to) {
+        return Ok(RenameStep::StageTarget);
     }
+    let Some((from_rel, to_rel)) = movable_rows(db, &root.id, base, from, to) else {
+        return Ok(RenameStep::StageBoth);
+    };
+    // A source the server has moves there, unless the destination is a file it
+    // has too (an overwrite). For anything else the upload never reached the
+    // server or is mid-flight — a move would 404 and duplicate the file
+    // (phantom re-appear after copy+rename).
+    let source_known = should_attempt_server_move(db, &root.id, &from_rel)
+        || db.list_rows_under(&root.id, &from_rel).is_ok_and(|r| !r.is_empty());
+    let target_free = matches!(db.get_file(&root.id, &to_rel), Ok(None));
+    // An event handled late may name a path another file has taken since.
+    let other_file = db.get_file(&root.id, &from_rel)?.is_some_and(|row| {
+        !row.is_dir
+            && row.file_identity.as_deref().is_some_and(|own| {
+                fs.can_locate() && fs.identity(to).is_ok_and(|current| current != own)
+            })
+    });
+    if source_known && target_free && !other_file {
+        // Journalled and sent by the next cycle (ADR-0101).
+        if moves::apply_move(db, fs, root, &from_rel, &to_rel)? {
+            return Ok(RenameStep::Done);
+        }
+    } else if !source_known {
+        // Source was never confirmed synced, but its upload may already be on
+        // the wire. Keep the from-row as `pending_delete` so a late upload
+        // result is not persisted and the delete pass removes the orphan; the
+        // destination is staged as a fresh upload.
+        warn!(
+            "rename '{from_rel}' → '{to_rel}': source not synced server-side — \
+             skipping server move, staging destination as fresh upload"
+        );
+        db.mark_pending_delete(&root.id, &from_rel)?;
+        return Ok(RenameStep::StageTarget);
+    }
+    Ok(RenameStep::StageBoth)
+}
+
+/// Staging reads the filesystem and may hash; let the runtime move other work
+/// off this worker meanwhile.
+fn off_worker<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    if Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
+    }
+}
+
+/// Stage a local deletion — DB only, no network call. Skipped when the
+/// entire sync-root directory is gone: that's not a per-file delete but a
+/// folder removal, handled by the sync cycle's missing-root check.
+///
+/// Returns the staged row's root-relative path, or `None` for each of the
+/// reasons this declines to stage. The caller needs those apart: only a
+/// row that was actually written can enter the priority lane, and the
+/// path it returns is the one this already computed.
+///
+/// A vanished path is not yet a deletion: the row is marked gone from it and
+/// keeps everything the next cycle needs to tell a move apart (ADR-0101).
+pub(super) fn stage_delete(
+    db: &LocalDb, fs: &dyn LocalFs, removes: &ServerRemoves, root: &SyncRootEntry, path: &Path,
+) -> Result<Option<String>> {
+    // Read-only mounts never delete server-side; reconcile re-downloads
+    // anything removed locally (ADR-0011).
+    if !root_accepts_local_mutations(root) {
+        return Ok(None);
+    }
+    if !Path::new(&root.local_path).is_dir() {
+        return Ok(None);
+    }
+    let base = Path::new(&root.local_path);
+    let rel = row_key(db, &root.id, base, path)?;
+    // The row's file is still there under another spelling: nothing was
+    // deleted, at most its content changed hands.
+    if let Some(other) = surviving_spelling(db, &root.id, base, &rel, path)? {
+        return if other.is_file() { stage_upload_with(db, fs, root, &other) } else { Ok(None) };
+    }
+    // Global exclusions: an ignored path is never synced, so there is
+    // no server-side copy to delete — drop the watcher delete event.
+    if IgnoreMatcher::from_patterns(&db.get_ignore_patterns().unwrap_or_default())
+        .is_ignored_db_path(&rel, false)
+    {
+        return Ok(None);
+    }
+    // Wenn reconcile die Datei gerade selbst entfernt hat (Server-Delete),
+    // ist dies kein echter lokaler Löschwunsch — Watcher-Event ignorieren.
+    // Noted under the server's spelling, which may be the exact one even
+    // when the row, and with it the exact key, is already gone.
+    let raw = raw_relative_path(base, path)?;
+    if consume_server_initiated_remove(removes, &root.id, &rel)
+        || (raw != rel && consume_server_initiated_remove(removes, &root.id, &raw))
+    {
+        info!("stage_delete: skip '{rel}' (server-initiated remove)");
+        return Ok(None);
+    }
+    let row = db.get_file(&root.id, &rel)?;
+    if row.is_none() {
+        // A folder without a row of its own gets one, so that it is judged
+        // (and counted by the bulk-delete guard) as the folder it is.
+        if !db.list_rows_under(&root.id, &rel)?.is_empty() {
+            db.upsert_dir(&root.id, &rel, SyncStatus::Disappeared)?;
+            return Ok(Some(rel));
+        }
+        // Without a row there is nothing this client could be deleting; the
+        // path may have been vacated by a move recorded before this event.
+        if fs.can_locate() {
+            return Ok(None);
+        }
+    }
+    // A row with a known identity might be the near side of a rename
+    // (ADR-0063): don't tell the server anything yet, just mark it gone
+    // from this path. The next sync cycle resolves it -- or, surviving a
+    // cycle without a partner, falls back to `pending_delete` itself.
+    if row.is_some() && (fs.can_locate() || should_mark_disappeared(db, &root.id, &rel)) {
+        db.mark_disappeared(&root.id, &rel)?;
+    } else {
+        db.upsert_file(&root.id, &rel, 0, 0, &[], SyncStatus::PendingDelete, None)?;
+    }
+    Ok(Some(rel))
 }
 
 /// Whether `from` and `to` are two spellings of one row's name.
@@ -294,6 +324,14 @@ fn vanished_before_staging(e: &anyhow::Error) -> bool {
 /// this way its filter order — which decides what gets read off disk — is
 /// unit-testable without constructing an `AppHandle` and an API client.
 pub(super) fn stage_upload(db: &LocalDb, root: &SyncRootEntry, path: &Path) -> Result<Option<String>> {
+    stage_upload_with(db, &SystemFs, root, path)
+}
+
+/// [`stage_upload`] against the given filesystem. A path without a row is
+/// first checked for being the far side of a move (ADR-0101).
+pub(super) fn stage_upload_with(
+    db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, path: &Path,
+) -> Result<Option<String>> {
     // Read-only mounts produce no pending uploads — a local edit on a
     // can_write=false mount is discarded by the next reconcile (ADR-0011).
     if !root_accepts_local_mutations(root) {
@@ -305,13 +343,6 @@ pub(super) fn stage_upload(db: &LocalDb, root: &SyncRootEntry, path: &Path) -> R
     if path.to_string_lossy().contains(".conflict.") {
         return Ok(None);
     }
-    // A dehydrated placeholder holds no local bytes, so there is nothing
-    // to stage — and reading it to find that out would recall the whole
-    // file over the network. Same guard, same position in the filter
-    // order, as the walk's `reconcile_one_file_entry` (walk.rs).
-    if cloud_files::is_dehydrated(path) {
-        return Ok(None);
-    }
     let base = Path::new(&root.local_path);
     let rel  = row_key(db, &root.id, base, path)?;
     // Global exclusions: never stage a matching file for upload.
@@ -321,7 +352,26 @@ pub(super) fn stage_upload(db: &LocalDb, root: &SyncRootEntry, path: &Path) -> R
         return Ok(None);
     }
     let meta = path.metadata()?;
+    // A folder reported as a rename's new name.
+    if meta.is_dir() {
+        return stage_dir_created_with(db, fs, root, path);
+    }
     if !is_row_file(base, path, &rel) {
+        return Ok(None);
+    }
+    let seen = moves::look(fs, path);
+    if !moves::settle_occupant(db, fs, root, path, &rel)? {
+        return Ok(None);
+    }
+    if moves::adopt(db, fs, root, path, &rel)? {
+        return Ok(Some(rel));
+    }
+    // A dehydrated placeholder holds no local bytes, so there is nothing
+    // to stage — and reading it to find that out would recall the whole
+    // file over the network. Same guard as the walk's
+    // `reconcile_one_file_entry` (walk.rs).
+    if fs.is_dehydrated(path) {
+        moves::claim(db, fs, root, path, &rel)?;
         return Ok(None);
     }
     let size = meta.len() as i64;
@@ -338,7 +388,19 @@ pub(super) fn stage_upload(db: &LocalDb, root: &SyncRootEntry, path: &Path) -> R
     // every watcher event paid a full read of the file even when the
     // answer was "nothing to do".
     if let Ok(Some(known)) = db.get_file(&root.id, &rel) {
-        if known.sync_status == SyncStatus::Synced && known.size == size && known.mtime == mtime {
+        if known.sync_status == SyncStatus::Synced && known.size == size && known.mtime == mtime
+            && !moves::is_other_file(fs, &known, path)
+        {
+            // Written to with size and time kept? Windows takes the mark away
+            // then.
+            if fs.lost_in_sync(path) {
+                if let Err(e) = moves::mark_synced(db, fs, &root.id, path, &rel) {
+                    tracing::debug!("cannot check '{rel}': {e:#}");
+                }
+                if db.get_file(&root.id, &rel)?.is_some_and(|r| r.sync_status == SyncStatus::Pending) {
+                    return Ok(Some(rel));
+                }
+            }
             return Ok(None);
         }
         // Already staged and the file has moved on since — it is still being
@@ -378,11 +440,22 @@ pub(super) fn stage_upload(db: &LocalDb, root: &SyncRootEntry, path: &Path) -> R
 
     let hash = hash_file(path)?;
 
+    let _gate = db.gate();
+    // Another file by now than the one judged and read: its own event follows.
+    if moves::look(fs, path) != seen {
+        return Ok(None);
+    }
     // Re-read rather than reuse the row above: hashing a large file takes
     // long enough for a download to have landed meanwhile, and that write
     // is exactly what this check is meant to notice.
     if let Ok(Some(known)) = db.get_file(&root.id, &rel) {
         if known.server_hash.as_deref() == Some(hash.as_slice()) {
+            // The same bytes in a new file: the row is that one now.
+            if let Some(identity) = seen.as_ref().and_then(|s| s.identity()) {
+                if known.file_identity.as_deref().is_some_and(|own| own != identity) {
+                    moves::take_identity(db, fs, &root.id, &rel, path, identity)?;
+                }
+            }
             return Ok(None);
         }
     }
@@ -391,8 +464,9 @@ pub(super) fn stage_upload(db: &LocalDb, root: &SyncRootEntry, path: &Path) -> R
     // Lazily fill the identity that later lets a disappeared row be
     // recognised as this file's move source (ADR-0063). Best-effort: a
     // filesystem that gives none just leaves today's behaviour in place.
-    if let Ok(identity) = crate::identity::read(path) {
-        let _ = db.set_file_identity(&root.id, &rel, &identity);
+    // The identity of the file judged and hashed, not one read afresh.
+    if let Some(identity) = seen.as_ref().and_then(|s| s.identity()) {
+        let _ = moves::take_identity(db, fs, &root.id, &rel, path, identity);
     }
     Ok(Some(rel))
 }
@@ -409,6 +483,12 @@ pub(super) fn stage_upload(db: &LocalDb, root: &SyncRootEntry, path: &Path) -> R
 /// `SyncEngine` (AppHandle, API client, …), which nothing in this crate's
 /// test suite does today.
 pub(super) fn stage_dir_created(db: &LocalDb, root: &SyncRootEntry, path: &Path) -> Result<Option<String>> {
+    stage_dir_created_with(db, &SystemFs, root, path)
+}
+
+pub(super) fn stage_dir_created_with(
+    db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, path: &Path,
+) -> Result<Option<String>> {
     if !root_accepts_local_mutations(root) {
         return Ok(None);
     }
@@ -420,10 +500,22 @@ pub(super) fn stage_dir_created(db: &LocalDb, root: &SyncRootEntry, path: &Path)
     {
         return Ok(None);
     }
+    // A renamed folder, empty or not.
+    if moves::adopt(db, fs, root, path, &rel)? {
+        return Ok(Some(rel));
+    }
     let is_empty = std::fs::read_dir(path)
         .map(|mut entries| entries.next().is_none())
         .unwrap_or(false);
-    if !is_empty || !is_row_file(base, path, &rel) {
+    if !is_row_file(base, path, &rel) {
+        return Ok(None);
+    }
+    if !is_empty {
+        // Without a row of its own this may be a folder that arrived whole,
+        // renamed or moved in: nothing else would report what it holds.
+        if db.get_file(&root.id, &rel)?.is_none() {
+            stage_contents(db, fs, root, path);
+        }
         return Ok(None);
     }
     // A directory the pull side just created is already known — staging it
@@ -442,9 +534,32 @@ pub(super) fn stage_dir_created(db: &LocalDb, root: &SyncRootEntry, path: &Path)
     // Lazily fill the identity that later lets a disappeared directory row
     // be recognised as this folder's move source (ADR-0063).
     if let Ok(identity) = crate::identity::read(path) {
-        let _ = db.set_file_identity(&root.id, &rel, &identity);
+        let _ = moves::take_identity(db, fs, &root.id, &rel, path, &identity);
     }
     Ok(Some(rel))
+}
+
+/// Stage everything in `dir` as if each entry had been reported.
+fn stage_contents(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let Ok(kind) = entry.file_type() else { continue };
+        let path = entry.path();
+        let staged = if kind.is_dir() {
+            stage_dir_created_with(db, fs, root, &path)
+        } else if kind.is_file() {
+            stage_upload_with(db, fs, root, &path)
+        } else {
+            continue;
+        };
+        match staged {
+            Ok(_) => {}
+            Err(e) if vanished_before_staging(&e) => {}
+            Err(e) => warn!("cannot stage '{}': {e:#}", path.display()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -761,7 +876,6 @@ mod tests {
 
         let staged = db.get_file(&root.id, "/big.bin").unwrap().expect("db row");
         assert_eq!(staged.sync_status, SyncStatus::Pending);
-        let staged_hash = staged.content_hash.clone();
 
         std::fs::write(&file, b"partial-plus-a-lot-more").unwrap();
         stage_upload(&db, &root, &file).expect("stage_upload ok");
@@ -769,8 +883,8 @@ mod tests {
         let grown = db.get_file(&root.id, "/big.bin").unwrap().expect("db row");
         assert_eq!(grown.sync_status, SyncStatus::Pending);
         assert_eq!(grown.size, 23, "size must track the file so the settle check can compare");
-        assert_eq!(grown.content_hash, staged_hash,
-            "the hash is deliberately left stale — the upload path re-hashes");
+        assert!(grown.content_hash.is_empty(),
+            "not re-hashed, and the outdated hash is gone — the upload path re-hashes");
     }
 
     /// The plain case must keep its fast path: a first sighting stages a real

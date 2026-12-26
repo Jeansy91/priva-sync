@@ -237,7 +237,7 @@ func run() error {
 
 	// Outbox + SyncCoordinator
 	outboxRepo := outbox.NewRepository(pool)
-	outboxHandlers := syncpkg.BuildHandlers(stor, sseHub, mailer, users, outboxRepo, cfg.Server.BaseURL)
+	outboxHandlers := syncpkg.BuildHandlers(stor, sseHub, mailer, users, files, outboxRepo, cfg.Server.BaseURL)
 	// Fail the boot if any enqueued kind lacks a handler, rather than letting
 	// such rows back off forever at retry time.
 	if err := outboxHandlers.Require(outbox.AllKinds...); err != nil {
@@ -245,6 +245,7 @@ func run() error {
 	}
 	outboxWorker := outbox.NewWorker(outboxRepo, outboxHandlers)
 	outboxWorker.Effect = syncpkg.OutboxEffect
+	outboxWorker.Holds = syncpkg.OutboxHolds(stor)
 	outboxCtx, outboxCancel := context.WithCancel(context.Background())
 	outboxStopped := make(chan struct{})
 	go func() {

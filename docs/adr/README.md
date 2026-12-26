@@ -130,3 +130,5 @@ Positive + negative Folgen, Aufwand, was später anders gemacht werden müsste.
 - [ADR-0098 — Outbox in Stapeln abarbeiten](0098-outbox-in-stapeln-abarbeiten.md)
 - [ADR-0099 — Lokale Dateien in jeder Unicode-Schreibweise finden](0099-lokale-pfade-in-jeder-unicode-schreibweise.md)
 - [ADR-0100 — Icons aus SVG-Vorlagen, Tray-Icons in nativen Größen](0100-icons-aus-svg-vorlagen.md)
+- [ADR-0101 — Die Zeile folgt der Datei, der Server-Move bleibt als Auftrag offen](0101-verschieben-von-online-dateien-und-offene-move-auftraege.md)
+- [ADR-0102 — Ordner zusammenführen und Reihenfolge je Pfad in der Outbox](0102-ordner-zusammenfuehren-und-reihenfolge-je-pfad.md)

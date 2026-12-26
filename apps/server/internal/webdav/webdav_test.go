@@ -155,7 +155,7 @@ func newRig(t *testing.T) *rig {
 	q.Register(b)
 	hub := sse.NewHub()
 	outRep := outbox.NewRepository(p)
-	handlers := syncpkg.BuildHandlers(stor, hub, nil, users, outRep, "http://test")
+	handlers := syncpkg.BuildHandlers(stor, hub, nil, users, files, outRep, "http://test")
 	worker := outbox.NewWorker(outRep, handlers)
 	worker.PollInterval = time.Hour
 	coord := syncpkg.NewCoordinator(p, files, syncRoots, conflicts, trash, outRep, worker, q, b, stor)
@@ -240,7 +240,7 @@ func (r *rig) putFile(t *testing.T, u *model.User, root *model.SyncRoot, p strin
 func (r *rig) drainOutbox(t *testing.T) {
 	t.Helper()
 	ctx := context.Background()
-	handlers := syncpkg.BuildHandlers(r.stor, r.hub, nil, r.users, outbox.NewRepository(pool), "http://test")
+	handlers := syncpkg.BuildHandlers(r.stor, r.hub, nil, r.users, r.files, outbox.NewRepository(pool), "http://test")
 	for i := 0; i < 50; i++ {
 		e, err := r.outRep.ClaimNext(ctx)
 		if errors.Is(err, outbox.ErrNotFound) {

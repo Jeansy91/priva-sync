@@ -13,7 +13,7 @@ import (
 // because BuildHandlers only builds closures — it does not touch them until a
 // row is drained.
 func TestBuildHandlers_CoversAllKinds(t *testing.T) {
-	reg := syncpkg.BuildHandlers(nil, nil, nil, nil, nil, "")
+	reg := syncpkg.BuildHandlers(nil, nil, nil, nil, nil, nil, "")
 	if err := reg.Require(outbox.AllKinds...); err != nil {
 		t.Fatalf("BuildHandlers registry incomplete: %v", err)
 	}

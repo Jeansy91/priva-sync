@@ -22,8 +22,10 @@ func (r *FileRepository) FindByPath(ctx context.Context, syncRootID uuid.UUID, p
 	return &f, err
 }
 
-// FindByPaths looks up a batch of paths in one round trip and returns
-// whatever rows exist -- live or soft-deleted alike. Unlike FindByPath it
+// FindByPaths looks up a batch of paths in one round trip and returns one
+// row per path that has any, live or soft-deleted. A path can carry several:
+// the live one beside tombstones of files moved or replaced there before
+// (migration 020). The live row wins, else the newest tombstone. Unlike FindByPath it
 // does not filter is_deleted=FALSE and does not report ErrNotFound: a
 // missing path is simply absent from the result, so the caller can tell
 // "never existed" (absent) apart from "existed and was deleted"
@@ -35,8 +37,9 @@ func (r *FileRepository) FindByPaths(ctx context.Context, syncRootID uuid.UUID, 
 		return nil, nil
 	}
 	rows, err := r.db.Query(ctx, `
-		SELECT `+fileColumns+`
+		SELECT DISTINCT ON (path) `+fileColumns+`
 		FROM files WHERE sync_root_id = $1 AND path = ANY($2)
+		ORDER BY path, is_deleted, seq DESC
 	`, syncRootID, paths)
 	if err != nil {
 		return nil, err

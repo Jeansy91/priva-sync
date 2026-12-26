@@ -140,7 +140,7 @@ func newRigOn(t *testing.T, p *pgxpool.Pool) *rig {
 	q.Register(b)
 	hub := sse.NewHub()
 	outRep := outbox.NewRepository(p)
-	handlers := syncpkg.BuildHandlers(stor, hub, nil, users, outRep, "http://test")
+	handlers := syncpkg.BuildHandlers(stor, hub, nil, users, files, outRep, "http://test")
 	worker := outbox.NewWorker(outRep, handlers)
 	worker.PollInterval = time.Hour // test drains by hand
 	coord := syncpkg.NewCoordinator(p, files, syncRoots, conflicts, trash, outRep, worker, q, b, stor)
@@ -199,7 +199,7 @@ func (r *rig) drainOutbox(t *testing.T) {
 		}
 		// Re-use the worker's handler registry through a single execute step
 		// by faking it: build handlers once and dispatch.
-		handlers := syncpkg.BuildHandlers(r.stor, r.hub, nil, r.users, outbox.NewRepository(pool), "http://test")
+		handlers := syncpkg.BuildHandlers(r.stor, r.hub, nil, r.users, r.files, outbox.NewRepository(pool), "http://test")
 		h, ok := handlers[e.Kind]
 		if !ok {
 			t.Fatalf("no handler for kind %q", e.Kind)
@@ -796,6 +796,9 @@ func TestCoordinator_MoveFile_Directory_DestinationOccupied_409(t *testing.T) {
 	if _, err := r.files.CreateDirectory(ctx, u.ID, root.ID, "/dst", time.Now()); err != nil {
 		t.Fatalf("seed /dst: %v", err)
 	}
+	if _, err := r.files.CreateDirectory(ctx, u.ID, root.ID, "/dst/sub", time.Now()); err != nil {
+		t.Fatalf("seed /dst/sub: %v", err)
+	}
 
 	res, err := r.coord.MoveFile(ctx, syncpkg.MoveCmd{
 		UserID: u.ID, SyncRootID: root.ID, From: "/src", To: "/dst",
@@ -805,6 +808,32 @@ func TestCoordinator_MoveFile_Directory_DestinationOccupied_409(t *testing.T) {
 	}
 	if res.Conflict != syncpkg.ConflictVersionMismatch {
 		t.Fatalf("expected ConflictVersionMismatch on occupied dest, got %v", res.Conflict)
+	}
+	if res.File == nil || res.File.Path != "/src" {
+		t.Fatalf("conflict must report the source, got %+v", res.File)
+	}
+}
+
+func TestCoordinator_MoveFile_Directory_EmptyDestinationIsAbsorbed(t *testing.T) {
+	r := newRig(t)
+	u := r.makeUser(t)
+	root := r.makeRoot(t, u.ID)
+	ctx := context.Background()
+
+	for _, p := range []string{"/src", "/dst"} {
+		if _, err := r.files.CreateDirectory(ctx, u.ID, root.ID, p, time.Now()); err != nil {
+			t.Fatalf("seed %s: %v", p, err)
+		}
+	}
+
+	res, err := r.coord.MoveFile(ctx, syncpkg.MoveCmd{
+		UserID: u.ID, SyncRootID: root.ID, From: "/src", To: "/dst",
+	})
+	if err != nil || res.Conflict != syncpkg.ConflictNone {
+		t.Fatalf("MoveFile (dir): conflict=%v err=%v", res.Conflict, err)
+	}
+	if res.File == nil || res.File.Path != "/dst" || !res.File.IsDir {
+		t.Fatalf("moved folder = %+v, want the directory at /dst", res.File)
 	}
 }
 
@@ -1720,7 +1749,7 @@ func TestCoordinator_EmptyTrash_PartialFailure(t *testing.T) {
 			}
 			continue
 		}
-		handlers := syncpkg.BuildHandlers(r.stor, r.hub, nil, r.users, outbox.NewRepository(pool), "http://test")
+		handlers := syncpkg.BuildHandlers(r.stor, r.hub, nil, r.users, r.files, outbox.NewRepository(pool), "http://test")
 		h, ok := handlers[e.Kind]
 		if !ok {
 			t.Fatalf("no handler for %q", e.Kind)

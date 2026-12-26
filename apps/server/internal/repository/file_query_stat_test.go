@@ -94,3 +94,56 @@ func TestFindByPaths_ScopedToSyncRoot(t *testing.T) {
 		t.Fatalf("FindByPaths(rootA) = %+v, want exactly one row scoped to rootA", got)
 	}
 }
+
+// A path can hold a live row beside tombstones; the answer must be the live
+// one, and without one the newest tombstone, whatever order they were written.
+func TestFindByPaths_OneRowPerPath(t *testing.T) {
+	pool := getPool(t)
+	ctx := context.Background()
+	u := createTestUser(t)
+	root := createTestSyncRoot(t, u.ID)
+	files := repository.NewFileRepository(pool)
+
+	// Rows as written in this order; true is a tombstone.
+	cases := map[string][]bool{
+		"/dead-live":      {true, false},
+		"/live-dead":      {false, true},
+		"/dead-dead-live": {true, true, false},
+		"/live-dead-dead": {false, true, true},
+		"/dead-live-dead": {true, false, true},
+		"/dead-dead":      {true, true},
+	}
+	want := map[string]int64{} // path -> size of the row that must win
+	paths := make([]string, 0, len(cases))
+	for path, rows := range cases {
+		paths = append(paths, path)
+		live := false
+		for i, deleted := range rows {
+			if _, err := pool.Exec(ctx,
+				`INSERT INTO files (user_id, sync_root_id, path, size, mtime, content_hash, is_deleted)
+				 VALUES ($1, $2, $3, $4, NOW(), '\x00', $5)`,
+				u.ID, root.ID, path, i+1, deleted); err != nil {
+				t.Fatalf("insert %s: %v", path, err)
+			}
+			if !deleted {
+				live = true
+				want[path] = int64(i + 1)
+			} else if !live {
+				want[path] = int64(i + 1)
+			}
+		}
+	}
+
+	got, err := files.FindByPaths(ctx, root.ID, paths)
+	if err != nil {
+		t.Fatalf("FindByPaths: %v", err)
+	}
+	if len(got) != len(cases) {
+		t.Fatalf("got %d rows, want one per path (%d)", len(got), len(cases))
+	}
+	for _, f := range got {
+		if f.Size != want[f.Path] {
+			t.Errorf("%s: got row %d (deleted=%v), want row %d", f.Path, f.Size, f.IsDeleted, want[f.Path])
+		}
+	}
+}
