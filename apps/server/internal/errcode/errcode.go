@@ -13,6 +13,9 @@ const (
 	ChunksMissing       = "CHUNKS_MISSING"
 	AssembledSizeWrong  = "ASSEMBLED_SIZE_MISMATCH"
 	QuotaExceeded       = "QUOTA_EXCEEDED"
+	ParentNotDirectory  = "PARENT_NOT_DIRECTORY"
+	PathIsDirectory     = "PATH_IS_DIRECTORY"
+	InvalidPath         = "INVALID_PATH"
 	// AssemblyAbandoned is the verdict on a session that ran out of attempts
 	// without ever reaching one of the others — repeated I/O trouble, or a
 	// worker killed mid-assembly often enough.

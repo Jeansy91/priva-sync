@@ -95,6 +95,9 @@ func (h *FileHandler) CreateDirectory(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, ErrDestinationOccupied, "path occupied by a file")
 			return
 		}
+		if writeDomainError(w, err) {
+			return
+		}
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
@@ -295,6 +298,9 @@ func (h *FileHandler) MoveFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, ErrSourceNotInDB, "source file not found in database")
 		return
 	}
+	if writeDomainError(w, err) {
+		return
+	}
 	if err != nil {
 		slog.Error("move: coordinator failed", "from", fromPath, "to", toPath, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
@@ -333,6 +339,9 @@ func (h *FileHandler) copyFile(w http.ResponseWriter, r *http.Request, mc Mutati
 	}
 	if errors.Is(err, quota.ErrExceeded) {
 		writeError(w, http.StatusInsufficientStorage, ErrQuotaExceeded, "storage quota exceeded")
+		return
+	}
+	if writeDomainError(w, err) {
 		return
 	}
 	if err != nil {

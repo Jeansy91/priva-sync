@@ -379,6 +379,9 @@ func (h *DeltaHandler) DeltaApply(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInsufficientStorage, ErrQuotaExceeded, "storage quota exceeded")
 			return
 		}
+		if writeDomainError(w, err) {
+			return
+		}
 		slog.Error("delta apply: coordinator failed", "path", cleanPath, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return

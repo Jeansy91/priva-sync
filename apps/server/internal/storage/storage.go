@@ -763,6 +763,38 @@ func (s *Service) rootDir(userID uuid.UUID, rootID string) string {
 	return filepath.Join(s.dataPath, userID.String(), rootID)
 }
 
+// FileAbove returns the path of a file (anything but a directory) that stands
+// where a parent directory of filePath would have to be.
+func (s *Service) FileAbove(userID uuid.UUID, rootID, filePath string) (string, bool) {
+	for i := 1; i < len(filePath); i++ {
+		if filePath[i] != '/' {
+			continue
+		}
+		abs, err := s.safePath(userID, rootID, filePath[:i])
+		if err != nil {
+			return "", false
+		}
+		info, err := os.Lstat(abs)
+		if err != nil {
+			return "", false
+		}
+		if !info.IsDir() {
+			return filePath[:i], true
+		}
+	}
+	return "", false
+}
+
+// IsDir reports whether a directory sits at dirPath.
+func (s *Service) IsDir(userID uuid.UUID, rootID, dirPath string) bool {
+	abs, err := s.safePath(userID, rootID, dirPath)
+	if err != nil {
+		return false
+	}
+	info, err := os.Lstat(abs)
+	return err == nil && info.IsDir()
+}
+
 // relPath validates the caller-supplied identifiers and returns the path of a
 // file relative to the data root: {userID}/{rootID}/{filePath}. rootID must be
 // a single path segment and filePath must stay inside the sync root; leading
@@ -776,7 +808,7 @@ func relPath(userID uuid.UUID, rootID, filePath string) (string, error) {
 		p = "."
 	}
 	if !filepath.IsLocal(p) {
-		return "", fmt.Errorf("invalid path: outside sync root")
+		return "", fmt.Errorf("%w: outside sync root", ErrInvalidUserPath)
 	}
 	return filepath.Join(userID.String(), rootID, p), nil
 }

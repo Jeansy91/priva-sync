@@ -181,6 +181,9 @@ func (h *FileHandler) ResolveConflict(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, ErrConflictNotFound, "conflict not found")
 		return
 	}
+	if writeDomainError(w, err) {
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return

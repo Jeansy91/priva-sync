@@ -256,6 +256,17 @@ func baseName(p string) string {
 	return p
 }
 
+// insertLegacyRow writes a file row the way versions before the parent check
+// could: without looking at what stands above it.
+func insertLegacyRow(t *testing.T, userID, rootID uuid.UUID, path string) {
+	t.Helper()
+	if _, err := getPool(t).Exec(context.Background(), `
+		INSERT INTO files (user_id, sync_root_id, path, size, mtime, is_dir, is_deleted)
+		VALUES ($1, $2, $3, 1, NOW(), FALSE, FALSE)`, userID, rootID, path); err != nil {
+		t.Fatalf("insert legacy row: %v", err)
+	}
+}
+
 // A file already sitting where a directory would have to go is a state that
 // predates ADR-0041 and cannot be created through it. Materialisation must
 // leave it alone rather than overwrite a file with a directory.
@@ -270,9 +281,7 @@ func TestDirectoryRows_DoesNotOverwriteAFileStandingInTheWay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("upsert blocker: %v", err)
 	}
-	if _, err := files.Upsert(ctx, fileAt(u.ID, root.ID, "/thing/inside.txt")); err != nil {
-		t.Fatalf("upsert under blocker: %v", err)
-	}
+	insertLegacyRow(t, u.ID, root.ID, "/thing/inside.txt")
 
 	still, err := files.FindByPath(ctx, root.ID, "/thing")
 	if err != nil {

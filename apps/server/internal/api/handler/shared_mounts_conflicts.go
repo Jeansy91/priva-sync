@@ -159,6 +159,9 @@ func (h *ShareHandler) ResolveMountConflict(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusNotFound, ErrConflictNotFound, "conflict not found")
 		return
 	}
+	if writeDomainError(w, err) {
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return

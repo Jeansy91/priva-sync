@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -67,6 +68,13 @@ func dirAncestors(path string) []string {
 	return out
 }
 
+var (
+	// ErrParentNotDirectory: something above the path is a file.
+	ErrParentNotDirectory = errors.New("a parent of the path is not a directory")
+	// ErrPathIsDirectory: a file write or file delete was aimed at a folder.
+	ErrPathIsDirectory = errors.New("path is a directory")
+)
+
 // ensureAncestors materialises the directory rows above path (ADR-0041).
 // Every write path that can introduce a new path calls it first, so a
 // directory is never merely implied by the paths below it.
@@ -83,15 +91,28 @@ func dirAncestors(path string) []string {
 //
 // It is also the last line of defence for user-chosen paths: every creating
 // write passes through here, so over-long or over-deep paths (which would blow
-// up the ancestor list) and reserved storage names are refused before any row
-// is written. Errors are storage.ErrInvalidUserPath / storage.ErrReservedPath.
-func ensureAncestors(ctx context.Context, q execer, syncRootID uuid.UUID, path string) error {
+// up the ancestor list), reserved storage names and paths below a file are
+// refused before any row is written. Errors are storage.ErrInvalidUserPath,
+// storage.ErrReservedPath and ErrParentNotDirectory.
+func ensureAncestors(ctx context.Context, q querier, syncRootID uuid.UUID, path string) error {
 	if err := storage.ValidateUserPath(path); err != nil {
 		return err
 	}
 	dirs := dirAncestors(path)
 	if len(dirs) == 0 {
 		return nil
+	}
+	var belowFile bool
+	if err := q.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM files
+		              WHERE sync_root_id = $1 AND path = ANY($2::text[])
+		                AND is_deleted = FALSE AND is_dir = FALSE)`,
+		syncRootID, dirs,
+	).Scan(&belowFile); err != nil {
+		return fmt.Errorf("checking the parents: %w", err)
+	}
+	if belowFile {
+		return ErrParentNotDirectory
 	}
 	_, err := q.Exec(ctx, `
 		INSERT INTO files (user_id, sync_root_id, path, size, mtime, is_dir, is_deleted)

@@ -300,7 +300,7 @@ func (r *TrashRepository) RestoreFromTrashTx(ctx context.Context, tx pgx.Tx, fil
 // The directory therefore carries the larger seq. A client that meets the
 // file first creates the folder on the way to writing it, so the order costs
 // nothing.
-func restoreAncestors(ctx context.Context, q execer, f *model.File) error {
+func restoreAncestors(ctx context.Context, q querier, f *model.File) error {
 	if err := ensureAncestors(ctx, q, f.SyncRootID, f.Path); err != nil {
 		return fmt.Errorf("materialising directories above %s: %w", f.Path, err)
 	}

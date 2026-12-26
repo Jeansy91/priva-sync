@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"path"
 
 	"privasync/server/internal/model"
 	"privasync/server/internal/repository"
@@ -17,6 +18,15 @@ import (
 func (h *ShareHandler) UploadMountFile(w http.ResponseWriter, r *http.Request) {
 	mc, basePath, ok := h.resolveMountMutation(w, r)
 	if !ok {
+		return
+	}
+	cleanPath, ok := resolveMutationPath(w, r, basePath)
+	if !ok {
+		return
+	}
+	// Only a file share may be written at its root: that is the shared file.
+	if cleanPath == path.Clean("/"+basePath) && !isFileShare(r.Context(), h.files, &model.Share{SyncRootID: &mc.RootID, Path: basePath}) {
+		writeError(w, http.StatusForbidden, ErrMountRootLocked, "share root cannot be modified")
 		return
 	}
 	uploadResolved(w, r, h.mutationDeps(), mc, basePath)
@@ -65,6 +75,9 @@ func (h *ShareHandler) MoveMountFile(w http.ResponseWriter, r *http.Request) {
 	})
 	if errors.Is(err, repository.ErrNotFound) {
 		writeError(w, http.StatusNotFound, ErrSourceNotInDB, "source file not found in database")
+		return
+	}
+	if writeDomainError(w, err) {
 		return
 	}
 	if err != nil {

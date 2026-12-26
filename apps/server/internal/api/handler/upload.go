@@ -519,6 +519,9 @@ var storedResultStatus = map[string]int{
 	ErrAssembledSizeWrong:     http.StatusUnprocessableEntity,
 	ErrChunkMissing:           http.StatusConflict,
 	ErrQuotaExceeded:          http.StatusInsufficientStorage,
+	ErrParentNotDirectory:     http.StatusUnprocessableEntity,
+	ErrPathIsDirectory:        http.StatusUnprocessableEntity,
+	ErrInvalidPath:            http.StatusBadRequest,
 	errcode.AssemblyAbandoned: http.StatusInternalServerError,
 }
 

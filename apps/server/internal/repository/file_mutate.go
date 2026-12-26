@@ -60,9 +60,14 @@ func upsertFile(ctx context.Context, q querier, f *model.File) (*model.File, err
 			updated_at            = NOW(),
 			last_modifier_user_id = EXCLUDED.last_modifier_user_id,
 			block_hashes          = EXCLUDED.block_hashes
+		WHERE files.is_dir = FALSE OR EXCLUDED.is_dir
 		RETURNING `+fileColumns,
 		f.UserID, f.SyncRootID, f.Path, f.Size, f.MTime, f.ContentHash, f.IsDeleted, f.IsDir, f.LastModifierUserID, f.BlockHashes,
 	), &out)
+	// The conflicting row is a folder: a file never takes its place.
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrPathIsDirectory
+	}
 	if err != nil {
 		return nil, fmt.Errorf("upserting file: %w", err)
 	}

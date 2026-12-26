@@ -56,6 +56,9 @@ func (h *ShareHandler) CreateMountDirectory(w http.ResponseWriter, r *http.Reque
 			writeError(w, http.StatusConflict, ErrDestinationOccupied, "path occupied by a file")
 			return
 		}
+		if writeDomainError(w, err) {
+			return
+		}
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}

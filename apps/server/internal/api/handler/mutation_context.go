@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"privasync/server/internal/quota"
+	"privasync/server/internal/repository"
 	"privasync/server/internal/storage"
 	syncpkg "privasync/server/internal/sync"
 )
@@ -208,6 +209,11 @@ func uploadResolved(w http.ResponseWriter, r *http.Request, d mutationDeps, mc M
 	stagingPath := storage.StagingPath(cleanPath)
 	written, contentHash, err := d.storage.WriteFile(mc.Owner, rootStr, stagingPath, r.Body)
 	if err != nil {
+		// Staging next to the target fails as such when a file stands above it.
+		if _, ok := d.storage.FileAbove(mc.Owner, rootStr, cleanPath); ok {
+			writeDomainError(w, repository.ErrParentNotDirectory)
+			return
+		}
 		slog.Error("upload: staging write failed", "path", cleanPath, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrUploadFailed, "upload failed")
 		return
@@ -235,6 +241,9 @@ func uploadResolved(w http.ResponseWriter, r *http.Request, d mutationDeps, mc M
 		_ = d.storage.DeleteFile(mc.Owner, rootStr, stagingPath)
 		if errors.Is(err, quota.ErrExceeded) {
 			writeError(w, http.StatusInsufficientStorage, ErrQuotaExceeded, "storage quota exceeded")
+			return
+		}
+		if writeDomainError(w, err) {
 			return
 		}
 		slog.Error("upload: coordinator failed", "path", cleanPath, "error", err)

@@ -64,9 +64,7 @@ func TestMaterialiseMissingDirectories_ReportsAFileInTheWay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("upsert blocker: %v", err)
 	}
-	if _, err := files.Upsert(ctx, fileAt(u.ID, root.ID, "/thing/inside.txt")); err != nil {
-		t.Fatalf("upsert under blocker: %v", err)
-	}
+	insertLegacyRow(t, u.ID, root.ID, "/thing/inside.txt")
 
 	_, blocked, err := files.MaterialiseMissingDirectories(ctx)
 	if err != nil {

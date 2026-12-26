@@ -57,8 +57,12 @@ func (c *Impl) RestoreFromTrash(ctx context.Context, cmd RestoreCmd) (RestoreRes
 		return RestoreResult{}, repository.ErrNotFound
 	}
 
-	// Pre-flight: original path occupied by a live row → real conflict.
+	// Pre-flight: original path occupied by a live row → real conflict. A folder
+	// there is refused.
 	if existing, derr := c.files.FindByPath(ctx, cmd.SyncRootID, trashed.Path); derr == nil && !existing.IsDeleted {
+		if existing.IsDir {
+			return RestoreResult{}, repository.ErrConflict
+		}
 		return c.realRestoreConflict(ctx, cmd, root.ID, trashed)
 	}
 
