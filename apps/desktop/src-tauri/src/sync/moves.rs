@@ -790,11 +790,18 @@ pub(super) fn claim(
     // the file of the row it stands at.
     let accounted = db.get_file(&root.id, rel)?
         .is_some_and(|r| r.file_identity.is_some() && r.file_identity == fs.identity(path).ok());
+    // The row may have taken the identity of a new, plain file put at its path
+    // unheard, whose upload is still owed. The online file naming that path is
+    // the row's own then, and the upload would go over its only content.
+    let replaced = source.sync_status == SyncStatus::Pending
+        && fs.is_dehydrated(path)
+        && old.is_file()
+        && fs.placeholder_path(&old).is_none();
     if source.is_dir
         || !server_known(&source)
         || accounted
         || (old.try_exists()? && fs.placeholder_path(&old).as_ref() == Some(&blob))
-        || lives_elsewhere(fs, root, &source, path)
+        || (!replaced && lives_elsewhere(fs, root, &source, path))
     {
         return Ok(());
     }
@@ -803,6 +810,10 @@ pub(super) fn claim(
         // still stores.
         if db.list_rows_by_identity(&root.id, &identity)?.iter().all(|r| r.path == source.path) {
             db.set_file_identity(&root.id, &source.path, &identity)?;
+            if replaced {
+                // It follows its file, and the new one is uploaded as new.
+                db.mark_disappeared(&root.id, &source.path)?;
+            }
         }
     }
     Ok(())
@@ -1648,9 +1659,10 @@ pub(super) enum FolderDelete {
 
 /// Delete a folder on the server. The server takes along everything below it,
 /// whatever its version, so only when each file it has there is one deleted
-/// here: a row below the folder with that content and no file. Otherwise those
-/// are deleted one by one and the folder stays with the rest. The caller sends
-/// nothing else meanwhile: an upload into the folder would go with it.
+/// here (a row below the folder with that content and no file) or an excluded
+/// one without a row. Otherwise the former are deleted one by one and the
+/// folder stays with the rest. The caller sends nothing else meanwhile: an
+/// upload into the folder would go with it.
 pub(super) async fn delete_folder(
     db: &LocalDb, api: &AuthedApi, root: &SyncRootEntry, row: &LocalFile,
 ) -> Result<FolderDelete> {
@@ -1718,6 +1730,10 @@ pub(super) async fn delete_folder(
     }
     let (mut deleted_here, mut others) = (Vec::new(), Vec::new());
     for (path, hash) in files {
+        // An excluded file may have no row, ever: it goes with the folder.
+        if excluded(db, &path, false) && db.get_file(&root.id, &path)?.is_none() {
+            continue;
+        }
         let known = db.get_file(&root.id, &path)?.filter(|r| {
             let had = r.server_hash.as_deref().unwrap_or(&r.content_hash);
             !r.is_dir && hex::encode(had) == hash

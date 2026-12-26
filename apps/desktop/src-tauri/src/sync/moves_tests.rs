@@ -3923,3 +3923,53 @@ async fn a_folder_delete_answers_the_folders_below_it() {
     folder.assert_async().await;
     assert!(w.db.list_pending_batch("root-1", 10).unwrap().is_empty());
 }
+
+/// Excluded files have no row here: they do not keep a deleted folder alive.
+#[tokio::test]
+async fn a_folder_delete_takes_along_excluded_files_the_server_has() {
+    let mut w = World::new().await;
+    w.db.set_ignore_patterns("*.log\nbuild/\n").unwrap();
+    w.folder("/ziel", true);
+    // An open conflict below holds nothing up either.
+    w.hydrated("/ziel/c.txt");
+    w.db.set_status("root-1", "/ziel/c.txt", SyncStatus::Conflict).unwrap();
+    std::fs::remove_dir_all(w.abs("/ziel")).unwrap();
+    w.db.set_status("root-1", "/ziel", SyncStatus::PendingDelete).unwrap();
+    let _stat = w.stat_mock(&["/ziel"], &[]).await;
+    let entries: Vec<_> = ["/ziel/trace.log", "/ziel/build/out.bin", "/ziel/~x.tmp"]
+        .iter()
+        .map(|p| serde_json::json!({"path": p, "id": "other", "content_hash": "00"}))
+        .collect();
+    let _list = w.server.mock("GET", FILES)
+        .match_query(Matcher::Any)
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::json!({"entries": entries, "next_cursor": ""}).to_string())
+        .create_async().await;
+    let folder = w.delete_mock("/ziel").await;
+
+    let row = w.db.get_file("root-1", "/ziel").unwrap().unwrap();
+    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row).await.unwrap();
+
+    assert_eq!(done, moves::FolderDelete::Deleted);
+    folder.assert_async().await;
+}
+
+/// The user moves an online-only file and puts another one at its path, the
+/// row takes the new file's identity (a walk the move ran into), and only then
+/// is the online file reported: it gets its row back, or the upload would go
+/// over the only copy of its content.
+#[tokio::test]
+async fn an_online_file_gets_its_row_back_from_the_new_file_at_its_path_before_the_upload() {
+    let w = World::new().await;
+    w.online("/a");
+    w.mv("/a", "/elsewhere");
+    std::fs::write(w.abs("/a"), "something else").unwrap();
+    w.db.set_status("root-1", "/a", SyncStatus::Pending).unwrap();
+    w.db.set_file_identity("root-1", "/a", &w.fs.identity(&w.abs("/a")).unwrap()).unwrap();
+
+    w.came("/elsewhere");
+    let mut batch = w.db.list_pending_batch("root-1", 10).unwrap();
+    moves::prepare_upload_batch(&w.db, &*w.fs, &w.root, &mut batch);
+
+    assert!(batch.iter().all(|r| r.path != "/a"), "{batch:?}");
+}

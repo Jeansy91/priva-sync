@@ -428,12 +428,18 @@ Pull entfernte sie dann lokal.
   und jede Datei, die der Server dort hat, zu einer Zeile mit diesem Inhalt
   gehört, deren Datei lokal fehlt. Sonst gehen nur diese Dateien, einzeln mit
   Version; der Ordner bleibt und der Pull holt den Rest.
+- Eine ausgeschlossene Datei (Ignore-Muster, `.tmp`, `.conflict.`) ohne Zeile
+  hält den Ordner nicht fest, sie wird wie bisher mitgelöscht.
 - Was nach der Antwort unter dem Pfad liegt, wird neu hochgeladen.
 
 Grenze: Zwischen der Liste und der Löschung kann ein anderes Gerät etwas in den
 Ordner legen; es landet im Papierkorb des Servers. Schließen lässt sich das nur
-am Server, etwa mit einer Löschung nur für Ordner ohne Dateien. Vom Client
-ausgeschlossene Dateien auf dem Server halten den Ordner dort fest.
+am Server, etwa mit einer Löschung nur für Ordner ohne Dateien. Dateien, deren
+Name hier nicht angelegt werden kann, halten den Ordner am Server fest.
+
+Hat eine Zeile ungemeldet die Identität einer neuen Datei an ihrem Pfad
+übernommen, während ihr Upload aussteht, und wird die Online-Datei, die den
+Pfad noch nennt, anderswo gefunden, gehört die Zeile wieder ihr (`claim`).
 
 ## Bekannte Grenzen
 
@@ -446,6 +452,9 @@ ausgeschlossene Dateien auf dem Server halten den Ordner dort fest.
 - Zwischen dem letzten Blick und dem Schreiben oder Löschen bleibt ein sehr
   kurzes Fenster. Ein Programm, das auch `ChangeTime` zurücksetzt, wird nicht
   bemerkt.
+- Wird eine Online-Datei ohne Ereignis während eines Walks verschoben und an
+  ihren Pfad eine neue gelegt, kann deren Upload den Inhalt am Server
+  überschreiben, wenn er läuft, bevor die verschobene Datei gesehen wurde.
 
 ## Referenzen
 
