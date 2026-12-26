@@ -50,9 +50,16 @@ func (h *ShareHandler) MoveMountFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A folder share root belongs to the giver; recipients only change its contents.
-	if fromPath == basePath && !isFileShare(r.Context(), h.files, &model.Share{SyncRootID: &mc.RootID, Path: basePath}) {
-		writeError(w, http.StatusForbidden, ErrMountRootLocked, "share root cannot be modified")
-		return
+	if fromPath == basePath {
+		isFile, err := isFileShare(r.Context(), h.files, &model.Share{SyncRootID: &mc.RootID, Path: basePath})
+		if err != nil {
+			writeInternalError(w, "mount mutation: file lookup failed", err)
+			return
+		}
+		if !isFile {
+			writeError(w, http.StatusForbidden, ErrMountRootLocked, "share root cannot be modified")
+			return
+		}
 	}
 	// Nothing is moved onto the root either: it is taken, and the conflict copy
 	// for a taken destination is made next to it, outside the share.
@@ -121,9 +128,16 @@ func (h *ShareHandler) DeleteMountFile(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if cleanPath == basePath && !isFileShare(r.Context(), h.files, &model.Share{SyncRootID: &mc.RootID, Path: basePath}) {
-		writeError(w, http.StatusForbidden, ErrMountRootLocked, "share root cannot be modified")
-		return
+	if cleanPath == basePath {
+		isFile, err := isFileShare(r.Context(), h.files, &model.Share{SyncRootID: &mc.RootID, Path: basePath})
+		if err != nil {
+			writeInternalError(w, "mount mutation: file lookup failed", err)
+			return
+		}
+		if !isFile {
+			writeError(w, http.StatusForbidden, ErrMountRootLocked, "share root cannot be modified")
+			return
+		}
 	}
 	existing, err := h.files.FindByPath(r.Context(), mc.RootID, cleanPath)
 	if errors.Is(err, repository.ErrNotFound) {

@@ -98,8 +98,7 @@ func (h *FileHandler) MintMediaStreamToken(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	dbFile, err := h.files.FindByPath(r.Context(), rootID, cleanPath)
-	if !isLiveFile(dbFile, err) {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+	if !requireLiveFile(w, dbFile, err) {
 		return
 	}
 	token := mintMediaStreamToken(claims.UserID, rootID, cleanPath)
@@ -123,8 +122,7 @@ func (h *ShareHandler) MintMountMediaStreamToken(w http.ResponseWriter, r *http.
 		return
 	}
 	dbFile, err := h.files.FindByPath(r.Context(), *share.SyncRootID, target)
-	if err != nil || dbFile.IsDeleted || dbFile.IsDir {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+	if !requireLiveFile(w, dbFile, err) {
 		return
 	}
 	token := mintMediaStreamToken(share.UserID, *share.SyncRootID, target, mountGrantOf(r))
@@ -150,13 +148,17 @@ func (h *FileHandler) ServeMediaStream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, ErrTokenInvalid, "token invalid or expired")
 		return
 	}
-	if !h.mountGrantStillValid(r.Context(), grant.Mount, grant.RootID, grant.Path) {
+	valid, err := h.mountGrantStillValid(r.Context(), grant.Mount, grant.RootID, grant.Path)
+	if err != nil {
+		writeInternalError(w, "media stream: grant lookup failed", err)
+		return
+	}
+	if !valid {
 		writeError(w, http.StatusNotFound, ErrTokenInvalid, "token invalid or expired")
 		return
 	}
 	dbFile, err := h.files.FindByPath(r.Context(), grant.RootID, grant.Path)
-	if !isLiveFile(dbFile, err) {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+	if !requireLiveFile(w, dbFile, err) {
 		return
 	}
 	w.Header().Set("Content-Security-Policy", "sandbox")
@@ -165,5 +167,5 @@ func (h *FileHandler) ServeMediaStream(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", contentDispositionAttachment(path.Base(grant.Path)))
 	}
-	serveFileContent(w, r, h.storage, grant.OwnerID, grant.RootID.String(), grant.Path, dbFile)
+	serveFileContent(w, r, h.files, h.storage, grant.OwnerID, grant.RootID, grant.Path, dbFile)
 }

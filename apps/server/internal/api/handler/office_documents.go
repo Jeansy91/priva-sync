@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
 	"path"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"privasync/server/internal/api/middleware"
+	"privasync/server/internal/delivery"
 	"privasync/server/internal/model"
 	"privasync/server/internal/officedoc"
 )
@@ -95,16 +97,29 @@ func (h *FileHandler) ServeOfficeDocument(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusNotFound, ErrTokenInvalid, "token invalid or expired")
 		return
 	}
-	if !h.mountGrantStillValid(r.Context(), grant.Mount, grant.RootID, grant.Path) {
+	valid, err := h.mountGrantStillValid(r.Context(), grant.Mount, grant.RootID, grant.Path)
+	if err != nil {
+		writeInternalError(w, "office document: grant lookup failed", err)
+		return
+	}
+	if !valid {
 		writeError(w, http.StatusNotFound, ErrTokenInvalid, "token invalid or expired")
 		return
 	}
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if err := h.storage.ServeFile(grant.OwnerID, grant.RootID.String(), grant.Path, w); err != nil {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+	dbFile, err := h.files.FindByPath(r.Context(), grant.RootID, grant.Path)
+	if !requireLiveFile(w, dbFile, err) {
+		return
 	}
+	doc, err := delivery.Open(r.Context(), h.files, h.storage, grant.OwnerID, grant.RootID, grant.Path, dbFile)
+	if err != nil {
+		writeDeliveryError(w, grant.Path, err)
+		return
+	}
+	defer doc.Close()
+	_, _ = io.Copy(w, doc)
 }
 
 type officeConfigResponse struct {
@@ -196,8 +211,7 @@ func (h *FileHandler) OfficeConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dbFile, err := h.files.FindByPath(r.Context(), rootID, cleanPath)
-	if err != nil || dbFile.IsDeleted || dbFile.IsDir {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+	if !requireLiveFile(w, dbFile, err) {
 		return
 	}
 	config, err := buildOfficeConfig(h.officeCfg, h.baseURL, claims.UserID, rootID, dbFile, cleanPath, claims.UserID, true, "")
@@ -231,8 +245,7 @@ func (h *ShareHandler) MountOfficeConfig(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	dbFile, err := h.files.FindByPath(r.Context(), *share.SyncRootID, target)
-	if err != nil || dbFile.IsDeleted || dbFile.IsDir {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+	if !requireLiveFile(w, dbFile, err) {
 		return
 	}
 	claims := middleware.ClaimsFromContext(r.Context())

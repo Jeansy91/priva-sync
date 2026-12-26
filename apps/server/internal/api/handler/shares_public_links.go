@@ -41,9 +41,16 @@ func (h *ShareHandler) CreatePublicLink(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, ErrShareFieldsMiss, "path and kind (read|write) required")
 		return
 	}
-	if req.Kind == "write" && isFileShare(r.Context(), h.files, &model.Share{SyncRootID: &rootID, Path: req.Path}) {
-		writeError(w, http.StatusBadRequest, ErrShareFieldsMiss, "write link not allowed for files")
-		return
+	if req.Kind == "write" {
+		isFile, err := isFileShare(r.Context(), h.files, &model.Share{SyncRootID: &rootID, Path: req.Path})
+		if err != nil {
+			writeInternalError(w, "public link: file lookup failed", err)
+			return
+		}
+		if isFile {
+			writeError(w, http.StatusBadRequest, ErrShareFieldsMiss, "write link not allowed for files")
+			return
+		}
 	}
 	expiresAt, ok := parseOptionalExpiry(req.ExpiresAt)
 	if !ok {

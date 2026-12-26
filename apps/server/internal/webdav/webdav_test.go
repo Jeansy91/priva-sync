@@ -998,3 +998,41 @@ func TestAuth_BearerTokenFollowsTheSession(t *testing.T) {
 		t.Fatalf("outdated token: %d", got)
 	}
 }
+
+// While a folder rename waits, its files are listed but not readable, and no
+// request may read or copy what still lies under the new name.
+func TestGet_PendingFileIsNotFound(t *testing.T) {
+	r := newRig(t)
+	u := r.makeUser(t)
+	docs := r.makeRoot(t, u.ID, "Docs")
+	other := r.makeRoot(t, u.ID, "Other")
+	r.putFile(t, u, docs, "/priv/f", []byte("secret"))
+	r.putFile(t, u, docs, "/pub/f", []byte("public"))
+	for _, mv := range [][2]string{{"/priv", "/archive"}, {"/pub", "/priv"}} {
+		if _, err := r.coord.MoveFile(context.Background(), syncpkg.MoveCmd{
+			UserID: u.ID, SyncRootID: docs.ID, From: mv[0], To: mv[1],
+		}); err != nil {
+			t.Fatalf("move %v: %v", mv, err)
+		}
+	}
+
+	if rec := r.do(t, u, "GET", "/Docs/priv/f", nil, ""); rec.Code != http.StatusNotFound {
+		t.Errorf("GET while pending: %d %q", rec.Code, rec.Body)
+	}
+	// The name has no known type, so the listing would sniff the bytes.
+	if rec := r.do(t, u, "PROPFIND", "/Docs/priv", nil, "1"); rec.Code != http.StatusMultiStatus {
+		t.Errorf("PROPFIND while pending: %d %s", rec.Code, rec.Body)
+	}
+	for _, method := range []string{"COPY", "MOVE"} {
+		rec := r.doWithHeaders(t, u, method, "/Docs/priv/f", nil,
+			map[string]string{"Destination": "/" + other.Name + "/f-" + method})
+		if rec.Code < 300 {
+			t.Errorf("%s while pending: %d", method, rec.Code)
+		}
+	}
+
+	r.drainOutbox(t)
+	if rec := r.do(t, u, "GET", "/Docs/priv/f", nil, ""); rec.Code != http.StatusOK || rec.Body.String() != "public" {
+		t.Errorf("GET after the outbox: %d %q", rec.Code, rec.Body)
+	}
+}

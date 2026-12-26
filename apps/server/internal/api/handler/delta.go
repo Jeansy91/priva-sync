@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"privasync/server/internal/api/middleware"
+	"privasync/server/internal/delivery"
 	"privasync/server/internal/delta"
 	"privasync/server/internal/quota"
 	"privasync/server/internal/repository"
@@ -155,9 +156,14 @@ func (h *DeltaHandler) DeltaRequest(w http.ResponseWriter, r *http.Request) {
 	// rows, sub-threshold history) falls back to on-the-fly hashing below.
 	sigs, ok := decodeBlockHashes(dbFile.BlockHashes)
 	if !ok {
-		f, err := h.storage.Open(claims.UserID, root.ID.String(), cleanPath)
+		f, err := delivery.Open(r.Context(), h.files, h.storage, claims.UserID, rootID, cleanPath, dbFile)
+		if errors.Is(err, delivery.ErrNotReady) {
+			// Signatures of other bytes would be wrong; a full upload is not.
+			writeJSON(w, http.StatusOK, map[string]any{"delta_available": false})
+			return
+		}
 		if err != nil {
-			writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+			writeDeliveryError(w, cleanPath, err)
 			return
 		}
 		defer f.Close()
@@ -319,9 +325,13 @@ func (h *DeltaHandler) DeltaApply(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	oldFile, err := h.storage.Open(claims.UserID, root.ID.String(), cleanPath)
-	if err != nil {
+	oldFile, err := delivery.Open(r.Context(), h.files, h.storage, claims.UserID, rootID, cleanPath, base)
+	if errors.Is(err, delivery.ErrNotReady) {
 		writeError(w, http.StatusUnprocessableEntity, ErrDeltaNoBase, "no server base for delta")
+		return
+	}
+	if err != nil {
+		writeDeliveryError(w, cleanPath, err)
 		return
 	}
 	defer oldFile.Close()

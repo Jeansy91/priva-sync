@@ -3,7 +3,6 @@ package handler
 import (
 	"errors"
 	"net/http"
-	"path"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -118,10 +117,7 @@ func (h *ShareHandler) MountConflictFile(w http.ResponseWriter, r *http.Request)
 	if d == nil {
 		return
 	}
-	w.Header().Set("Content-Disposition", contentDispositionAttachment(path.Base(d.ConflictPath)))
-	if err := h.storage.ServeFile(d.OwnerID, d.SyncRootID.String(), d.ConflictPath, w); err != nil {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
-	}
+	serveConflictCopy(w, r, h.files, h.storage, d)
 }
 
 // POST /api/v1/shared-mounts/{shareID}/conflicts/{conflictID}/resolve

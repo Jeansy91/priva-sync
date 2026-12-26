@@ -1,11 +1,9 @@
 package handler
 
 import (
-	"archive/zip"
 	"encoding/hex"
 	"errors"
-	"fmt"
-	"log/slog"
+	"io"
 	"net/http"
 	"path"
 	"strings"
@@ -13,6 +11,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"privasync/server/internal/delivery"
 	"privasync/server/internal/model"
 	"privasync/server/internal/repository"
 )
@@ -167,6 +166,10 @@ func (h *ShareHandler) PublicShareEntries(w http.ResponseWriter, r *http.Request
 	// File-share? FindByPath on share.Path; if the file exists at the
 	// exact path, treat the share as a file-share.
 	dbFile, fileErr := h.files.FindByPath(r.Context(), *share.SyncRootID, share.Path)
+	if fileErr != nil && !errors.Is(fileErr, repository.ErrNotFound) {
+		writeInternalError(w, "public entries: file lookup failed", fileErr)
+		return
+	}
 	isFile := isLiveFile(dbFile, fileErr)
 
 	view := publicShareView{
@@ -269,12 +272,21 @@ func (h *ShareHandler) PublicShareDownload(w http.ResponseWriter, r *http.Reques
 	}
 
 	// Single file? FindByPath at the exact path — otherwise directory ZIP.
-	if dbFile, err := h.files.FindByPath(r.Context(), *share.SyncRootID, target); isLiveFile(dbFile, err) {
+	dbFile, err := h.files.FindByPath(r.Context(), *share.SyncRootID, target)
+	if err != nil && !errors.Is(err, repository.ErrNotFound) {
+		writeInternalError(w, "public download: file lookup failed", err)
+		return
+	}
+	if isLiveFile(dbFile, err) {
+		f, err := delivery.Open(r.Context(), h.files, h.storage, share.UserID, *share.SyncRootID, target, dbFile)
+		if err != nil {
+			writeDeliveryError(w, target, err)
+			return
+		}
+		defer f.Close()
 		w.Header().Set("Content-Disposition", contentDispositionAttachment(path.Base(target)))
 		w.Header().Set("X-Content-Hash", hex.EncodeToString(dbFile.ContentHash))
-		if err := h.storage.ServeFile(share.UserID, share.SyncRootID.String(), target, w); err != nil {
-			writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
-		}
+		_, _ = io.Copy(w, f)
 		return
 	}
 
@@ -301,23 +313,12 @@ func (h *ShareHandler) streamShareDirZip(
 	}
 
 	// The archive is written as the subtree is walked, so its memory cost is
-	// one page of rows rather than the whole tree.
-	//
-	// Headers go out with the first entry, not before the walk: until one
-	// file has been found there is still a 404 to send, and a directory
-	// holding nothing must not deliver an empty ZIP. Once bytes are on the
-	// wire a failure can only be logged and the stream cut -- the status line
-	// is long gone.
-	var (
-		zw      *zip.Writer
-		flusher http.Flusher
-	)
-	defer func() {
-		if zw != nil {
-			_ = zw.Close()
-		}
-	}()
-
+	// one page of rows rather than the whole tree. A directory holding nothing
+	// is a 404, not an empty ZIP.
+	z := &zipStream{
+		w: w, name: path.Base(dir), idx: h.files, stor: h.storage,
+		ownerID: share.UserID, rootID: *share.SyncRootID,
+	}
 	err := h.files.EachInSubtree(r.Context(), *share.SyncRootID, dir, func(f model.File) error {
 		if f.IsDir || !strings.HasPrefix(f.Path, prefix) {
 			return nil
@@ -326,36 +327,11 @@ func (h *ShareHandler) streamShareDirZip(
 		if entryName == "" {
 			return nil
 		}
-
-		if zw == nil {
-			zw, flusher = startZipResponse(w, path.Base(dir))
-		}
-
-		entry, err := zw.CreateHeader(&zip.FileHeader{
-			Name:     entryName,
-			Method:   zip.Deflate,
-			Modified: f.MTime,
-		})
-		if err != nil {
-			return fmt.Errorf("zip header for %s: %w", f.Path, err)
-		}
-		if err := h.storage.ServeFile(share.UserID, share.SyncRootID.String(), f.Path, entry); err != nil {
-			return fmt.Errorf("serving %s: %w", f.Path, err)
-		}
-		if flusher != nil {
-			_ = zw.Flush()
-			flusher.Flush()
-		}
-		return nil
+		return z.add(r.Context(), entryName, f)
 	})
-
-	switch {
-	case err != nil && zw != nil:
-		slog.Warn("share-zip: stream aborted mid-archive", "dir", dir, "error", err)
-	case err != nil:
-		slog.Error("share-zip: walk failed", "dir", dir, "error", err)
-		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
-	case zw == nil:
+	if err == nil && z.zw == nil {
 		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+		return
 	}
+	z.finish(err)
 }

@@ -141,8 +141,7 @@ func (h *FileHandler) DownloadFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	dbFile, err := h.files.FindByPath(r.Context(), rootID, cleanPath)
-	if !isLiveFile(dbFile, err) {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+	if !requireLiveFile(w, dbFile, err) {
 		return
 	}
 
@@ -150,7 +149,7 @@ func (h *FileHandler) DownloadFile(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Hash", hex.EncodeToString(dbFile.ContentHash))
 	w.Header().Set("X-Server-Version", strconv.FormatInt(dbFile.ServerVersion, 10))
 
-	serveFileContent(w, r, h.storage, claims.UserID, root.ID.String(), cleanPath, dbFile)
+	serveFileContent(w, r, h.files, h.storage, claims.UserID, root.ID, cleanPath, dbFile)
 }
 
 // DELETE /api/v1/sync-roots/{rootID}/files?path=/foo/bar.txt
@@ -167,8 +166,8 @@ func (h *FileHandler) DeleteFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	existing, err := h.files.FindByPath(r.Context(), mc.RootID, cleanPath)
-	if errors.Is(err, repository.ErrNotFound) {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+	if err != nil {
+		writeLookupError(w, err, ErrFileNotFound, "file not found")
 		return
 	}
 

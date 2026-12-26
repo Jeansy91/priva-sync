@@ -39,6 +39,7 @@ const (
 // flow into the shared mutationDeps (mutation_context.go) and converting them
 // would ripple into ShareHandler, a separate seam.
 type fileStore interface {
+	Deliverable(ctx context.Context, syncRootID uuid.UUID, path string, row *model.File) (bool, error)
 	FindByPath(ctx context.Context, syncRootID uuid.UUID, path string) (*model.File, error)
 	ListDirectoryLevel(ctx context.Context, p repository.ListDirectoryLevelParams) ([]model.File, error)
 	EachInSubtree(ctx context.Context, syncRootID uuid.UUID, dirPath string, fn func(model.File) error) error

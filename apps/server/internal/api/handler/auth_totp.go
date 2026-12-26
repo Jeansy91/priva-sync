@@ -31,7 +31,7 @@ func (h *AuthHandler) SetupTOTP(w http.ResponseWriter, r *http.Request) {
 	}
 	user, err := h.users.FindByID(r.Context(), claims.UserID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, ErrUserNotFound, "user not found")
+		writeLookupError(w, err, ErrUserNotFound, "user not found")
 		return
 	}
 	if !requireCurrentPassword(w, user, req.CurrentPassword) {
@@ -128,7 +128,7 @@ func (h *AuthHandler) RegenerateBackupCodes(w http.ResponseWriter, r *http.Reque
 
 	user, err := h.users.FindByID(r.Context(), claims.UserID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, ErrUserNotFound, "user not found")
+		writeLookupError(w, err, ErrUserNotFound, "user not found")
 		return
 	}
 	if !requireCurrentPassword(w, user, req.CurrentPassword) {
@@ -189,7 +189,7 @@ func (h *AuthHandler) DisableTOTP(w http.ResponseWriter, r *http.Request) {
 	}
 	user, err := h.users.FindByID(r.Context(), claims.UserID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, ErrUserNotFound, "user not found")
+		writeLookupError(w, err, ErrUserNotFound, "user not found")
 		return
 	}
 	if !requireCurrentPassword(w, user, req.CurrentPassword) {

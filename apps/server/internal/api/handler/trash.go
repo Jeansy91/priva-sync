@@ -121,7 +121,7 @@ func (h *FileHandler) PurgeTrash(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if _, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID); err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
+		writeLookupError(w, err, ErrSyncRootNotFound, "sync root not found")
 		return
 	}
 

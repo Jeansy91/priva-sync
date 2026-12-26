@@ -134,8 +134,13 @@ func TestThumbnail_SizeCapAndRenderFailurePerFormat(t *testing.T) {
 		if c.msg == "" {
 			continue
 		}
+		// At the cap the source is opened, where bytes of another size than
+		// the row's are refused: past the size gate, but not rendered.
 		setSize(c.limit)
-		wantThumbError(t, ext+" at cap", f.do("/a"+ext, ""), http.StatusUnsupportedMediaType,
+		wantThumbError(t, ext+" at cap", f.do("/a"+ext, ""), http.StatusNotFound,
+			"FILE_NOT_FOUND", "file not found")
+		setSize(int64(len("junk")))
+		wantThumbError(t, ext+" render failure", f.do("/a"+ext, ""), http.StatusUnsupportedMediaType,
 			"UNSUPPORTED_THUMB_FORMAT", c.msg)
 	}
 }

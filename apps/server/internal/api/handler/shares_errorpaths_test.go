@@ -146,6 +146,9 @@ func (f fakeShareStore) EffectiveAccess(context.Context, uuid.UUID, string) ([]r
 // dispatch pick the directory branch; every other method errors on demand.
 type fakeShareFiles struct{ errOn map[string]error }
 
+func (f fakeShareFiles) Deliverable(context.Context, uuid.UUID, string, *model.File) (bool, error) {
+	return true, f.errOn["Deliverable"]
+}
 func (f fakeShareFiles) FindByPath(context.Context, uuid.UUID, string) (*model.File, error) {
 	if e := f.errOn["FindByPath"]; e != nil {
 		return nil, e

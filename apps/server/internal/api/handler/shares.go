@@ -59,6 +59,7 @@ type shareStore interface {
 // shareFileStore is the file-tree surface ShareHandler reads for mount listing,
 // public-share browsing, ZIP streaming and empty-dir creation.
 type shareFileStore interface {
+	Deliverable(ctx context.Context, syncRootID uuid.UUID, path string, row *model.File) (bool, error)
 	FindByPath(ctx context.Context, syncRootID uuid.UUID, path string) (*model.File, error)
 	EachInSubtree(ctx context.Context, syncRootID uuid.UUID, dirPath string, fn func(model.File) error) error
 	ListDirectoryLevel(ctx context.Context, p repository.ListDirectoryLevelParams) ([]model.File, error)
@@ -397,7 +398,12 @@ func (h *ShareHandler) CreateShare(w http.ResponseWriter, r *http.Request) {
 			ReadToken:  &readTok,
 			ExpiresAt:  expiresAt,
 		}
-		if !isFileShare(r.Context(), h.files, &model.Share{SyncRootID: &root.ID, Path: req.Path}) {
+		isFile, err := isFileShare(r.Context(), h.files, &model.Share{SyncRootID: &root.ID, Path: req.Path})
+		if err != nil {
+			writeInternalError(w, "create share: file lookup failed", err)
+			return
+		}
+		if !isFile {
 			writeTok, err := generateToken()
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
@@ -430,14 +436,14 @@ func (h *ShareHandler) CreateShare(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if _, err := h.users.FindByID(r.Context(), id); err != nil {
-			writeError(w, http.StatusNotFound, ErrTargetUserNotFound, "target user not found")
+			writeLookupError(w, err, ErrTargetUserNotFound, "target user not found")
 			return
 		}
 		targetID = id
 	case req.TargetUsername != nil && *req.TargetUsername != "":
 		target, err := h.users.FindByUsername(r.Context(), *req.TargetUsername)
 		if err != nil {
-			writeError(w, http.StatusNotFound, ErrTargetUserNotFound, "target user not found")
+			writeLookupError(w, err, ErrTargetUserNotFound, "target user not found")
 			return
 		}
 		targetID = target.ID
@@ -451,10 +457,12 @@ func (h *ShareHandler) CreateShare(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// File shares carry no write access — only directories (ADR-0015).
-	canWrite := req.CanWrite
-	if isFileShare(r.Context(), h.files, &model.Share{SyncRootID: &root.ID, Path: req.Path}) {
-		canWrite = false
+	isFile, err := isFileShare(r.Context(), h.files, &model.Share{SyncRootID: &root.ID, Path: req.Path})
+	if err != nil {
+		writeInternalError(w, "create share: file lookup failed", err)
+		return
 	}
+	canWrite := req.CanWrite && !isFile
 
 	agg, err := h.shares.EnsureUserShare(r.Context(), claims.UserID, root.ID, req.Path)
 	if err != nil {
@@ -555,10 +563,12 @@ func (h *ShareHandler) UpdateShareGrant(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	canWrite := req.CanWrite
-	if isFileShare(r.Context(), h.files, agg) {
-		canWrite = false
+	isFile, err := isFileShare(r.Context(), h.files, agg)
+	if err != nil {
+		writeInternalError(w, "update grant: file lookup failed", err)
+		return
 	}
+	canWrite := req.CanWrite && !isFile
 
 	grant, err := h.shares.UpdateGrant(r.Context(), shareID, targetID, canWrite, expiresAt)
 	if errors.Is(err, repository.ErrNotFound) {

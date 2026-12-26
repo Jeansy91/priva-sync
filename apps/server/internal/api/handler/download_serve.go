@@ -1,11 +1,14 @@
 package handler
 
 import (
+	"errors"
+	"log/slog"
 	"net/http"
 	"path"
 
 	"github.com/google/uuid"
 
+	"privasync/server/internal/delivery"
 	"privasync/server/internal/model"
 	"privasync/server/internal/storage"
 )
@@ -16,35 +19,38 @@ import (
 // requested window, so a client fetching a few kilobytes of a multi-GB file no
 // longer pulls the entire file across the wire (ADR-0047).
 //
-// Bytes of another size than the row says are not the file the row describes:
-// its rename still waits in the outbox, and what sits at the path until then is
-// an earlier or a moved-away file. That answers 404 like a path not there yet.
-//
 // Callers set their own identity headers (X-Content-Hash, X-Server-Version)
 // beforehand; those describe the whole file and stay on a partial response.
 func serveFileContent(
 	w http.ResponseWriter,
 	r *http.Request,
+	idx delivery.Index,
 	store *storage.Service,
-	ownerID uuid.UUID,
-	rootID, filePath string,
+	ownerID, rootID uuid.UUID,
+	filePath string,
 	row *model.File,
 ) {
-	f, err := store.Open(ownerID, rootID, filePath)
+	f, err := delivery.Open(r.Context(), idx, store, ownerID, rootID, filePath, row)
 	if err != nil {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+		writeDeliveryError(w, filePath, err)
 		return
 	}
 	defer f.Close()
 
-	if info, err := f.Stat(); err != nil || info.Size() != row.Size {
-		// The headers describe a file that is not the one at hand.
-		w.Header().Del("X-Content-Hash")
-		w.Header().Del("X-Server-Version")
-		w.Header().Del("Content-Disposition")
+	http.ServeContent(w, r, path.Base(filePath), row.MTime, f)
+}
+
+// writeDeliveryError answers a failed delivery.Open. Content that is not ready
+// is a 404 like a path that is not there; the shipped clients retry it.
+func writeDeliveryError(w http.ResponseWriter, filePath string, err error) {
+	// The headers describe a file that is not handed out.
+	w.Header().Del("X-Content-Hash")
+	w.Header().Del("X-Server-Version")
+	w.Header().Del("Content-Disposition")
+	if errors.Is(err, delivery.ErrNotReady) {
 		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
 		return
 	}
-
-	http.ServeContent(w, r, path.Base(filePath), row.MTime, f)
+	slog.Error("delivery failed", "path", filePath, "error", err)
+	writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 }

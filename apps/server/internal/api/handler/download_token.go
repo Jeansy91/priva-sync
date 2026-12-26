@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"path"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"privasync/server/internal/api/middleware"
+	"privasync/server/internal/repository"
 )
 
 // downloadGrant berechtigt zum einmaligen Streamen eines Sync-Root-ZIPs ohne
@@ -167,20 +169,30 @@ func (h *FileHandler) ServeTokenDownload(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	// A mount token is only as good as the grant it was minted under.
-	if !h.mountGrantStillValid(r.Context(), grant.Mount, grant.RootID, grant.Path) {
+	valid, err := h.mountGrantStillValid(r.Context(), grant.Mount, grant.RootID, grant.Path)
+	if err != nil {
+		writeInternalError(w, "download token: grant lookup failed", err)
+		return
+	}
+	if !valid {
 		consumeDownloadToken(token)
 		writeError(w, http.StatusNotFound, ErrTokenInvalid, "token invalid or expired")
 		return
 	}
 	if grant.Path != "" {
 		dbFile, err := h.files.FindByPath(r.Context(), grant.RootID, grant.Path)
+		if err != nil && !errors.Is(err, repository.ErrNotFound) {
+			// The token stays usable for another try.
+			writeInternalError(w, "download token: file lookup failed", err)
+			return
+		}
 		if isLiveFile(dbFile, err) {
 			// Kept alive so pause/resume works; ServeContent answers the
 			// browser's Range + If-Range, and a changed file (new mtime)
 			// restarts the transfer instead of splicing two versions.
 			extendDownloadToken(token, fileDownloadResumeWindow)
 			w.Header().Set("Content-Disposition", contentDispositionAttachment(path.Base(grant.Path)))
-			serveFileContent(w, r, h.storage, grant.UserID, grant.RootID.String(), grant.Path, dbFile)
+			serveFileContent(w, r, h.files, h.storage, grant.UserID, grant.RootID, grant.Path, dbFile)
 			return
 		}
 	}

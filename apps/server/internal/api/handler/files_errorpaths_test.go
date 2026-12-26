@@ -30,6 +30,9 @@ type fakeFileStore struct {
 	entries []model.File
 }
 
+func (f fakeFileStore) Deliverable(context.Context, uuid.UUID, string, *model.File) (bool, error) {
+	return true, f.errOn["Deliverable"]
+}
 func (f fakeFileStore) FindByPath(context.Context, uuid.UUID, string) (*model.File, error) {
 	if e := f.errOn["FindByPath"]; e != nil {
 		return nil, e
