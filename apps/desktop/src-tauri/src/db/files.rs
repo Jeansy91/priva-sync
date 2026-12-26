@@ -389,32 +389,42 @@ impl LocalDb {
     /// still known in the index — a `LIKE`-prefix scan, not a filesystem walk.
     pub fn count_pending_deletes(&self, sync_root_id: &str) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
-        let base: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM local_files
-              WHERE sync_root_id = ?1 AND sync_status = 'pending_delete'",
-            params![sync_root_id],
-            |r| r.get(0),
-        )?;
-
         let mut stmt = conn.prepare(
-            "SELECT path FROM local_files
-              WHERE sync_root_id = ?1 AND sync_status = 'pending_delete' AND is_dir = 1"
+            "SELECT path, is_dir FROM local_files
+              WHERE sync_root_id = ?1 AND sync_status = 'pending_delete'"
         )?;
-        let dir_paths = stmt.query_map(params![sync_root_id], |r| r.get::<_, String>(0))?;
+        let pending = stmt
+            .query_map(params![sync_root_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let dirs: std::collections::HashSet<&str> =
+            pending.iter().filter(|(_, is_dir)| *is_dir).map(|(path, _)| path.as_str()).collect();
 
-        let mut descendants: i64 = 0;
-        for dir_path in dir_paths {
-            let pattern = format!("{}/%", escape_like(&dir_path?));
-            let n: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM local_files
-                  WHERE sync_root_id = ?1 AND path LIKE ?2 ESCAPE '\\'",
-                params![sync_root_id, pattern],
-                |r| r.get(0),
-            )?;
-            descendants += n;
+        // Each row once: what lies in a `pending_delete` folder is counted with
+        // the outermost one, whether or not it is pending itself.
+        let mut count = 0;
+        for (path, is_dir) in &pending {
+            let mut above = path.as_str();
+            let counted = std::iter::from_fn(|| {
+                above = above.rsplit_once('/')?.0;
+                Some(above)
+            })
+            .any(|dir| dirs.contains(dir));
+            if counted {
+                continue;
+            }
+            count += 1;
+            if *is_dir {
+                let pattern = format!("{}/%", escape_like(path));
+                count += conn.query_row(
+                    "SELECT COUNT(*) FROM local_files
+                      WHERE sync_root_id = ?1 AND path LIKE ?2 ESCAPE '\\'",
+                    params![sync_root_id, pattern],
+                    |r| r.get::<_, i64>(0),
+                )?;
+            }
         }
 
-        Ok((base + descendants) as usize)
+        Ok(count as usize)
     }
 
     /// Counterpart to [`Self::count_pending_deletes`] for the inbound
@@ -1725,6 +1735,24 @@ mod tests {
         // The dir row itself (1) plus every descendant row regardless of
         // is_dir (3 files + 1 subdirectory) — not the 1 the row alone gives.
         assert_eq!(db.count_pending_deletes("r1").unwrap(), 5);
+    }
+
+    /// Queued folders and files below a queued folder are part of what that
+    /// folder counts, not on top of it.
+    #[test]
+    fn count_pending_deletes_counts_each_row_of_a_deleted_tree_once() {
+        let db = test_db();
+        db.upsert_dir("r1", "/t", SyncStatus::PendingDelete).unwrap();
+        for d in 0..3 {
+            db.upsert_dir("r1", &format!("/t/{d}"), SyncStatus::PendingDelete).unwrap();
+            for f in 0..4 {
+                let path = format!("/t/{d}/{f}.txt");
+                db.upsert_file("r1", &path, 1, 1, b"h", SyncStatus::PendingDelete, None).unwrap();
+            }
+        }
+        db.upsert_file("r1", "/alone.txt", 1, 1, b"h", SyncStatus::PendingDelete, None).unwrap();
+
+        assert_eq!(db.count_pending_deletes("r1").unwrap(), 1 + 3 + 12 + 1);
     }
 
     /// A `LIKE '<path>%'` scan without a separator would also match

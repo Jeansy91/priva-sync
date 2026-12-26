@@ -1055,7 +1055,7 @@ impl Case {
             }
             let (db, api, root) = (self.db.clone(), self.api.clone(), self.root.clone());
             let row = folder.clone();
-            if let Err(e) = self.while_asked(async move { moves::delete_folder(&db, &api, &root, &row).await }).await {
+            if let Err(e) = self.while_asked(async move { moves::delete_folder(&db, &api, &root, &row, &tokio::sync::Semaphore::new(1)).await }).await {
                 self.log.push(format!("delete {} failed: {e}", folder.path));
             }
         }

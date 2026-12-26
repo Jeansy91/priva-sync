@@ -20,10 +20,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use futures_util::future::try_join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
 use unicode_normalization::UnicodeNormalization as _;
 
-use crate::api::{AuthedApi, FileStatEntry, MoveOutcome};
+use crate::api::{AuthedApi, DirEntry as ServerEntry, FileStatEntry, MoveOutcome};
 use crate::db::{LocalDb, LocalFile, MoveOp, SyncRootEntry, SyncStatus};
 
 use super::ignore::IgnoreMatcher;
@@ -1647,6 +1650,59 @@ pub(super) fn may_delete(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, r
     })
 }
 
+/// Everything the server lists directly in `folder`.
+async fn list_folder(
+    api: &AuthedApi, root: &SyncRootEntry, folder: &str, slots: &Semaphore,
+) -> Result<Vec<ServerEntry>> {
+    let (mut entries, mut cursor) = (Vec::new(), String::new());
+    loop {
+        let _slot = slots.acquire().await?;
+        let page = api
+            .call(|snap| {
+                let cursor = &cursor;
+                async move { snap.list_dir(&root.server_root_id, folder, cursor, root.is_mount()).await }
+            })
+            .await?;
+        entries.extend(page.entries);
+        if page.next_cursor.is_empty() {
+            return Ok(entries);
+        }
+        cursor = page.next_cursor;
+    }
+}
+
+/// How many folder deletes, and requests of theirs, are on the way at once.
+pub(super) const FOLDER_DELETES: usize = 8;
+
+/// Run `delete` for each of `folders`, those outside of each other side by
+/// side. A folder waits for the one it is in, whose delete answers it.
+pub(super) async fn delete_outermost_first<F, Fut>(
+    mut folders: Vec<LocalFile>, stop: impl Fn() -> bool, delete: F,
+) where
+    F: Fn(LocalFile) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    while !folders.is_empty() && !stop() {
+        let queued: HashSet<String> = folders.iter().map(|f| f.path.clone()).collect();
+        let (now, inside): (Vec<_>, Vec<_>) = folders.into_iter().partition(|f| {
+            !std::iter::successors(Some(parent_and_name(&f.path).0), |d| Some(parent_and_name(d).0))
+                .take_while(|d| !d.is_empty())
+                .any(|d| queued.contains(d))
+        });
+        folders = inside;
+        let (mut next, mut running) = (now.into_iter(), FuturesUnordered::new());
+        loop {
+            while running.len() < FOLDER_DELETES && !stop() {
+                let Some(folder) = next.next() else { break };
+                running.push(delete(folder));
+            }
+            if running.next().await.is_none() {
+                break;
+            }
+        }
+    }
+}
+
 /// What became of the delete of a folder.
 #[derive(Debug, PartialEq)]
 pub(super) enum FolderDelete {
@@ -1664,7 +1720,7 @@ pub(super) enum FolderDelete {
 /// folder stays with the rest. The caller sends nothing else meanwhile: an
 /// upload into the folder would go with it.
 pub(super) async fn delete_folder(
-    db: &LocalDb, api: &AuthedApi, root: &SyncRootEntry, row: &LocalFile,
+    db: &LocalDb, api: &AuthedApi, root: &SyncRootEntry, row: &LocalFile, slots: &Semaphore,
 ) -> Result<FolderDelete> {
     let dir = row.path.as_str();
     let sent = {
@@ -1695,38 +1751,37 @@ pub(super) async fn delete_folder(
         in_flight(db, &root.id, dir, row.file_identity.clone())
     };
     let paths = vec![dir.to_string()];
-    let stats = api
-        .call_client(|c| {
+    let stat = async {
+        let _slot = slots.acquire().await?;
+        api.call_client(|c| {
             let paths = &paths;
             async move { c.read().await.stat_files(&root.server_root_id, root.is_mount(), paths).await }
         })
-        .await?;
+        .await
+    };
+    let (stats, mut listed) = tokio::try_join!(stat, list_folder(api, root, dir, slots))?;
     let a_file = live(&stats, dir).is_some_and(|s| !s.is_dir);
 
+    // Level by level, the folders of one level side by side.
     let (mut folders, mut files) = (vec![dir.to_string()], Vec::new());
-    let mut next = 0;
-    while let Some(folder) = folders.get(next).cloned() {
-        next += 1;
-        let mut cursor = String::new();
-        loop {
-            let page = api
-                .call(|snap| {
-                    let (folder, cursor) = (&folder, &cursor);
-                    async move { snap.list_dir(&root.server_root_id, folder, cursor, root.is_mount()).await }
-                })
-                .await?;
-            for entry in page.entries {
-                if entry.is_dir {
-                    folders.push(entry.path);
-                } else {
-                    files.push((entry.path, entry.content_hash));
-                }
+    loop {
+        let mut below = Vec::new();
+        for entry in listed {
+            if entry.is_dir {
+                below.push(entry.path);
+            } else {
+                files.push((entry.path, entry.content_hash));
             }
-            if page.next_cursor.is_empty() {
-                break;
-            }
-            cursor = page.next_cursor;
         }
+        if below.is_empty() {
+            break;
+        }
+        folders.extend(below.iter().cloned());
+        listed = try_join_all(below.iter().map(|folder| list_folder(api, root, folder, slots)))
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
     }
     let (mut deleted_here, mut others) = (Vec::new(), Vec::new());
     for (path, hash) in files {
@@ -1746,6 +1801,7 @@ pub(super) async fn delete_folder(
 
     if !a_file && others.is_empty() {
         let version = row.server_version;
+        let _slot = slots.acquire().await?;
         let answer = api
             .call(|snap| async move { snap.delete_file(&root.server_root_id, dir, version, root.is_mount()).await })
             .await?;

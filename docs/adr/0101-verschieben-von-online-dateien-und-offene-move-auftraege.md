@@ -418,8 +418,10 @@ Pull entfernte sie dann lokal.
 
 - Steht am Pfad wieder ein Ordner, ist die Ordnerzeile nicht gelöscht
   (`Verdict::Present`). Die alten Dateien werden einzeln gelöscht, mit Version.
-- Ordner-Löschungen laufen nach allem anderen eines Schubs, einzeln, die
-  äußersten zuerst. Währenddessen wird nichts hochgeladen. Eine Löschung
+- Ordner-Löschungen laufen nach allem anderen eines Schubs, die äußersten
+  zuerst. Ordner, die nicht ineinander liegen, laufen nebeneinander (bis zu 8),
+  ebenso die Listen einer Ebene; höchstens 8 Anfragen sind gleichzeitig
+  unterwegs. Währenddessen wird nichts hochgeladen. Eine Löschung
   beantwortet die vorgemerkten Ordner darunter mit: eine `DELETE`-Anfrage je
   Baum, eine Liste je Ordner darin, ein `stat`.
 - Wird der Schub unterbrochen oder schlägt eine Anfrage fehl, bleibt die Zeile

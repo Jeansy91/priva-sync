@@ -3845,7 +3845,7 @@ async fn a_folder_delete_goes_as_one_when_the_server_has_only_what_was_deleted()
     let folder = w.delete_mock("/ziel").await;
 
     let row = w.db.get_file("root-1", "/ziel").unwrap().unwrap();
-    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row).await.unwrap();
+    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row, &tokio::sync::Semaphore::new(8)).await.unwrap();
 
     assert_eq!(done, moves::FolderDelete::Deleted);
     folder.assert_async().await;
@@ -3864,7 +3864,7 @@ async fn a_folder_delete_takes_no_file_along_that_was_not_deleted_here() {
     let delete = w.no_delete().await;
 
     let row = w.db.get_file("root-1", "/ziel").unwrap().unwrap();
-    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row).await.unwrap();
+    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row, &tokio::sync::Semaphore::new(8)).await.unwrap();
 
     assert_eq!(done, moves::FolderDelete::Kept);
     delete.assert_async().await;
@@ -3884,7 +3884,7 @@ async fn a_folder_delete_waits_for_what_is_queued_below_it() {
     let delete = w.no_delete().await;
 
     let row = w.db.get_file("root-1", "/ziel").unwrap().unwrap();
-    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row).await.unwrap();
+    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row, &tokio::sync::Semaphore::new(8)).await.unwrap();
 
     assert_eq!(done, moves::FolderDelete::Waits);
     delete.assert_async().await;
@@ -3906,7 +3906,7 @@ async fn a_folder_delete_answers_the_folders_below_it() {
     let row = w.db.get_file("root-1", "/ziel").unwrap().unwrap();
 
     // An abort or an error half-way: nothing is forgotten.
-    assert!(moves::delete_folder(&w.db, &w.api, &w.root, &row).await.is_err());
+    assert!(moves::delete_folder(&w.db, &w.api, &w.root, &row, &tokio::sync::Semaphore::new(8)).await.is_err());
     assert_eq!(w.db.list_pending_batch("root-1", 10).unwrap().len(), 2);
 
     let list = w.server.mock("GET", FILES)
@@ -3916,7 +3916,7 @@ async fn a_folder_delete_answers_the_folders_below_it() {
         .expect(1)
         .create_async().await;
     let folder = w.delete_mock("/ziel").await;
-    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row).await.unwrap();
+    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row, &tokio::sync::Semaphore::new(8)).await.unwrap();
 
     assert_eq!(done, moves::FolderDelete::Deleted);
     list.assert_async().await;
@@ -3948,7 +3948,7 @@ async fn a_folder_delete_takes_along_excluded_files_the_server_has() {
     let folder = w.delete_mock("/ziel").await;
 
     let row = w.db.get_file("root-1", "/ziel").unwrap().unwrap();
-    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row).await.unwrap();
+    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row, &tokio::sync::Semaphore::new(8)).await.unwrap();
 
     assert_eq!(done, moves::FolderDelete::Deleted);
     folder.assert_async().await;
@@ -3972,4 +3972,112 @@ async fn an_online_file_gets_its_row_back_from_the_new_file_at_its_path_before_t
     moves::prepare_upload_batch(&w.db, &*w.fs, &w.root, &mut batch);
 
     assert!(batch.iter().all(|r| r.path != "/a"), "{batch:?}");
+}
+
+/// Folders that are not inside one another are deleted side by side, at most
+/// [`moves::FOLDER_DELETES`] requests at a time, and so are the listings below
+/// one of them; a folder inside another is answered by that one's delete.
+#[tokio::test]
+async fn independent_folder_deletes_run_side_by_side() {
+    let w = World::new().await;
+    let tops: Vec<String> = (0..12).map(|i| format!("/t{i:02}")).collect();
+    for dir in tops.iter().cloned().chain(tops.iter().map(|t| format!("{t}/sub"))) {
+        w.folder(&dir, true);
+        w.db.set_status("root-1", &dir, SyncStatus::PendingDelete).unwrap();
+    }
+    for top in &tops {
+        std::fs::remove_dir_all(w.abs(top)).unwrap();
+    }
+    let (url, seen) = slow_server();
+    let (api, _api_db) = crate::api::authed_for(url, "token");
+    let slots = tokio::sync::Semaphore::new(moves::FOLDER_DELETES);
+    let rows = w.db.list_pending_batch("root-1", 100).unwrap();
+    assert_eq!(rows.len(), 24);
+
+    moves::delete_outermost_first(rows, || false, |row| {
+        let (w, api, slots) = (&w, &api, &slots);
+        async move {
+            if w.db.get_file("root-1", &row.path).unwrap().is_some() {
+                let done = moves::delete_folder(&w.db, api, &w.root, &row, slots).await.unwrap();
+                assert_eq!(done, moves::FolderDelete::Deleted);
+            }
+        }
+    })
+    .await;
+
+    let seen = seen.lock().unwrap();
+    let count = |start: &str| seen.requests.iter().filter(|r| r.starts_with(start)).count();
+    assert_eq!((count("POST"), count("GET"), count("DELETE")), (12, 24, 12), "{:?}", seen.requests);
+    assert!(seen.most > 1 && seen.most <= moves::FOLDER_DELETES, "{} at once", seen.most);
+    assert!(w.db.list_pending_batch("root-1", 100).unwrap().is_empty());
+}
+
+#[derive(Default)]
+struct Seen {
+    requests: Vec<String>,
+    now:      usize,
+    most:     usize,
+}
+
+/// Answers each request after a moment: a folder named `t..` has one folder
+/// `sub`, which is empty.
+fn slow_server() -> (String, Arc<std::sync::Mutex<Seen>>) {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(Seen::default()));
+    let shared = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let seen = shared.clone();
+            std::thread::spawn(move || -> Option<()> {
+                let mut reader = BufReader::new(stream.try_clone().ok()?);
+                let mut out = stream;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).ok()? == 0 {
+                        return Some(());
+                    }
+                    let mut length = 0;
+                    loop {
+                        let mut header = String::new();
+                        reader.read_line(&mut header).ok()?;
+                        let Some((name, value)) = header.trim_end().split_once(':') else { break };
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().ok()?;
+                        }
+                    }
+                    reader.read_exact(&mut vec![0; length]).ok()?;
+                    {
+                        let mut seen = seen.lock().unwrap();
+                        seen.requests.push(line.trim().to_string());
+                        seen.now += 1;
+                        seen.most = seen.most.max(seen.now);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    seen.lock().unwrap().now -= 1;
+                    let (status, reply) = if line.starts_with("DELETE") {
+                        (204, String::new())
+                    } else if line.starts_with("POST") {
+                        (200, r#"{"results":[]}"#.to_string())
+                    } else {
+                        let asked = line.split("path=").nth(1)?.split(['&', ' ']).next()?;
+                        let dir = urlencoding::decode(asked).ok()?;
+                        let entries = if dir.ends_with("/sub") {
+                            serde_json::json!([])
+                        } else {
+                            serde_json::json!([{"path": format!("{dir}/sub"), "is_dir": true}])
+                        };
+                        (200, serde_json::json!({"entries": entries, "next_cursor": ""}).to_string())
+                    };
+                    let text = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    out.write_all(text.as_bytes()).ok()?;
+                }
+            });
+        }
+    });
+    (url, seen)
 }

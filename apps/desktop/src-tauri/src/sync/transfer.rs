@@ -772,16 +772,19 @@ impl SyncEngine {
             }
         }
 
-        // One at a time, with nothing else in flight. Outermost first: its
-        // delete answers those of the folders below. Skipped ones stay queued.
-        let mut folders = std::mem::take(&mut *folder_deletes.lock().unwrap_or_else(|e| e.into_inner()));
-        folders.sort_by_key(|f: &crate::db::LocalFile| f.path.matches('/').count());
-        for folder in folders {
-            if preempted || root_is_skipped(&self.db, &root.id) {
-                break;
-            }
-            self.delete_folder_row(root, &folder).await;
-        }
+        // With nothing else in flight. Outermost first: a delete answers those
+        // of the folders below. Skipped ones stay queued.
+        let folders = std::mem::take(&mut *folder_deletes.lock().unwrap_or_else(|e| e.into_inner()));
+        let slots = tokio::sync::Semaphore::new(moves::FOLDER_DELETES);
+        moves::delete_outermost_first(
+            folders,
+            || preempted || root_is_skipped(&self.db, &root.id),
+            |folder| {
+                let slots = &slots;
+                async move { self.delete_folder_row(root, &folder, slots).await }
+            },
+        )
+        .await;
 
         // Carry this batch's tally into the next one, so the bar continues
         // instead of restarting. Cleared by `process_uploads` once the root's
@@ -798,7 +801,9 @@ impl SyncEngine {
         Ok(preempted)
     }
 
-    async fn delete_folder_row(&self, root: &SyncRootEntry, folder: &crate::db::LocalFile) {
+    async fn delete_folder_row(
+        &self, root: &SyncRootEntry, folder: &crate::db::LocalFile, slots: &tokio::sync::Semaphore,
+    ) {
         // Gone with a folder above it.
         if matches!(self.db.get_file(&root.id, &folder.path), Ok(None)) {
             return;
@@ -813,7 +818,7 @@ impl SyncEngine {
             }
             return;
         }
-        match moves::delete_folder(&self.db, &self.api, root, folder).await {
+        match moves::delete_folder(&self.db, &self.api, root, folder, slots).await {
             Ok(moves::FolderDelete::Deleted) => {
                 if delete_reached_server(folder) {
                     if let Ok(mut v) = self.transfers.lock() {

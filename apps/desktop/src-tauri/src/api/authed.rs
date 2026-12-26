@@ -10,9 +10,11 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use tokio::sync::RwLock as AsyncLock;
+use tracing::info;
 
 use crate::db::LocalDb;
 use super::{with_auth_retry, ApiClient, ApiSnapshot};
@@ -46,14 +48,14 @@ impl AuthedApi {
         Fut: Future<Output = Result<T>>,
     {
         let op = &op;
-        with_auth_retry(
+        timed::<T, F, _>(with_auth_retry(
             &self.client, &self.db,
             || (self.on_session_expired)(),
             || async move {
                 let snap = self.client.read().await.snapshot()?;
                 op(snap).await
             },
-        ).await
+        )).await
     }
 
     /// [`Self::call`] for the requests that live on [`ApiClient`] itself.
@@ -64,12 +66,33 @@ impl AuthedApi {
         F:   Fn(Arc<AsyncLock<ApiClient>>) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        with_auth_retry(
+        timed::<T, F, _>(with_auth_retry(
             &self.client, &self.db,
             || (self.on_session_expired)(),
             || op(self.client.clone()),
-        ).await
+        )).await
     }
+}
+
+/// A server call taking this long is logged.
+const SLOW_CALL: Duration = Duration::from_secs(2);
+
+/// Await `call`, and say so when it was slow: by what it answers (`T`) and the
+/// code asking (`Op`), which name the request without a file name in it. The
+/// time includes waiting for the client and a refresh of the token.
+async fn timed<T, Op, C: Future>(call: C) -> C::Output {
+    let started = Instant::now();
+    let answer = call.await;
+    let took = started.elapsed();
+    if took >= SLOW_CALL {
+        info!(
+            "slow server call: {:.1} s for {} asked by {}",
+            took.as_secs_f64(),
+            std::any::type_name::<T>(),
+            std::any::type_name::<Op>(),
+        );
+    }
+    answer
 }
 
 #[cfg(test)]
