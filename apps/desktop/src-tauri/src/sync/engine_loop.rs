@@ -226,6 +226,14 @@ impl SyncEngine {
             safety_net_timer.tick().await; // consume immediate first tick
 
             loop {
+                // The session can end while this loop runs. Back to the outer
+                // loop, which reports "unauthenticated" and waits for a login;
+                // the full walk after that covers what the watcher missed.
+                if !self.api.is_authenticated().await {
+                    info!("session ended, sync paused until the next login");
+                    break;
+                }
+
                 tokio::select! {
                     // ── Periodic full sync ────────────────────────────────────
                     _ = poll_timer.tick() => {

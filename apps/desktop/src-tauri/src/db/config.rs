@@ -75,14 +75,22 @@ impl LocalDb {
     /// stored before the issuer was recorded count as issued by the persisted
     /// `server_url`. A mismatch yields `None`: never send a token to a server
     /// other than the one that issued it.
-    pub fn refresh_token_for(&self, base_url: &str) -> Option<String> {
-        let token = self.config_get("refresh_token").ok().flatten().filter(|t| !t.is_empty())?;
-        let issuer = self.config_get(REFRESH_ISSUER_KEY).ok().flatten()
-            .filter(|o| !o.is_empty())
-            .or_else(|| self.config_get("server_url").ok().flatten())?;
-        let same = crate::public_url::normalize_public_url(&issuer)
-            == crate::public_url::normalize_public_url(base_url);
-        same.then_some(token)
+    ///
+    /// `Err` means the token could not be read (e.g. the credential store did
+    /// not answer), which says nothing about whether there is one.
+    pub fn refresh_token_for(&self, base_url: &str) -> Result<Option<String>> {
+        let Some(token) = self.config_get("refresh_token")?.filter(|t| !t.is_empty()) else {
+            return Ok(None);
+        };
+        let issuer = match self.config_get(REFRESH_ISSUER_KEY)?.filter(|o| !o.is_empty()) {
+            Some(issuer) => Some(issuer),
+            None         => self.config_get("server_url")?,
+        };
+        let same = issuer.is_some_and(|issuer| {
+            crate::public_url::normalize_public_url(&issuer)
+                == crate::public_url::normalize_public_url(base_url)
+        });
+        Ok(same.then_some(token))
     }
 
     /// Drop both auth tokens and the refresh token's issuer.

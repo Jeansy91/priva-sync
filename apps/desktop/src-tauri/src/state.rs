@@ -437,10 +437,13 @@ fn server_changed(previous: &str, new_url: &str) -> bool {
 pub(crate) async fn end_session(db: &LocalDb, api: &RwLock<ApiClient>) {
     {
         let client = api.read().await;
-        if let Some(rt) = db.refresh_token_for(&client.base_url) {
-            if let Err(e) = client.logout_remote(&rt).await {
-                tracing::warn!("server-side logout failed (token is dropped locally anyway): {e:#}");
-            }
+        let revoked = match db.refresh_token_for(&client.base_url) {
+            Ok(Some(rt)) => client.logout_remote(&rt).await,
+            Ok(None)     => Ok(()),
+            Err(e)       => Err(e),
+        };
+        if let Err(e) = revoked {
+            tracing::warn!("server-side logout failed (token is dropped locally anyway): {e:#}");
         }
     }
     api.write().await.clear_token();
@@ -486,7 +489,7 @@ mod tests {
         revoke.assert_async().await;
         assert!(db.config_get("refresh_token").unwrap().unwrap_or_default().is_empty());
         assert!(db.config_get("access_token").unwrap().unwrap_or_default().is_empty());
-        assert!(db.refresh_token_for(&server.url()).is_none());
+        assert!(db.refresh_token_for(&server.url()).unwrap().is_none());
         assert!(api.read().await.access_token.is_none());
     }
 
@@ -499,7 +502,7 @@ mod tests {
 
         end_session(&db, &api).await;
 
-        assert!(db.refresh_token_for("http://127.0.0.1:9").is_none());
+        assert!(db.refresh_token_for("http://127.0.0.1:9").unwrap().is_none());
     }
 
     // A refresh token issued by server A must never be sent to server B, not
@@ -510,14 +513,14 @@ mod tests {
         let hit = other.mock("POST", mockito::Matcher::Any).with_status(204).expect(0).create_async().await;
         let db = test_db();
         db.store_refresh_token("rt-a", "https://a.example.org").unwrap();
-        assert_eq!(db.refresh_token_for("https://a.example.org/").as_deref(), Some("rt-a"));
-        assert!(db.refresh_token_for(&other.url()).is_none());
+        assert_eq!(db.refresh_token_for("https://a.example.org/").unwrap().as_deref(), Some("rt-a"));
+        assert!(db.refresh_token_for(&other.url()).unwrap().is_none());
 
         let api = client_for(other.url());
         end_session(&db, &api).await;
 
         hit.assert_async().await;
-        assert!(db.refresh_token_for("https://a.example.org").is_none(), "tokens are dropped regardless");
+        assert!(db.refresh_token_for("https://a.example.org").unwrap().is_none(), "tokens are dropped regardless");
     }
 
     #[test]

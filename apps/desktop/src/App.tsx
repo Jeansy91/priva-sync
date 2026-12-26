@@ -47,8 +47,20 @@ export default function App() {
     // Subscribe to Rust events.
     // The event payload is already the full SyncStatus object — use it directly
     // without a second getSyncStatus() call to avoid race conditions.
+    let configFetchInFlight = false;
     const unlistenStatus = onSyncStatusChanged((status) => {
       setStatus(status);
+
+      // The backend can restore or lose a session without the config being
+      // re-read (or the initial read can fail). The engine re-emits its status
+      // regularly, so a disagreement heals on one of the next events.
+      const loggedIn = useAppStore.getState().config?.is_logged_in ?? false;
+      if ((status.status !== "unauthenticated") === loggedIn || configFetchInFlight) return;
+      configFetchInFlight = true;
+      cmd.getConfig()
+        .then(setConfig)
+        .catch(console.error)
+        .finally(() => { configFetchInFlight = false; });
     });
 
     const unlistenConflict = onSyncConflict((evt) => {

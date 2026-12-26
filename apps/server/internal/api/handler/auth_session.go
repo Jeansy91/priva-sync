@@ -339,7 +339,12 @@ func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 	}
 
 	user, err := h.users.FindByID(r.Context(), tokenRecord.UserID)
-	if err != nil || !user.IsActive {
+	// A 401 ends the client's session, so a failed lookup must not look like one.
+	if err != nil && !errors.Is(err, repository.ErrNotFound) {
+		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+		return
+	}
+	if err != nil || user == nil || !user.IsActive {
 		writeError(w, http.StatusUnauthorized, ErrInvalidRefreshToken, "invalid refresh token")
 		return
 	}

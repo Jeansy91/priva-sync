@@ -92,13 +92,18 @@ fn signature(lang: &str, roots: &[SyncRootEntry], update_version: Option<&str>) 
 }
 
 /// Renders the status line and the conflict entry for the current DB state.
+/// Being signed out or offline (the engine's last status, persisted by the
+/// listener in `main.rs`) takes precedence on the status line.
 /// Returns `(status_label, conflicts_label, conflict_count)`.
 fn labels(db: &LocalDb, lang: &str) -> (String, String, usize) {
     let pending = db.list_pending_all().unwrap_or_default();
     let conflict_count = pending.iter().filter(|f| f.sync_status == SyncStatus::Conflict).count();
     let pending_count  = pending.len() - conflict_count;
 
-    let status_label = if conflict_count > 0 {
+    let last_status = db.config_get("tray_last_status").ok().flatten().unwrap_or_default();
+    let status_label = if last_status == "unauthenticated" || last_status == "offline" {
+        tooltip(&last_status, lang)
+    } else if conflict_count > 0 {
         rust_i18n::t!("tray.status.conflicts", locale = lang, count = conflict_count).into_owned()
     } else if pending_count > 0 {
         rust_i18n::t!("tray.status.syncing",   locale = lang, count = pending_count).into_owned()
@@ -357,6 +362,28 @@ mod tests {
         assert_eq!(status, rust_i18n::t!("tray.status.conflicts", locale = "en", count = 1));
         assert_eq!(conflicts, rust_i18n::t!("tray.conflicts.show", locale = "en", count = 1));
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn labels_put_signed_out_and_offline_above_the_db_state() {
+        let db = LocalDb::open(":memory:").unwrap();
+        db.upsert_sync_root("r1", "R", "/r", "srv", "eager", false, ROOT_KIND_OWNED).unwrap();
+        db.upsert_file("r1", "/e", 1, 1, b"h", SyncStatus::Conflict, None).unwrap();
+
+        for (last, key) in [
+            ("unauthenticated", "tray.tooltip.unauthenticated"),
+            ("offline",         "tray.tooltip.offline"),
+        ] {
+            db.config_set("tray_last_status", last).unwrap();
+            let (status, conflicts, count) = labels(&db, "en");
+            assert_eq!(status, rust_i18n::t!(key, locale = "en"));
+            assert_eq!(conflicts, rust_i18n::t!("tray.conflicts.show", locale = "en", count = 1));
+            assert_eq!(count, 1);
+        }
+
+        db.config_set("tray_last_status", "idle").unwrap();
+        let (status, _, _) = labels(&db, "en");
+        assert_eq!(status, rust_i18n::t!("tray.status.conflicts", locale = "en", count = 1));
     }
 
     #[test]
