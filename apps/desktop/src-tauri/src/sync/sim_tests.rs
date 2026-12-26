@@ -162,6 +162,7 @@ impl Server {
         for j in gone {
             let seq = self.next();
             (self.rows[j].deleted, self.rows[j].seq) = (true, seq);
+            self.rows[j].version += i64::from(!self.rows[j].is_dir);
         }
         (204, String::new())
     }
@@ -336,6 +337,9 @@ struct Ops {
     /// Once the client is quiet, another client deletes or changes a file the
     /// user may just have written to unnoticed.
     other_client:  bool,
+    /// Folders are replaced: one deleted, and at once another one renamed, or
+    /// made anew with the same names, in its place.
+    replace_folder: bool,
 }
 
 /// What became of a live entry.
@@ -361,6 +365,8 @@ struct Case {
     _area:    tempfile::TempDir,
     base:     PathBuf,
     bin:      PathBuf,
+    /// Outside of where files are looked for.
+    deleted:  tempfile::TempDir,
     db:       Arc<LocalDb>,
     fs:       Arc<FakeFs>,
     root:     SyncRootEntry,
@@ -446,9 +452,9 @@ impl Case {
         let (hold, requests) = tokio::sync::mpsc::unbounded_channel();
         *server.lock().unwrap() = Server { old: rng.chance(50), hold: ops.in_flight.then_some(hold), ..Server::default() };
         let mut case = Self {
-            _area: area, base, bin, db, fs, root, server, api,
+            _area: area, deleted: crate::test_support::temp_dir(), base, bin, db, fs, root, server, api,
             removes: Default::default(), intended: BTreeMap::new(), events: VecDeque::new(),
-            faults: Vec::new(), loose: ops.folder_rename || ops.in_flight, cursor: 0, ops, users: 0, retry: Vec::new(), names: 0, rng, log: Vec::new(),
+            faults: Vec::new(), loose: ops.folder_rename || ops.in_flight || ops.replace_folder, cursor: 0, ops, users: 0, retry: Vec::new(), names: 0, rng, log: Vec::new(),
             others: false,
             late: Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1), keep: Rng(seed.wrapping_mul(0x9FB2_1C65_1E98_DF25) | 1),
             race: Rng(seed.wrapping_mul(0x8CB9_2BA7_2F3D_8DD7) | 1), racing: None, raced: Vec::new(), legacy: Vec::new(), struck: false,
@@ -579,6 +585,9 @@ impl Case {
 
     fn user_op(&mut self, ops: Ops) {
         let files = self.files();
+        if ops.replace_folder && self.keep.chance(40) && self.replace_folder() {
+            return;
+        }
         let kind = self.rng.below(if ops.folder_rename { 10 } else { 9 });
         match kind {
             0 | 1 => {
@@ -687,6 +696,53 @@ impl Case {
                 }
             }
         }
+    }
+
+    /// `rmtree(to)`, then `from` takes its name, or a new folder with files of
+    /// the same names does.
+    fn replace_folder(&mut self) -> bool {
+        let present: Vec<&str> = FOLDERS.iter().copied()
+            .filter(|d| self.intended.keys().any(|k| under(k, d)))
+            .collect();
+        // Only a folder with a row: a walk does not see one without vanish.
+        let synced: Vec<&str> = present.iter().copied()
+            .filter(|d| self.db.get_file("root-1", d).unwrap().is_some())
+            .collect();
+        let Some(to) = self.keep.pick(&synced) else { return false };
+        let others: Vec<&str> = synced.iter().copied().filter(|d| *d != to).collect();
+        let from = self.keep.pick(&others).filter(|_| self.keep.chance(60));
+        let old: Vec<String> = self.intended.keys().filter(|k| under(k, to)).cloned().collect();
+        for path in &old {
+            self.intended.remove(path);
+            self.events.push_back(Event::Deleted(path.clone()));
+        }
+        // Gone for good, as far as the client can find out. Kept elsewhere, as
+        // the test host would give their ids to the next new files.
+        self.names += 1;
+        std::fs::rename(self.abs(to), self.deleted.path().join(format!("{}", self.names))).unwrap();
+        self.events.push_back(Event::Deleted(to.into()));
+        if let Some(from) = from {
+            self.log.push(format!("user: replace folder {to} by {from}"));
+            std::fs::rename(self.abs(from), self.abs(to)).unwrap();
+            let moved: Vec<String> = self.intended.keys().filter(|k| under(k, from)).cloned().collect();
+            for path in &moved {
+                let content = self.intended.remove(path).unwrap();
+                self.intended.insert(format!("{to}{}", &path[from.len()..]), content);
+            }
+            self.renamed(from, to);
+        } else {
+            self.log.push(format!("user: replace folder {to} by a new one"));
+            std::fs::create_dir_all(self.abs(to)).unwrap();
+            self.events.push_back(Event::Came(to.into()));
+            for path in old {
+                let content = self.content();
+                self.log.push(format!("user: create {path} {}", String::from_utf8_lossy(&content)));
+                self.write(&path, &content);
+                self.intended.insert(path.clone(), content);
+                self.events.push_back(Event::Upload(path));
+            }
+        }
+        true
     }
 
     /// Now and then a file replaces another while the client is in the middle
@@ -883,6 +939,13 @@ impl Case {
         moves::prepare_upload_batch(&self.db, &*self.fs, &self.root, &mut batch);
         let held = moves::held_paths(&self.db, "root-1").unwrap();
         batch.retain(|f| !moves::is_held(&held, &f.path));
+        // Uploads and deletions run next to each other: any order.
+        if self.ops.replace_folder {
+            for i in (1..batch.len()).rev() {
+                batch.swap(i, self.flight.below(i + 1));
+            }
+        }
+        let mut folders = Vec::new();
         for file in batch {
             // As `upload_one` does it.
             if !file.is_dir && file.sync_status != SyncStatus::PendingDelete && moves::now_held(&self.db, "root-1", &file.path) {
@@ -890,6 +953,11 @@ impl Case {
             }
             let path = self.abs(&file.path);
             if file.sync_status == SyncStatus::PendingDelete || !path.exists() {
+                // After the rest, with nothing sent meanwhile.
+                if file.is_dir {
+                    folders.push(file);
+                    continue;
+                }
                 if !moves::may_delete(&self.db, &*self.fs, &self.root, &file) {
                     self.db.set_status("root-1", &file.path, SyncStatus::Disappeared).unwrap();
                     continue;
@@ -974,6 +1042,21 @@ impl Case {
                         self.log.push(format!("CONFLICT uploading {} (server at {version})", file.path));
                     }
                 }
+            }
+        }
+        folders.sort_by_key(|f| f.path.matches('/').count());
+        for folder in folders {
+            if self.db.get_file("root-1", &folder.path).unwrap().is_none() {
+                continue;
+            }
+            if !moves::may_delete(&self.db, &*self.fs, &self.root, &folder) {
+                self.db.set_status("root-1", &folder.path, SyncStatus::Disappeared).unwrap();
+                continue;
+            }
+            let (db, api, root) = (self.db.clone(), self.api.clone(), self.root.clone());
+            let row = folder.clone();
+            if let Err(e) = self.while_asked(async move { moves::delete_folder(&db, &api, &root, &row).await }).await {
+                self.log.push(format!("delete {} failed: {e}", folder.path));
             }
         }
     }
@@ -1652,6 +1735,21 @@ fn random_scenarios_by_events_alone_with_folder_renames_and_requests_in_flight_k
 #[test]
 fn what_another_client_does_never_takes_an_unnoticed_edit() {
     random_scenarios(Ops { other_client: true, ..Ops::default() });
+}
+
+#[test]
+fn random_scenarios_replacing_folders_keep_every_content() {
+    random_scenarios(Ops { replace_folder: true, ..Ops::default() });
+}
+
+#[test]
+fn random_scenarios_by_events_alone_replacing_folders_keep_every_content() {
+    random_scenarios(Ops { replace_folder: true, events_only: true, ..Ops::default() });
+}
+
+#[test]
+fn random_scenarios_replacing_folders_with_requests_in_flight_keep_every_content() {
+    random_scenarios(Ops { replace_folder: true, in_flight: true, ..Ops::default() });
 }
 
 fn random_scenarios(ops: Ops) {

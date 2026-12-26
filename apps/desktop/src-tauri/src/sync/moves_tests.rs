@@ -3794,3 +3794,182 @@ async fn a_walk_leaves_a_staged_server_delete_staged() {
 
     assert!(!w.abs("/a.bin").exists());
 }
+
+// ── a folder deleted and another one renamed onto its name ───────────────────
+
+impl World {
+    /// `rmtree(ziel); rename(quelle, ziel)` with the same names inside, as the
+    /// watcher reports the removal under load.
+    fn replace_a_folder(&self) {
+        for dir in ["/ziel", "/quelle"] {
+            self.folder(dir, true);
+            self.folder(&format!("{dir}/sub"), true);
+            self.hydrated(&format!("{dir}/a.txt"));
+            self.hydrated(&format!("{dir}/sub/b.txt"));
+        }
+        std::fs::rename(self.abs("/ziel"), self.tmp.path().join("deleted")).unwrap();
+        self.mv("/quelle", "/ziel");
+        for rel in ["/ziel/a.txt", "/ziel/sub/b.txt", "/ziel/sub", "/ziel"] {
+            self.gone(rel);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_folder_that_stands_again_at_the_name_of_a_deleted_one_is_not_deleted() {
+    let w = World::new().await;
+    w.replace_a_folder();
+
+    for _ in 0..3 {
+        moves::resolve_vacated(&w.db, &*w.fs, &w.root).unwrap();
+    }
+
+    let batch = w.db.list_pending_batch("root-1", 100).unwrap();
+    let folders: Vec<_> = batch.iter()
+        .filter(|r| r.is_dir && r.sync_status == SyncStatus::PendingDelete && r.path.starts_with("/ziel"))
+        .filter(|r| moves::may_delete(&w.db, &*w.fs, &w.root, r))
+        .map(|r| r.path.clone())
+        .collect();
+    assert_eq!(folders, Vec::<String>::new(), "a DELETE of a folder takes all it holds by then");
+}
+
+#[tokio::test]
+async fn a_folder_delete_goes_as_one_when_the_server_has_only_what_was_deleted() {
+    let mut w = World::new().await;
+    w.folder("/ziel", true);
+    w.hydrated("/ziel/a.txt");
+    std::fs::remove_dir_all(w.abs("/ziel")).unwrap();
+    w.db.set_status("root-1", "/ziel", SyncStatus::PendingDelete).unwrap();
+    let _stat = w.stat_mock(&["/ziel"], &[]).await;
+    let _list = w.lists("/ziel/a.txt", "content of /ziel/a.txt").await;
+    let folder = w.delete_mock("/ziel").await;
+
+    let row = w.db.get_file("root-1", "/ziel").unwrap().unwrap();
+    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row).await.unwrap();
+
+    assert_eq!(done, moves::FolderDelete::Deleted);
+    folder.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_folder_delete_takes_no_file_along_that_was_not_deleted_here() {
+    let mut w = World::new().await;
+    w.folder("/ziel", true);
+    w.hydrated("/ziel/a.txt");
+    std::fs::remove_dir_all(w.abs("/ziel")).unwrap();
+    w.db.set_status("root-1", "/ziel", SyncStatus::PendingDelete).unwrap();
+    let _stat = w.stat_mock(&["/ziel"], &[]).await;
+    // Another device has written to the file since.
+    let _list = w.lists("/ziel/a.txt", "newer").await;
+    let delete = w.no_delete().await;
+
+    let row = w.db.get_file("root-1", "/ziel").unwrap().unwrap();
+    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row).await.unwrap();
+
+    assert_eq!(done, moves::FolderDelete::Kept);
+    delete.assert_async().await;
+    assert!(w.db.get_file("root-1", "/ziel").unwrap().is_none());
+    let again: Vec<String> = w.db.list_due_failed_server_changes(i64::MAX).unwrap().into_iter().map(|c| c.server_path).collect();
+    assert!(again.contains(&"/ziel/a.txt".to_string()) && again.contains(&"/ziel".to_string()), "{again:?}");
+}
+
+#[tokio::test]
+async fn a_folder_delete_waits_for_what_is_queued_below_it() {
+    let mut w = World::new().await;
+    w.folder("/ziel", true);
+    w.hydrated("/ziel/a.txt");
+    std::fs::remove_dir_all(w.abs("/ziel")).unwrap();
+    w.db.set_status("root-1", "/ziel", SyncStatus::PendingDelete).unwrap();
+    w.db.set_status("root-1", "/ziel/a.txt", SyncStatus::PendingDelete).unwrap();
+    let delete = w.no_delete().await;
+
+    let row = w.db.get_file("root-1", "/ziel").unwrap().unwrap();
+    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row).await.unwrap();
+
+    assert_eq!(done, moves::FolderDelete::Waits);
+    delete.assert_async().await;
+}
+
+/// One DELETE for a whole tree, a listing per folder, and the queued folders
+/// below are answered with it. Until then the rows stay queued.
+#[tokio::test]
+async fn a_folder_delete_answers_the_folders_below_it() {
+    let mut w = World::new().await;
+    for dir in ["/ziel", "/ziel/sub"] {
+        w.folder(dir, true);
+    }
+    std::fs::remove_dir_all(w.abs("/ziel")).unwrap();
+    for dir in ["/ziel", "/ziel/sub"] {
+        w.db.set_status("root-1", dir, SyncStatus::PendingDelete).unwrap();
+    }
+    let _stat = w.stat_mock(&["/ziel"], &[]).await;
+    let row = w.db.get_file("root-1", "/ziel").unwrap().unwrap();
+
+    // An abort or an error half-way: nothing is forgotten.
+    assert!(moves::delete_folder(&w.db, &w.api, &w.root, &row).await.is_err());
+    assert_eq!(w.db.list_pending_batch("root-1", 10).unwrap().len(), 2);
+
+    let list = w.server.mock("GET", FILES)
+        .match_query(Matcher::Any)
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::json!({"entries": [], "next_cursor": ""}).to_string())
+        .expect(1)
+        .create_async().await;
+    let folder = w.delete_mock("/ziel").await;
+    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row).await.unwrap();
+
+    assert_eq!(done, moves::FolderDelete::Deleted);
+    list.assert_async().await;
+    folder.assert_async().await;
+    assert!(w.db.list_pending_batch("root-1", 10).unwrap().is_empty());
+}
+
+/// Excluded files have no row here: they do not keep a deleted folder alive.
+#[tokio::test]
+async fn a_folder_delete_takes_along_excluded_files_the_server_has() {
+    let mut w = World::new().await;
+    w.db.set_ignore_patterns("*.log\nbuild/\n").unwrap();
+    w.folder("/ziel", true);
+    // An open conflict below holds nothing up either.
+    w.hydrated("/ziel/c.txt");
+    w.db.set_status("root-1", "/ziel/c.txt", SyncStatus::Conflict).unwrap();
+    std::fs::remove_dir_all(w.abs("/ziel")).unwrap();
+    w.db.set_status("root-1", "/ziel", SyncStatus::PendingDelete).unwrap();
+    let _stat = w.stat_mock(&["/ziel"], &[]).await;
+    let entries: Vec<_> = ["/ziel/trace.log", "/ziel/build/out.bin", "/ziel/~x.tmp"]
+        .iter()
+        .map(|p| serde_json::json!({"path": p, "id": "other", "content_hash": "00"}))
+        .collect();
+    let _list = w.server.mock("GET", FILES)
+        .match_query(Matcher::Any)
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::json!({"entries": entries, "next_cursor": ""}).to_string())
+        .create_async().await;
+    let folder = w.delete_mock("/ziel").await;
+
+    let row = w.db.get_file("root-1", "/ziel").unwrap().unwrap();
+    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row).await.unwrap();
+
+    assert_eq!(done, moves::FolderDelete::Deleted);
+    folder.assert_async().await;
+}
+
+/// The user moves an online-only file and puts another one at its path, the
+/// row takes the new file's identity (a walk the move ran into), and only then
+/// is the online file reported: it gets its row back, or the upload would go
+/// over the only copy of its content.
+#[tokio::test]
+async fn an_online_file_gets_its_row_back_from_the_new_file_at_its_path_before_the_upload() {
+    let w = World::new().await;
+    w.online("/a");
+    w.mv("/a", "/elsewhere");
+    std::fs::write(w.abs("/a"), "something else").unwrap();
+    w.db.set_status("root-1", "/a", SyncStatus::Pending).unwrap();
+    w.db.set_file_identity("root-1", "/a", &w.fs.identity(&w.abs("/a")).unwrap()).unwrap();
+
+    w.came("/elsewhere");
+    let mut batch = w.db.list_pending_batch("root-1", 10).unwrap();
+    moves::prepare_upload_batch(&w.db, &*w.fs, &w.root, &mut batch);
+
+    assert!(batch.iter().all(|r| r.path != "/a"), "{batch:?}");
+}
