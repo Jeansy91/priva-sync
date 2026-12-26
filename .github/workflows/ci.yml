@@ -80,6 +80,10 @@ jobs:
       - name: Verify events.gen.ts is in sync with Go structs
         run: make gen-events-check
 
+      - name: go vet
+        working-directory: apps/server
+        run: go vet ./...
+
       # ── Coverage gate ──────────────────────────────────────
       # Thresholds are measured baselines (2026-07-31), not target values --
       # see docs/development.md "Testabdeckung" + the coverage notes there. Raise only, never
@@ -150,6 +154,10 @@ jobs:
         if: always()
         run: pnpm --filter @privasync/api-client exec vitest run --coverage
 
+      - name: Type check all TypeScript packages
+        if: always()
+        run: pnpm --filter "@privasync/*" typecheck
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -172,6 +180,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch; the toolchain itself is pinned via RUST_TOOLCHAIN
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
 
       # Tauri v2 links against system WebKitGTK/GTK; without these the
       # `javascriptcore-rs-sys` build script fails at pkg-config and the whole
@@ -192,6 +201,12 @@ jobs:
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: apps/desktop/src-tauri -> target
+
+      # dead_code and unused_imports stay allowed: this is the Linux build, where
+      # the Windows-only code paths are compiled out and look unused.
+      - name: Run clippy
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings -A dead_code -A unused_imports
 
       - name: Install cargo-llvm-cov
         run: cargo install cargo-llvm-cov --version =0.9.4 --locked
@@ -273,14 +288,16 @@ jobs:
       - name: Install cargo-audit
         run: cargo install cargo-audit --version =0.23.0 --locked
 
+      # The unmaintained/yanked warnings are non-failing.
       - name: Run cargo audit
         working-directory: apps/desktop/src-tauri
-        # quick-xml RUSTSEC-2026-0194/0195 (attribute/namespace DoS) are pinned
-        # transitively by Tauri (plist ^0.38, tauri-winrt-notification ^0.37);
-        # 0.41 is not semver-reachable until upstream bumps. Tracked in ADR-0031.
-        # Every other advisory is fixed via `cargo update` (rustls-webpki,
-        # crossbeam-epoch); the 23 unmaintained/unsound warnings are non-failing.
-        run: cargo audit --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195
+        run: cargo audit
+
+      # The Explorer shell extension is its own crate with its own lockfile.
+      - name: Run cargo audit (shell extension)
+        if: always()
+        working-directory: apps/desktop/shell
+        run: cargo audit
 
   sec-node:
     runs-on: ubuntu-latest
