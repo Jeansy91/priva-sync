@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use mockito::{Matcher, ServerGuard};
 
 use super::predicates::detect_renames;
-use super::reconcile::{apply_tombstone, settled_by_rename};
+use super::reconcile::{apply_tombstone, save_unknown_file, settled_by_rename};
 use super::local_fs::SystemFs;
 use super::reconcile_incoming_delete::{settle_incoming_deletes, Taken};
 use super::ServerRemoves;
@@ -420,4 +420,20 @@ async fn a_local_move_onto_a_staged_path_is_not_flushed_away() {
     w.db.mark_pending_incoming_delete("r1", "/old.txt").unwrap();
     settle_incoming_deletes(&w.db, &SystemFs, &w.api, &w.removes, &w.root).await.unwrap();
     assert!(w.abs("/old.txt").exists(), "held until the server has the move");
+}
+
+/// An excluded file is never uploaded; the server's content must not be its end,
+/// not even on a read-only mount, which overwrites without a conflict.
+#[test]
+fn a_file_without_a_row_is_copied_aside_before_it_is_replaced() {
+    let tmp = temp_dir();
+    let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+    let file = tmp.path().join(".env");
+    std::fs::write(&file, b"local").unwrap();
+
+    let copy = save_unknown_file(&db, &SystemFs, "r1", "/.env", &file).unwrap().expect("a copy");
+    assert_eq!(std::fs::read(copy).unwrap(), b"local");
+
+    db.upsert_file("r1", "/.env", 5, 1, b"h", SyncStatus::Synced, None).unwrap();
+    assert!(save_unknown_file(&db, &SystemFs, "r1", "/.env", &file).unwrap().is_none());
 }

@@ -27,7 +27,7 @@ use crate::db::{LocalDb, SyncRootEntry};
 use super::{SyncEngine, match_disappeared_to_staged, MoveMatch};
 use super::local_fs::{LocalFs, SystemFs};
 use super::moves;
-use super::paths::resolve_row_path;
+use super::paths::{resolve_row_path, skip_linked_rel};
 use std::sync::Arc;
 
 impl SyncEngine {
@@ -65,7 +65,17 @@ pub(super) async fn resolve_disappeared_for_root(
 }
 
 fn join_staged(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry) -> anyhow::Result<()> {
-    let disappeared = db.list_disappeared(&root.id)?;
+    let mut disappeared = db.list_disappeared(&root.id)?;
+    // A link standing where the row was says nothing about a deletion
+    // (ADR-0105).
+    let base = std::path::Path::new(&root.local_path);
+    let mut linked = HashSet::new();
+    for d in &disappeared {
+        if skip_linked_rel(db, &root.id, base, &d.path)? {
+            linked.insert(d.path.clone());
+        }
+    }
+    disappeared.retain(|d| !linked.contains(&d.path));
     if disappeared.is_empty() {
         return Ok(());
     }
@@ -84,7 +94,6 @@ fn join_staged(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry) -> anyhow::
         // Still on disk under another spelling: the row was not deleted. A
         // file goes back to the upload check, which re-hashes it against
         // `server_hash`; a directory has nothing to compare.
-        let base = std::path::Path::new(&root.local_path);
         if !d.path.is_ascii() {
             match resolve_row_path(db, &root.id, base, &d.path).and_then(|p| p.try_exists()) {
                 Ok(true) => {

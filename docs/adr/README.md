@@ -132,4 +132,5 @@ Positive + negative Folgen, Aufwand, was später anders gemacht werden müsste.
 - [ADR-0100 — Icons aus SVG-Vorlagen, Tray-Icons in nativen Größen](0100-icons-aus-svg-vorlagen.md)
 - [ADR-0101 — Die Zeile folgt der Datei, der Server-Move bleibt als Auftrag offen](0101-verschieben-von-online-dateien-und-offene-move-auftraege.md)
 - [ADR-0102 — Ordner zusammenführen und Reihenfolge je Pfad in der Outbox](0102-ordner-zusammenfuehren-und-reihenfolge-je-pfad.md)
+- [ADR-0105 — Verknüpfungen werden nicht synchronisiert, ausgeschlossene Dateien bleiben liegen](0105-verknuepfungen-und-ausgeschlossene-dateien.md)
 - [ADR-0106 — Der Updater verlangt die Version in der Signatur](0106-updater-verlangt-signierte-version.md)

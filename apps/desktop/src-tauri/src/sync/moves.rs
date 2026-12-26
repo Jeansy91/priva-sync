@@ -28,7 +28,9 @@ use crate::db::{LocalDb, LocalFile, MoveOp, SyncRootEntry, SyncStatus};
 
 use super::ignore::IgnoreMatcher;
 use super::local_fs::{Held, find, LocalFs, Location, Stamp};
-use super::paths::{is_safe_server_path, relative_path, resolve_row_path, row_key};
+use super::paths::{
+    is_safe_server_path, relative_path, resolve_row_path, row_key, skip_linked_rel,
+};
 
 /// What became of the file of a row that is missing from its path.
 #[derive(Debug, PartialEq, Eq)]
@@ -1522,6 +1524,10 @@ pub(super) fn resolve_vacated(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEnt
             if !matches!(row.sync_status, SyncStatus::Disappeared | SyncStatus::PendingDelete) {
                 continue;
             }
+            // Behind a link now: forgotten, never deleted (ADR-0105).
+            if skip_linked_rel(db, &root.id, Path::new(&root.local_path), &row.path)? {
+                continue;
+            }
             let found = match verdict(db, fs, root, &row) {
                 Ok(found) => found,
                 Err(e) => {
@@ -1610,6 +1616,10 @@ pub(super) fn resolve_vacated(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEnt
 
 /// The last check before a DELETE leaves the client.
 pub(super) fn may_delete(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFile) -> bool {
+    let base = Path::new(&root.local_path);
+    if skip_linked_rel(db, &root.id, base, &row.path).unwrap_or(true) {
+        return false;
+    }
     if !fs.can_locate() {
         return true;
     }
@@ -2585,7 +2595,7 @@ async fn merge_on_server(db: &Arc<LocalDb>, api: &AuthedApi, root: &SyncRootEntr
                     }
                 }
                 None => {
-                    if row_abs(db, root, &here)?.is_file() && !crate::cloud_files::is_dehydrated(&row_abs(db, root, &here)?) {
+                    if row_abs(db, root, &here).is_ok_and(|p| p.is_file() && !crate::cloud_files::is_dehydrated(&p)) {
                         db.reset_to_new(&root.id, &here)?;
                     } else {
                         db.delete_file_record(&root.id, &here)?;

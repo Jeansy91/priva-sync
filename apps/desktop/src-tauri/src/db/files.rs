@@ -730,6 +730,18 @@ impl LocalDb {
         Ok(())
     }
 
+    /// Drop the rows at `path` and below it.
+    pub fn forget_subtree(&self, sync_root_id: &str, path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        // '0' is the character after '/': exact, unlike a case-folding LIKE.
+        conn.execute(
+            "DELETE FROM local_files WHERE sync_root_id = ?1
+                AND (path = ?2 OR (path > ?2 || '/' AND path < ?2 || '0'))",
+            params![sync_root_id, path],
+        )?;
+        Ok(())
+    }
+
     /// Rename a local file record after a successful server-side move.
     /// Updates `path` in-place so the DB stays consistent with the server.
     #[cfg(test)]
@@ -2221,6 +2233,7 @@ mod tests {
         assert!(got.last_error.is_none());
         assert!(got.next_retry_at.is_none());
     }
+
     #[test]
     fn a_staged_folder_counts_its_descendants_each_once() {
         let db = test_db();

@@ -25,6 +25,8 @@ mod failure;
 pub(crate) mod ignore;
 pub mod mount_commands;
 mod local_fs;
+#[cfg(all(test, unix))]
+mod link_tests;
 mod moves;
 #[cfg(windows)]
 pub(crate) use moves::{heal_version, hydration_target};

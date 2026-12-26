@@ -12,13 +12,16 @@ use anyhow::Result;
 use tracing::warn;
 use crate::api::{AuthedApi, PrefixMoveEvent, ServerFileEntry};
 use crate::db::{LocalDb, SyncRootEntry, SyncStatus};
-use super::ignore::IgnoreMatcher;
+use super::download::is_staging_name;
+use super::ignore::{is_system_junk, IgnoreMatcher};
 use super::local_fs::LocalFs;
 use super::moves::{self, has_local_change, read_unheld, Read};
 use super::retry_decide::{decide_retry_outcome, RetryOutcome};
 use super::RETRY_STAT_BATCH_SIZE;
 use super::{mark_server_initiated_remove, remove_local_entry, ServerRemoves};
-use super::paths::{canonicalize_server_path, make_conflict_path, resolve_row_path, row_key};
+use super::paths::{
+    canonicalize_server_path, make_conflict_path, resolve_row_path, row_key, skip_linked_rel,
+};
 use super::transfer::bulk_delete_should_trigger;
 
 /// What a pull cycle should do about its currently-staged
@@ -194,6 +197,11 @@ fn flush_incoming_deletes(
         if held.iter().any(|h| under(&row.path, h) || under(h, &row.path)) {
             continue;
         }
+        // Nothing is removed through a link, and its rows are let go
+        // (ADR-0105).
+        if skip_linked_rel(db, root_id, local_path, &row.path)? {
+            continue;
+        }
         // An unresolvable path leaves the row staged for the next pull.
         let abs = match resolve_row_path(db, root_id, local_path, &row.path) {
             Ok(abs) => abs,
@@ -238,21 +246,73 @@ fn flush_incoming_deletes(
                     }
                     None => Ok(None),
                 });
-            match rescued {
-                Ok(Some(rescued)) => outcome.rescued.extend(rescued),
+            let rescued = match rescued {
+                Ok(Some(rescued)) => rescued,
                 Ok(None) => continue,
                 Err(e) => {
                     warn!("incoming delete of '{}': not removed: {e:#}", row.path);
                     continue;
                 }
+            };
+            mark_server_initiated_remove(removes, root_id, &row.path);
+            let saved: HashSet<&str> = rescued.iter().map(|(rel, _)| rel.as_str()).collect();
+            let gone = remove_known(db, fs, removes, root_id, local_path, &abs, &saved)?;
+            if !gone {
+                // Without a row and not empty, the folder is not uploaded again.
+                warn!(
+                    "'{}' was deleted on the server; the folder stays for what is in it \
+                     but not synced",
+                    row.path,
+                );
             }
+            outcome.rescued.extend(rescued);
+        } else {
+            mark_server_initiated_remove(removes, root_id, &row.path);
+            remove_local_entry(&abs)?;
         }
-        mark_server_initiated_remove(removes, root_id, &row.path);
-        remove_local_entry(&abs)?;
         db.delete_file_record(root_id, &row.path)?;
         outcome.applied_paths.push(row.path);
     }
     Ok(outcome)
+}
+
+/// Remove from the folder `dir_abs` what the server had (it has a row), what
+/// has just been copied aside (`saved`), what holds no bytes here, system junk
+/// and downloads of this client. What the user excluded from sync was never
+/// there and stays, as do links, and with them the folders around them.
+/// Returns whether the folder is gone.
+fn remove_known(
+    db: &LocalDb, fs: &dyn LocalFs, removes: &ServerRemoves, root_id: &str, local_path: &Path,
+    dir_abs: &Path, saved: &HashSet<&str>,
+) -> Result<bool> {
+    let mut gone = false;
+    for entry in walkdir::WalkDir::new(dir_abs).contents_first(true) {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type();
+        if kind.is_dir() {
+            match std::fs::remove_dir(path) {
+                Ok(()) => gone = path == dir_abs,
+                Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                Err(e) => return Err(e.into()),
+            }
+        } else if kind.is_file() {
+            let rel = row_key(db, root_id, local_path, path)?;
+            let known = db.get_file(root_id, &rel)?.is_some()
+                || saved.contains(rel.as_str())
+                || fs.is_dehydrated(path)
+                || is_system_junk(&rel)
+                || entry.file_name().to_str().is_some_and(is_staging_name);
+            if !known {
+                continue;
+            }
+            mark_server_initiated_remove(removes, root_id, &rel);
+            std::fs::remove_file(path)?;
+            // Gone from here: a row left would read as a local deletion.
+            db.delete_file_record(root_id, &rel)?;
+        }
+    }
+    Ok(gone)
 }
 
 /// Read, before the gate is taken, every file a staged delete would remove and
@@ -317,10 +377,17 @@ fn changed_under(
         let rel = row_key(db, root_id, local_path, path)?;
         let row = db.get_file(root_id, &rel)?;
         if row.is_none() {
-            if path.extension().is_some_and(|e| e == "tmp") || matcher.is_ignored_db_path(&rel, false) {
+            // Stays where it is, or is junk: nothing to rescue.
+            if path.extension().is_some_and(|e| e == "tmp")
+                || matcher.is_ignored_db_path(&rel, false)
+                || is_system_junk(&rel)
+            {
                 continue;
             }
             for other in db.list_rows_by_identity(root_id, &fs.identity(path)?)? {
+                if skip_linked_rel(db, root_id, local_path, &other.path)? {
+                    continue;
+                }
                 if !resolve_row_path(db, root_id, local_path, &other.path)?.exists() {
                     return Ok(None);
                 }
@@ -344,6 +411,9 @@ fn rescue_descendants(
 ) -> Result<Vec<(String, PathBuf)>> {
     let known: HashSet<PathBuf> = changed.iter().map(|(_, path)| path.clone()).collect();
     for rel in db.list_unsynced_under(root_id, dir_path)? {
+        if skip_linked_rel(db, root_id, root_local_path, &rel)? {
+            continue;
+        }
         // Propagated: the directory must not be removed around a file that
         // could not be looked at.
         let src = resolve_row_path(db, root_id, root_local_path, &rel)?;
@@ -495,5 +565,68 @@ mod tests {
 
         assert!(!dir.join("cafe\u{0301}.txt").exists());
         assert!(db.get_file("r1", rel).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_server_folder_delete_keeps_what_was_never_synced() {
+        let tmp = temp_dir();
+        let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = tmp.path().join("root");
+        let docs = root.join("docs");
+        std::fs::create_dir_all(docs.join("sub")).unwrap();
+        std::fs::create_dir_all(docs.join("empty")).unwrap();
+        let own_download = format!("x.bin.{}.tmp", uuid::Uuid::new_v4());
+        for name in [".env", "sub/foreign.tmp", "a.txt", "sub/Thumbs.db", &own_download] {
+            std::fs::write(docs.join(name), b"bytes").unwrap();
+        }
+        db.set_ignore_patterns(".env\nThumbs.db\n*.tmp").unwrap();
+        let hash = blake3::hash(b"bytes");
+        db.upsert_dir("r1", "/docs", SyncStatus::PendingIncomingDelete).unwrap();
+        db.upsert_file("r1", "/docs/a.txt", 5, 1, b"h", SyncStatus::Synced, Some(hash.as_bytes())).unwrap();
+
+        flush_incoming_deletes(&db, &NoLocate, &ServerRemoves::default(), "r1", &root).unwrap();
+
+        assert!(docs.join(".env").exists());
+        assert!(docs.join("sub/foreign.tmp").exists());
+        for gone in ["a.txt", "sub/Thumbs.db", &own_download, "empty"] {
+            assert!(!docs.join(gone).exists(), "{gone}");
+        }
+        assert!(db.list_rows_under("r1", "").unwrap().is_empty(), "no row is left to act on");
+
+        crate::sync::walk::reconcile_local_inner(&db, &crate::test_support::sync_root("r1", &root)).unwrap();
+        assert!(db.list_rows_under("r1", "").unwrap().is_empty(), "the folder is not uploaded again");
+    }
+
+    #[test]
+    fn a_server_folder_delete_removes_a_folder_that_only_held_system_junk() {
+        let tmp = temp_dir();
+        let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        std::fs::create_dir(tmp.path().join("docs")).unwrap();
+        std::fs::write(tmp.path().join("docs/desktop.ini"), b"x").unwrap();
+        db.upsert_dir("r1", "/docs", SyncStatus::PendingIncomingDelete).unwrap();
+
+        flush_incoming_deletes(&db, &NoLocate, &ServerRemoves::default(), "r1", tmp.path()).unwrap();
+
+        assert!(!tmp.path().join("docs").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_incoming_delete_does_not_reach_through_a_link() {
+        let tmp = temp_dir();
+        let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(tmp.path().join("outside")).unwrap();
+        std::fs::write(tmp.path().join("outside/a.txt"), b"bytes").unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("outside"), root.join("link")).unwrap();
+        let hash = blake3::hash(b"bytes");
+        db.upsert_file("r1", "/link/a.txt", 5, 1, b"h", SyncStatus::PendingIncomingDelete, Some(hash.as_bytes())).unwrap();
+
+        let outcome = flush_incoming_deletes(&db, &NoLocate, &ServerRemoves::default(), "r1", &root).unwrap();
+
+        assert!(outcome.applied_paths.is_empty());
+        assert!(tmp.path().join("outside/a.txt").exists());
+        assert!(db.get_file("r1", "/link/a.txt").unwrap().is_none());
     }
 }
