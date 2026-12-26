@@ -411,5 +411,22 @@ describe('App', () => {
       await screen.findByText(/Update verfügbar: 1\.3\.0/)
       expect(screen.getByText('setup-page')).toBeInTheDocument()
     })
+
+    it('shares a viewport-height shell with the page instead of adding to its height', async () => {
+      await renderLoggedIn()
+      await waitFor(() => expect(updateListener).toBeDefined())
+
+      act(() => (updateListener as (info: unknown) => void)({
+        version: '1.2.0', current: '1.1.0', notes: null, release_date: null,
+      }))
+
+      const title = await screen.findByText(/Update verfügbar: 1\.2\.0/)
+      const slot  = screen.getByText('dashboard-page').parentElement!
+      const shell = slot.parentElement!
+      expect(slot).toHaveClass('min-h-0', 'flex-1')
+      expect(shell).toHaveClass('h-screen', 'overflow-hidden')
+      expect(shell).toContainElement(title)
+      expect(slot).not.toContainElement(title)
+    })
   })
 })

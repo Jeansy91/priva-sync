@@ -33,6 +33,16 @@ describe('DashboardPage', () => {
     expect(screen.queryByText('conflicts-tab')).not.toBeInTheDocument()
   })
 
+  it('scrolls only the content between header and footer', () => {
+    renderWithI18n(<DashboardPage />)
+
+    const main = screen.getByRole('main')
+    expect(main).toHaveClass('min-h-0', 'flex-1', 'overflow-y-auto')
+    expect(main).toContainElement(screen.getByText('sync-tab'))
+    expect(main).not.toContainElement(screen.getByText('go-conflicts'))
+    expect(main).not.toContainElement(screen.getByText('speed-bar'))
+  })
+
   it('switches tabs when AppHeader navigates', () => {
     renderWithI18n(<DashboardPage />)
 

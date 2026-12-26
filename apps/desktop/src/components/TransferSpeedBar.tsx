@@ -78,7 +78,7 @@ export default function TransferSpeedBar() {
   const label = t(`desktop.status.${meta.key}`);
 
   return (
-    <div className="flex items-center justify-between gap-4 border-t border-border
+    <div className="flex shrink-0 items-center justify-between gap-4 border-t border-border
                     bg-card px-4 py-1.5 text-[11px] tabular-nums text-muted-foreground">
       <div className="flex items-center gap-1.5">
         <Icon

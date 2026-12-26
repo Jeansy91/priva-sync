@@ -165,7 +165,9 @@ export default function App() {
   }
 
   return (
-    <>
+    // The shell owns the viewport height, so the banner takes its share instead
+    // of pushing a full-height page (and its footer) below the fold.
+    <div className="flex h-screen flex-col overflow-hidden bg-background">
       {/* Startup auto-update: covers everything, login screen included, until
           the check is settled (ADR-0060). An overlay rather than a branch, so
           the login form keeps what was typed into it while a check runs. */}
@@ -175,20 +177,22 @@ export default function App() {
         <UpdateBanner info={updateInfo} />
       )}
 
-      {!config?.is_logged_in ? (
-        preLoginSettings ? (
-          <PreLoginSettingsPage onBack={() => setPreLoginSettings(false)} />
+      <div className="min-h-0 flex-1">
+        {!config?.is_logged_in ? (
+          preLoginSettings ? (
+            <PreLoginSettingsPage onBack={() => setPreLoginSettings(false)} />
+          ) : (
+            <SetupPage
+              onLogin={() => cmd.getConfig().then(setConfig)}
+              initialServerUrl={config?.server_url ?? ""}
+              initialUsername={config?.username ?? ""}
+              onOpenSettings={() => setPreLoginSettings(true)}
+            />
+          )
         ) : (
-          <SetupPage
-            onLogin={() => cmd.getConfig().then(setConfig)}
-            initialServerUrl={config?.server_url ?? ""}
-            initialUsername={config?.username ?? ""}
-            onOpenSettings={() => setPreLoginSettings(true)}
-          />
-        )
-      ) : (
-        <DashboardPage />
-      )}
+          <DashboardPage />
+        )}
+      </div>
 
       {/* Bulk-delete safety confirmation */}
       {bulkDeleteWarning && (
@@ -281,6 +285,6 @@ export default function App() {
           </div>
         </ModalOverlay>
       )}
-    </>
+    </div>
   );
 }
