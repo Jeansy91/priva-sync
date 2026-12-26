@@ -20,7 +20,7 @@ import (
 
 // GET /api/v1/sync-roots/{rootID}/files/thumbnail?path=/foo.png&size=128
 // Liefert ein quadratisches, mittig zugeschnittenes JPEG-Thumbnail.
-// Cache liegt unter <data>/thumbs/<userID>/<rootID>/<hash>_<size>.jpg —
+// Cache liegt unter <data>/thumbs/<version>/<userID>/<rootID>/<hash>_<size>_<fit>.<ext> —
 // pro Content-Hash, sodass identische Inhalte denselben Thumb teilen.
 func (h *FileHandler) Thumbnail(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
@@ -106,13 +106,13 @@ func (h *FileHandler) serveThumbnail(w http.ResponseWriter, r *http.Request, use
 	// pixels, so the cache and the ETag are probed for both variants -- before
 	// any decoding or rendering happens.
 	hashHex := hex.EncodeToString(dbFile.ContentHash)
-	cacheDir := filepath.Join(h.storage.DataPath(), "thumbs", "v2", userID.String(), rootID.String())
+	cacheDir := filepath.Join(h.storage.DataPath(), "thumbs", thumbnail.CacheVersion, userID.String(), rootID.String())
 	variants := []struct{ ext, mime string }{{"png", "image/png"}, {"jpg", "image/jpeg"}}
 	// ETag bindet content-hash + size + fit + mime — Browser revalidieren so
 	// bei jedem Parameter-Wechsel statt eine veraltete Antwort aus dem disk
 	// cache zu liefern.
 	etagFor := func(outExt string) string {
-		return `"` + hashHex + "-" + strconv.Itoa(size) + "-" + fit + "-" + outExt + `"`
+		return `"` + thumbnail.CacheVersion + "-" + hashHex + "-" + strconv.Itoa(size) + "-" + fit + "-" + outExt + `"`
 	}
 	if inm := r.Header.Get("If-None-Match"); inm != "" {
 		for _, v := range variants {

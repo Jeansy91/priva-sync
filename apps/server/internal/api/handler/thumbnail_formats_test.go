@@ -10,7 +10,9 @@ import (
 	"strings"
 	"testing"
 
+	"privasync/server/internal/auth"
 	"privasync/server/internal/model"
+	"privasync/server/internal/thumbnail"
 )
 
 type thumbFixture struct {
@@ -176,7 +178,7 @@ func TestThumbnail_CacheKeyAndHeaders(t *testing.T) {
 	f := newThumbFixture(t)
 	file := f.seed("/a.png", string(smallPNG(t)))
 	hash := hex.EncodeToString(file.ContentHash)
-	cacheDir := filepath.Join(f.env.storDir, "thumbs", "v2", f.root.UserID.String(), f.root.ID.String())
+	cacheDir := filepath.Join(f.env.storDir, "thumbs", thumbnail.CacheVersion, f.root.UserID.String(), f.root.ID.String())
 
 	for _, c := range []struct{ query, size, fit string }{
 		{"", "256", "square"},
@@ -186,7 +188,7 @@ func TestThumbnail_CacheKeyAndHeaders(t *testing.T) {
 		{"&size=40", "40", "square"},
 	} {
 		w := f.do("/a.png", c.query)
-		etag := `"` + hash + "-" + c.size + "-" + c.fit + `-png"`
+		etag := `"` + thumbnail.CacheVersion + "-" + hash + "-" + c.size + "-" + c.fit + `-png"`
 		if w.Code != http.StatusOK || w.Header().Get("ETag") != etag ||
 			w.Header().Get("Content-Type") != "image/png" ||
 			w.Header().Get("Cache-Control") != "private, max-age=0, must-revalidate" {
@@ -195,5 +197,28 @@ func TestThumbnail_CacheKeyAndHeaders(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(cacheDir, hash+"_"+c.size+"_"+c.fit+".png")); err != nil {
 			t.Errorf("%q: cache file: %v", c.query, err)
 		}
+	}
+}
+
+// Neither an entry of an earlier cache version nor a client copy validated by
+// its old ETag may survive.
+func TestThumbnail_EarlierCacheVersionIsNotReused(t *testing.T) {
+	f := newThumbFixture(t)
+	file := f.seed("/a.png", string(smallPNG(t)))
+	hash := hex.EncodeToString(file.ContentHash)
+	stale := "\x89PNG\r\n\x1a\nstale"
+	oldDir := filepath.Join(f.env.storDir, "thumbs", "v2", f.root.UserID.String(), f.root.ID.String())
+	if err := os.MkdirAll(oldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oldDir, hash+"_256_square.png"), []byte(stale), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r := reqWithClaims("GET", "/x?path=/a.png", nil, &auth.Claims{UserID: f.root.UserID})
+	r.Header.Set("If-None-Match", `"`+hash+`-256-square-png"`)
+	w, _ := fetch(f.env.handler.Thumbnail, withURLParams(r, "rootID", f.root.ID.String()))
+	if w.Code != http.StatusOK || w.Body.String() == stale {
+		t.Errorf("got %d %q", w.Code, w.Body.String())
 	}
 }

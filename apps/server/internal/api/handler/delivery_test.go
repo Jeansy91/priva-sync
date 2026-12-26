@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+
+	"privasync/server/internal/thumbnail"
 )
 
 // swapRig is two folders that trade places while the outbox has not run yet:
@@ -205,7 +207,7 @@ func TestDelivery_PendingThumbnailIsNotCached(t *testing.T) {
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("thumbnail while pending: %d", w.Code)
 	}
-	cached, _ := filepath.Glob(filepath.Join(m.env.storDir, "thumbs", "v2", "*", "*", "*"))
+	cached, _ := filepath.Glob(filepath.Join(m.env.storDir, "thumbs", thumbnail.CacheVersion, "*", "*", "*"))
 	if len(cached) != 0 {
 		t.Errorf("cached: %v", cached)
 	}
