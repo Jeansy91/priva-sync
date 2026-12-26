@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -228,6 +229,36 @@ func TestMoveFolder_OccupiedDestinationIs409(t *testing.T) {
 
 // Two trashed versions of one path: restoring both ends on the same name, which
 // is a conflict and not a server error.
+// Two deletions of one path within the same second keep their own bytes.
+func TestDeleteFile_TwiceInOneSecondKeepsBothVersions(t *testing.T) {
+	m := newMoveRig(t)
+	want := []string{"first version", "second version"}
+	for _, body := range want {
+		rec := m.serve(t, m.env.handler.UploadFile, "PUT", "path=/f.txt", body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("upload: %d %s", rec.Code, rec.Body)
+		}
+		m.env.drainOutbox(t)
+		m.del(t, "/f.txt")
+	}
+	trashed, err := m.env.trash.ListTrash(context.Background(), m.root)
+	if err != nil || len(trashed) != 2 {
+		t.Fatalf("trash = %d, %v", len(trashed), err)
+	}
+	var got []string
+	for _, f := range trashed {
+		b, err := os.ReadFile(filepath.Join(m.env.storDir, m.claims.UserID.String(), m.root.String(), *f.TrashPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, string(b))
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("trash holds %q, want %q", got, want)
+	}
+}
+
 func TestRestoreTrash_PathInUseIsNot500(t *testing.T) {
 	m := newMoveRig(t)
 	for range 2 {

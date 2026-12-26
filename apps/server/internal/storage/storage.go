@@ -167,8 +167,10 @@ const TrashDirName = ".trash"
 
 // trashTimestamp formats t in a filesystem-safe variant of RFC3339.
 // Colons replaced with '-' so the same layout works on NTFS/FAT32 if ever extracted.
+// The nanoseconds keep two deletions of one path apart: they would otherwise
+// share a trash path, and the later one would overwrite the earlier bytes.
 func trashTimestamp(t time.Time) string {
-	return strings.ReplaceAll(t.UTC().Format(time.RFC3339), ":", "-")
+	return strings.ReplaceAll(t.UTC().Format("2006-01-02T15:04:05.000000000Z07:00"), ":", "-")
 }
 
 // BuildTrashPath returns the slash-separated trash-relative path that
@@ -213,7 +215,7 @@ func ParseTrashTimestamp(s string) (time.Time, error) {
 // TrashFile moves a file into the trash.
 // Layout: {root}/.trash/{path}/{deleted-at}/{basename}
 //   - {path}       = original file path relative to the root (directory)
-//   - {deleted-at} = RFC3339 timestamp (colons replaced with '-', FS-safe)
+//   - {deleted-at} = RFC3339 timestamp with nanoseconds (colons replaced with '-', FS-safe)
 //   - {basename}   = original filename
 //
 // Re-deleting the same path produces another timestamped sub-folder, so old
