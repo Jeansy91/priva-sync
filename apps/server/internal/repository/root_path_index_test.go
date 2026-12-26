@@ -27,6 +27,10 @@ func TestPathLookupsIncludingTombstonesUseThePathIndex(t *testing.T) {
 			if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
 				t.Fatal(err)
 			}
+			// Nor does it tell the path index from the other one on the root.
+			if _, err := tx.Exec(ctx, `DROP INDEX idx_files_sync_root_seq`); err != nil {
+				t.Fatal(err)
+			}
 			// The simple protocol: GENERIC_PLAN takes the placeholders unbound.
 			res, err := tx.Conn().PgConn().Exec(ctx, `EXPLAIN (GENERIC_PLAN) `+stmt).ReadAll()
 			if err != nil {
