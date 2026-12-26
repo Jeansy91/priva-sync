@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -23,6 +24,10 @@ type Service struct {
 
 	// chunkWrites tracks chunk writes in flight so assembly can wait for them.
 	chunkWrites chunkGate
+
+	// dirs keeps a folder move from taking a directory between its creation and
+	// that of a staging file in it. Creating holds it shared; see merge.claim.
+	dirs sync.RWMutex
 }
 
 func NewService(dataPath string) *Service {
@@ -48,12 +53,8 @@ func (s *Service) WriteFile(userID uuid.UUID, rootID, filePath string, r io.Read
 	}
 	defer root.Close()
 
-	if err := root.MkdirAll(filepath.Dir(rel), 0755); err != nil {
-		return 0, nil, fmt.Errorf("creating directories: %w", err)
-	}
-
 	tmpPath := filepath.Join(filepath.Dir(rel), ".tmp-"+uuid.NewString())
-	tmpFile, err := root.OpenFile(tmpPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	tmpFile, err := s.createWithDirs(root, tmpPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return 0, nil, fmt.Errorf("creating temp file: %w", err)
 	}
@@ -116,14 +117,23 @@ func (s *Service) CreateStaging(userID uuid.UUID, rootID, targetPath string) (st
 		return "", nil, err
 	}
 	defer root.Close()
-	if err := root.MkdirAll(filepath.Dir(rel), 0755); err != nil {
-		return "", nil, fmt.Errorf("creating staging dir: %w", err)
-	}
-	f, err := root.Create(rel)
+	f, err := s.createWithDirs(root, rel, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
 	if err != nil {
 		return "", nil, fmt.Errorf("creating staging file: %w", err)
 	}
 	return staging, f, nil
+}
+
+// createWithDirs creates the file rel and the directories above it in one step
+// as far as folder moves are concerned: once it exists, its reserved name keeps
+// the directory in place.
+func (s *Service) createWithDirs(root *os.Root, rel string, flag int, perm os.FileMode) (*os.File, error) {
+	s.dirs.RLock()
+	defer s.dirs.RUnlock()
+	if err := root.MkdirAll(filepath.Dir(rel), 0755); err != nil {
+		return nil, fmt.Errorf("creating directories: %w", err)
+	}
+	return root.OpenFile(rel, flag, perm)
 }
 
 // ServeFile streamt eine Datei in den Writer.

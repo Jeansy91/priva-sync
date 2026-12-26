@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 )
@@ -83,7 +84,7 @@ func (s *Service) Move(userID uuid.UUID, rootID, fromPath, toPath string, resolv
 	if err := root.MkdirAll(path.Dir(to), 0755); err != nil {
 		return fmt.Errorf("creating destination directories: %w", err)
 	}
-	m := merge{root: root, resolve: resolve}
+	m := merge{root: root, resolve: resolve, dirs: &s.dirs}
 	if err := m.dir(from, to); err != nil {
 		return err
 	}
@@ -96,24 +97,43 @@ func (s *Service) Move(userID uuid.UUID, rootID, fromPath, toPath string, resolv
 type merge struct {
 	root    *os.Root
 	resolve Resolve
-	blocked bool // something stayed behind because its destination is taken
+	dirs    *sync.RWMutex // Service.dirs
+	blocked bool          // something stayed behind because its destination is taken
 }
 
-func (m *merge) dir(from, to string) error {
+// claim moves from as a whole if it can, or else makes sure to is a directory to
+// move the entries into (descend). No staging file is created in between.
+func (m *merge) claim(from, to string) (descend bool, err error) {
+	m.dirs.Lock()
+	defer m.dirs.Unlock()
 	info, err := m.root.Lstat(to)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		if !m.holdsStaging(from) {
-			return m.root.Rename(from, to)
+			return false, m.root.Rename(from, to)
 		}
-		if err := m.root.Mkdir(to, 0755); err != nil {
-			return err
-		}
+		return true, m.root.Mkdir(to, 0755)
 	case err != nil:
-		return err
+		return false, err
 	case !info.IsDir():
 		m.blocked = true
-		return nil
+		return false, nil
+	}
+	return true, nil
+}
+
+// removeSource removes the emptied source directory. Fails as long as something
+// is left inside, which is intended.
+func (m *merge) removeSource(from string) {
+	m.dirs.Lock()
+	defer m.dirs.Unlock()
+	_ = m.root.Remove(from)
+}
+
+func (m *merge) dir(from, to string) error {
+	descend, err := m.claim(from, to)
+	if err != nil || !descend {
+		return err
 	}
 
 	entries, err := fs.ReadDir(m.root.FS(), from)
@@ -131,8 +151,7 @@ func (m *merge) dir(from, to string) error {
 			return err
 		}
 	}
-	// Fails as long as something is left inside, which is intended.
-	_ = m.root.Remove(from)
+	m.removeSource(from)
 	return nil
 }
 
