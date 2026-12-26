@@ -6,7 +6,9 @@ Usage: python3 scripts/verify-updater-signatures.py <tauri.conf.json> <assets-di
 For every <assets-dir>/*.sig the matching asset (file name minus ".sig") must
 carry a valid minisign signature made by the key in plugins.updater.pubkey.
 A signing key that does not match makes every installed client reject the
-update, so this runs in CI before a release is published.
+update, so this runs in CI before a release is published. The signed (trusted)
+comment must also carry version:<version from tauri.conf.json>, which clients
+with requireSignedVersion insist on.
 
 Requires: pip install cryptography==50.0.1
 """
@@ -58,6 +60,7 @@ def main() -> int:
     conf = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     pub_id, pub_key = parse_pubkey(conf["plugins"]["updater"]["pubkey"])
     pub = Ed25519PublicKey.from_public_bytes(pub_key)
+    version = conf["version"]
     sigs = sorted(Path(sys.argv[2]).glob("*.sig"))
     if not sigs:
         error(f"no .sig files found in {sys.argv[2]}")
@@ -100,7 +103,12 @@ def main() -> int:
             )
             failed = True
             continue
-        print(f"ok: {asset.name} (key {key_id_hex(pub_id)})")
+        # Fields are tab-separated; checked after the signature so it is authentic.
+        if f"version:{version}".encode() not in trusted.split(b"\t"):
+            error(f"{sig_path.name}: trusted comment does not name version:{version}")
+            failed = True
+            continue
+        print(f"ok: {asset.name} (key {key_id_hex(pub_id)}, version {version})")
     return 1 if failed else 0
 
 

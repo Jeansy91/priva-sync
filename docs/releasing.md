@@ -28,8 +28,12 @@ Publish.
    `TAURI_SIGNING_PRIVATE_KEY`.
 3. `publish-client-release` legt das GitHub-Release `vx.y.z` mit den benannten Assets an.
    Vorher prüft `scripts/verify-updater-signatures.py` jede `.sig` gegen den Public Key in
-   `tauri.conf.json` (`plugins.updater.pubkey`). Passt der Signier-Key nicht, bricht der Job
-   ab, denn installierte Clients würden das Update sonst ablehnen.
+   `tauri.conf.json` (`plugins.updater.pubkey`). Außerdem muss der signierte Kommentar
+   (trusted comment, Felder durch Tab getrennt) das Feld `version:x.y.z` mit der Version aus
+   `tauri.conf.json` enthalten; der Client verlangt das (`requireSignedVersion`). Passt der
+   Signier-Key oder die Version nicht, bricht der Job ab, denn installierte Clients würden
+   das Update sonst ablehnen. Die Tauri-CLI schreibt das Feld beim Signieren selbst. Tests des
+   Skripts: `python3 -m unittest discover -s scripts` (braucht `cryptography`).
 4. `server-image` erzeugt aus den `.sig`-Dateien das Manifest
    (`bash scripts/build-client-manifest.sh <version> <sig-dir>`), baut danach das Image und
    pusht es. Das Image entsteht zuletzt, weil seine Signaturen aus den fertigen Clients
