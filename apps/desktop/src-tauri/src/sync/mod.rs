@@ -25,14 +25,14 @@ mod failure;
 pub(crate) mod ignore;
 pub mod mount_commands;
 mod local_fs;
+#[cfg(all(test, unix))]
+mod link_tests;
 mod moves;
 #[cfg(windows)]
 pub(crate) use moves::{heal_version, hydration_target};
 pub(crate) use moves::free_up;
 #[cfg(windows)]
 use moves::claim_online_only_files;
-#[cfg(test)]
-mod moves_tests;
 #[cfg(test)]
 mod feed_tests;
 #[cfg(test)]
@@ -81,6 +81,24 @@ const CHANGES_PAGE_LIMIT: u32 = 1000;
 /// the server's 400. A root-wide outage with 12,691 queued retries costs
 /// ~26 requests at this size instead of one per row.
 pub(super) const RETRY_STAT_BATCH_SIZE: usize = 500;
+
+/// Paces the log lines of long work on a feed page: nothing for a short one.
+pub(super) struct Progress(std::time::Instant);
+
+impl Progress {
+    pub(super) fn new() -> Self {
+        Self(std::time::Instant::now())
+    }
+
+    pub(super) fn due(&mut self) -> bool {
+        let due = self.0.elapsed() >= std::time::Duration::from_secs(30);
+        if due {
+            *self = Self::new();
+        }
+        due
+    }
+}
+
 /// Periodic full local walk (ADR-0037) -- backstop for OS watcher event
 /// loss nobody announced (an announced overflow walks at once, ADR-0096). The live
 /// watcher is the primary change-detection path; this only catches what it

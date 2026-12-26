@@ -1,10 +1,8 @@
 package handler
 
 import (
-	"archive/zip"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -221,7 +219,7 @@ func (h *FileHandler) streamSyncRootZip(
 ) {
 	root, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, userID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
+		writeLookupError(w, err, ErrSyncRootNotFound, "sync root not found")
 		return
 	}
 	release, ok := acquireZipStream(w, "user:"+userID.String())
@@ -233,19 +231,16 @@ func (h *FileHandler) streamSyncRootZip(
 	// accepts both.
 	queryPath := strings.TrimSuffix(subtreePath, "/")
 
-	// Unlike the share ZIP this always answers 200: the caller is the owner
-	// and an empty root is a legitimate empty archive, so the headers go out
-	// before the walk.
+	// Unlike the share ZIP an empty root is a legitimate empty archive: the
+	// caller is the owner.
 	name := root.Name
 	if queryPath != "" {
 		name = path.Base(queryPath)
 	}
-	zw, flusher := startZipResponse(w, name)
-	defer zw.Close()
+	z := &zipStream{w: w, name: name, idx: h.files, stor: h.storage, ownerID: userID, rootID: rootID}
 
 	// Written as the subtree is walked, so the archive costs one page of rows
-	// rather than the whole tree. The headers are already out, so a
-	// mid-stream failure can only be logged and the stream cut.
+	// rather than the whole tree.
 	err = h.files.EachInSubtree(r.Context(), rootID, subtreePath, func(f model.File) error {
 		var entryName string
 		if queryPath == "" {
@@ -261,26 +256,10 @@ func (h *FileHandler) streamSyncRootZip(
 		if entryName == "" || f.IsDir {
 			return nil
 		}
-		entry, err := zw.CreateHeader(&zip.FileHeader{
-			Name:     entryName,
-			Method:   zip.Deflate,
-			Modified: f.MTime,
-		})
-		if err != nil {
-			return fmt.Errorf("zip header for %s: %w", f.Path, err)
-		}
-		if err := h.storage.ServeFile(userID, rootID.String(), f.Path, entry); err != nil {
-			return fmt.Errorf("serving %s: %w", f.Path, err)
-		}
-		// Push the in-flight buffer after each file so the browser can
-		// stream into the save dialog rather than wait for the whole ZIP.
-		if flusher != nil {
-			_ = zw.Flush()
-			flusher.Flush()
-		}
-		return nil
+		return z.add(r.Context(), entryName, f)
 	})
-	if err != nil {
-		slog.Warn("zip: stream aborted mid-archive", "root_id", rootID, "error", err)
+	if err == nil {
+		z.start()
 	}
+	z.finish(err)
 }

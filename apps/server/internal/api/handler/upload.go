@@ -41,6 +41,9 @@ type uploadStore interface {
 // maxOpenUploadSessions caps unfinished sessions per user.
 const maxOpenUploadSessions = 32
 
+// contentHashBytes is the length of a BLAKE3 content hash.
+const contentHashBytes = 32
+
 // uploadQueue is the assembly worker pool seen from the request side: the
 // handler hands work over and stops caring. Everything the worker needs is on
 // the session row, which is also where it writes its verdict.
@@ -133,9 +136,15 @@ func (h *UploadHandler) InitUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The hash is what the assembled file is checked against; a malformed one
+	// must not silently switch that check off.
 	var contentHash []byte
 	if req.ContentHash != "" {
-		contentHash, _ = hex.DecodeString(req.ContentHash)
+		contentHash, err = hex.DecodeString(req.ContentHash)
+		if err != nil || len(contentHash) != contentHashBytes {
+			writeError(w, http.StatusBadRequest, ErrUploadFields, "content_hash must be 64 hex characters")
+			return
+		}
 	}
 
 	var mtime *time.Time
@@ -420,7 +429,7 @@ func (h *UploadHandler) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if _, err := h.syncRoots.GetSyncRoot(r.Context(), rootID, claims.UserID); err != nil {
-		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
+		writeLookupError(w, err, ErrSyncRootNotFound, "sync root not found")
 		return
 	}
 
@@ -519,6 +528,9 @@ var storedResultStatus = map[string]int{
 	ErrAssembledSizeWrong:     http.StatusUnprocessableEntity,
 	ErrChunkMissing:           http.StatusConflict,
 	ErrQuotaExceeded:          http.StatusInsufficientStorage,
+	ErrParentNotDirectory:     http.StatusUnprocessableEntity,
+	ErrPathIsDirectory:        http.StatusUnprocessableEntity,
+	ErrInvalidPath:            http.StatusBadRequest,
 	errcode.AssemblyAbandoned: http.StatusInternalServerError,
 }
 

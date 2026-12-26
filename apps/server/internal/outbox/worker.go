@@ -3,6 +3,7 @@ package outbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"path"
@@ -20,6 +21,9 @@ const (
 	// markTimeout bounds the marking of executed rows, which also happens while
 	// the worker is shutting down.
 	markTimeout = 10 * time.Second
+	// stuckBackoffFactor stretches the backoff of an ErrDeterministic row: with
+	// the default backoff from 12 seconds up to one hour.
+	stuckBackoffFactor = 12
 )
 
 // Handler executes one Kind of side-effect. Returning nil marks the entry
@@ -42,6 +46,11 @@ type Worker struct {
 	// touch, or reports that nothing is left for it to do. When nil, a failed
 	// row holds all of its Effect.Paths.
 	Holds func(kind Kind, payload json.RawMessage, lastError string) (paths []string, gone bool)
+
+	// Blocker names a file that stands where a failed row needs a directory, or
+	// "". Rows on exactly that file may pass the failed row: nothing else can
+	// free its way. Optional.
+	Blocker func(kind Kind, payload json.RawMessage, lastError string) string
 
 	wake chan struct{}
 	// unmarked holds the rows that ran but are not marked done yet. It survives
@@ -141,28 +150,36 @@ func (w *Worker) held(ctx context.Context) (held, retired []uuid.UUID, err error
 	if err != nil {
 		return nil, nil, err
 	}
-	var taken, seen unmarkedRows // only their path sets are used
+	var taken holds
+	var seen unmarkedRows // only its path sets are used
 	for _, r := range rows {
 		eff := w.Effect(r.Kind, r.Payload)
 		switch {
 		case taken.overlaps(eff.Paths):
 			held = append(held, r.ID)
-			taken.add(r.ID, eff.Paths)
+			taken.add(eff.Paths)
 		case r.Attempts > 0:
 			paths, gone := eff.Paths, false
+			var lastError, blocker string
+			if r.LastError != nil {
+				lastError = *r.LastError
+			}
 			if w.Holds != nil {
-				var lastError string
-				if r.LastError != nil {
-					lastError = *r.LastError
-				}
 				paths, gone = w.Holds(r.Kind, r.Payload, lastError)
+			}
+			if w.Blocker != nil {
+				blocker = w.Blocker(r.Kind, r.Payload, lastError)
 			}
 			if gone && !seen.overlaps(eff.Paths) {
 				slog.Warn("outbox: retired, its source is gone", "kind", r.Kind, "id", r.ID, "error", r.LastError)
 				retired = append(retired, r.ID)
 				continue
 			}
-			taken.add(r.ID, paths)
+			if blocker != "" {
+				taken.addPassable(paths, blocker)
+			} else {
+				taken.add(paths)
+			}
 		}
 		seen.add(r.ID, eff.Paths)
 	}
@@ -178,26 +195,34 @@ func (w *Worker) held(ctx context.Context) (held, retired []uuid.UUID, err error
 // attempted, and false when the database could not record an outcome, in which
 // case nothing further may run.
 //
+// A failed row does not end the batch: only later rows of the batch that
+// overlap it, or a row skipped because of it, are skipped as well.
+//
 // Rows that need a fresh claim afterwards end the batch early: a successful
-// retry (its group was held back and is older than the rest of the batch), a
-// failed row with paths (later rows of this batch may have to wait for it) and
+// retry (its group was held back and is older than the rest of the batch) and
 // a conflict mail (its handler marks sibling rows done, which may be in here).
 func (w *Worker) runBatch(ctx context.Context, batch []Entry) (ran int, ok bool) {
 	succeeded := make(map[uuid.UUID]int) // group -> last seq that ran
 	once := make(map[string]bool)
+	var blocked holds // paths of rows that failed or were skipped
 	for i := range batch {
 		if ctx.Err() != nil {
 			break
 		}
 		e := &batch[i]
-		if e.prevPending != nil {
-			if last, hit := succeeded[e.GroupID]; !hit || last != *e.prevPending {
-				continue
-			}
-		}
 		var eff Effect
 		if w.Effect != nil {
 			eff = w.Effect(e.Kind, e.Payload)
+		}
+		if e.prevPending != nil {
+			if last, hit := succeeded[e.GroupID]; !hit || last != *e.prevPending {
+				blocked.add(eff.Paths)
+				continue
+			}
+		}
+		if blocked.overlaps(eff.Paths) {
+			blocked.add(eff.Paths)
+			continue
 		}
 		if w.unmarked.overlaps(eff.Paths) && !w.flush(ctx) {
 			return ran, false
@@ -210,13 +235,15 @@ func (w *Worker) runBatch(ctx context.Context, batch []Entry) (ran int, ok bool)
 					break
 				}
 				slog.Warn("outbox: handler failed", "kind", e.Kind, "id", e.ID, "attempts", e.Attempts+1, "error", err)
-				if err := w.repo.MarkRetry(ctx, e.ID, err.Error(), w.Backoff(e.Attempts)); err != nil {
+				backoff := w.Backoff(e.Attempts)
+				if errors.Is(err, ErrDeterministic) {
+					backoff = min(stuckBackoffFactor*backoff, time.Hour)
+				}
+				if err := w.repo.MarkRetry(ctx, e.ID, err.Error(), backoff); err != nil {
 					slog.Warn("outbox: mark retry failed", "id", e.ID, "error", err)
 					return ran, false
 				}
-				if len(eff.Paths) > 0 {
-					break
-				}
+				w.block(&blocked, e, eff.Paths, err.Error())
 				continue
 			}
 			once[eff.Once] = true
@@ -231,6 +258,17 @@ func (w *Worker) runBatch(ctx context.Context, batch []Entry) (ran int, ok bool)
 		}
 	}
 	return ran, true
+}
+
+// block holds the paths of a row that has just failed.
+func (w *Worker) block(h *holds, e *Entry, paths []string, lastError string) {
+	if w.Blocker != nil {
+		if blocker := w.Blocker(e.Kind, e.Payload, lastError); blocker != "" {
+			h.addPassable(paths, blocker)
+			return
+		}
+	}
+	h.add(paths)
 }
 
 func (w *Worker) execute(ctx context.Context, e *Entry) error {
@@ -254,6 +292,39 @@ func (w *Worker) flush(ctx context.Context) bool {
 	}
 	w.unmarked = unmarkedRows{}
 	return true
+}
+
+// holds collects the paths later rows have to stay away from.
+type holds struct {
+	all      unmarkedRows // only its path sets are used
+	passable []passableHold
+}
+
+// passableHold is a hold that rows on the file except do not have to respect.
+type passableHold struct {
+	except string
+	paths  unmarkedRows
+}
+
+func (h *holds) add(paths []string) { h.all.add(uuid.Nil, paths) }
+
+func (h *holds) addPassable(paths []string, except string) {
+	p := passableHold{except: pathKey(except)}
+	p.paths.add(uuid.Nil, paths)
+	h.passable = append(h.passable, p)
+}
+
+func (h *holds) overlaps(paths []string) bool {
+	if h.all.overlaps(paths) {
+		return true
+	}
+	for _, p := range h.passable {
+		rest := slices.DeleteFunc(slices.Clone(paths), func(s string) bool { return pathKey(s) == p.except })
+		if p.paths.overlaps(rest) {
+			return true
+		}
+	}
+	return false
 }
 
 // unmarkedRows collects executed rows and the paths they touched.

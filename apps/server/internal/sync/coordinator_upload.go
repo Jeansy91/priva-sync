@@ -82,6 +82,10 @@ func (c *Impl) UploadFile(ctx context.Context, cmd UploadCmd) (UploadResult, err
 		return UploadResult{}, err
 	}
 
+	if cmd.Path == "/" {
+		return UploadResult{}, repository.ErrPathIsDirectory
+	}
+
 	// Phase 1 — Authorize.
 	root, err := c.syncRoots.GetSyncRoot(ctx, cmd.SyncRootID, cmd.UserID)
 	if err != nil {
@@ -116,6 +120,11 @@ func (c *Impl) UploadFile(ctx context.Context, cmd UploadCmd) (UploadResult, err
 			existing = nil
 		} else if err != nil {
 			return UploadResult{}, err
+		}
+
+		// A folder is never overwritten, nor given a conflict copy of its own.
+		if existing != nil && existing.IsDir {
+			return UploadResult{}, repository.ErrPathIsDirectory
 		}
 
 		var res UploadResult

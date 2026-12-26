@@ -1,28 +1,23 @@
 import { ApiRequestError, type SaveResult } from '../types'
+import type { HttpClient } from './http'
 
 // putText performs an optimistic-lock file save: a raw PUT of the editor's
 // bytes with the loaded server_version as If-Match. A 409 is returned as a
 // SaveConflict value (the editor opens its merge dialog); other non-2xx
 // statuses still throw. Shared by the sync-root and shared-mount transports.
 export async function putText(
-  url:         string,
-  content:     string,
-  accessToken: string | null,
-  opts:        { ifMatch?: number; mtime?: Date } = {},
+  http:    HttpClient,
+  url:     string,
+  content: string,
+  opts:    { ifMatch?: number; mtime?: Date } = {},
 ): Promise<SaveResult> {
   const headers: Record<string, string> = {
-    'Authorization': accessToken ? `Bearer ${accessToken}` : '',
-    'Content-Type':  'text/plain; charset=utf-8',
-    'X-File-Mtime':  (opts.mtime ?? new Date()).toISOString(),
+    'Content-Type': 'text/plain; charset=utf-8',
+    'X-File-Mtime': (opts.mtime ?? new Date()).toISOString(),
   }
   if (opts.ifMatch !== undefined) headers['If-Match'] = String(opts.ifMatch)
 
-  const res = await fetch(url, {
-    method:      'PUT',
-    headers,
-    credentials: 'include',
-    body:        content,
-  })
+  const res = await http.fetch(url, { method: 'PUT', headers, body: content })
   return parseSaveResult(res)
 }
 

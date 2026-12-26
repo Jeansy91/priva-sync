@@ -41,20 +41,49 @@ func (h *ShareHandler) MountConflicts(w http.ResponseWriter, r *http.Request) {
 		ConflictPath string    `json:"conflict_path"`
 		CreatedAt    string    `json:"created_at"`
 	}
+	// A conflict row refers to its file by id, its copy by path, and the two
+	// can end up apart: a copy outside the mount is not the recipient's to see.
+	fileShare, err := isFileShare(r.Context(), h.files, share)
+	if err != nil {
+		writeInternalError(w, "mount conflicts: file lookup failed", err)
+		return
+	}
 	resp := make([]conflictResponse, 0, len(conflicts))
 	for _, c := range conflicts {
+		if !conflictCopyInMount(c.ConflictPath, share.Path, fileShare) {
+			continue
+		}
 		resp = append(resp, conflictResponse{
 			ID:           c.ID,
 			FileID:       c.FileID,
-			ConflictPath: relativizeToMount(c.ConflictPath, share.Path),
+			ConflictPath: mountConflictPath(c.ConflictPath, share.Path),
 			CreatedAt:    c.CreatedAt.Format("2006-01-02T15:04:05.000Z07:00"),
 		})
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// conflictCopyInMount reports whether the recipient of a mount may reach the
+// conflict copy: it lies below the shared folder or, for a shared file, is that
+// file's copy next to it.
+func conflictCopyInMount(conflictPath, sharePath string, fileShare bool) bool {
+	if isUnderShareRoot(conflictPath, sharePath) {
+		return true
+	}
+	return fileShare && syncpkg.IsConflictCopyOf(conflictPath, sharePath)
+}
+
+// mountConflictPath is the conflict path as the recipient may read it. The copy
+// of a shared file lies outside the share path, so only its name remains.
+func mountConflictPath(conflictPath, sharePath string) string {
+	if isUnderShareRoot(conflictPath, sharePath) {
+		return relativizeToMount(conflictPath, sharePath)
+	}
+	return "/" + path.Base(conflictPath)
+}
+
 // findMountConflictDetail loads an open conflict and verifies it belongs to
-// the given mount: same sync root + giver, file path under share.path. A
+// the given mount: same sync root + giver, file and conflict copy inside it. A
 // conflict outside the mount is reported as not found so recipients cannot
 // probe the giver's other directories. Writes the error response and returns
 // nil on failure.
@@ -75,7 +104,9 @@ func (h *ShareHandler) findMountConflictDetail(w http.ResponseWriter, r *http.Re
 	}
 	if d.SyncRootID != *share.SyncRootID ||
 		d.OwnerID != share.UserID ||
-		!isUnderShareRoot(d.FilePath, share.Path) {
+		!isUnderShareRoot(d.FilePath, share.Path) ||
+		// Only the shared item itself can have the share's path as a file's.
+		!conflictCopyInMount(d.ConflictPath, share.Path, d.FilePath == share.Path) {
 		writeError(w, http.StatusNotFound, ErrConflictNotFound, "conflict not found")
 		return nil
 	}
@@ -101,7 +132,7 @@ func (h *ShareHandler) MountConflictVersions(w http.ResponseWriter, r *http.Requ
 	}
 	resp := newConflictVersionsResponse(d, conflictSize)
 	resp.FilePath = relativizeToMount(d.FilePath, share.Path)
-	resp.ConflictPath = relativizeToMount(d.ConflictPath, share.Path)
+	resp.ConflictPath = mountConflictPath(d.ConflictPath, share.Path)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -118,10 +149,7 @@ func (h *ShareHandler) MountConflictFile(w http.ResponseWriter, r *http.Request)
 	if d == nil {
 		return
 	}
-	w.Header().Set("Content-Disposition", contentDispositionAttachment(path.Base(d.ConflictPath)))
-	if err := h.storage.ServeFile(d.OwnerID, d.SyncRootID.String(), d.ConflictPath, w); err != nil {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
-	}
+	serveConflictCopy(w, r, h.files, h.storage, d)
 }
 
 // POST /api/v1/shared-mounts/{shareID}/conflicts/{conflictID}/resolve
@@ -159,6 +187,9 @@ func (h *ShareHandler) ResolveMountConflict(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusNotFound, ErrConflictNotFound, "conflict not found")
 		return
 	}
+	if writeDomainError(w, err) {
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
@@ -170,7 +201,8 @@ func (h *ShareHandler) ResolveMountConflict(w http.ResponseWriter, r *http.Reque
 		ConflictID: conflictID, FileID: rc.FileID, RootID: rc.SyncRootID, FilePath: rc.FilePath,
 	})
 	syncpkg.PublishEphemeral(h.hub, middleware.ClaimsFromContext(r.Context()).UserID, sseevents.ConflictResolved{
-		ConflictID: conflictID, FileID: rc.FileID, RootID: rc.SyncRootID, FilePath: rc.FilePath,
+		ConflictID: conflictID, FileID: rc.FileID, RootID: rc.SyncRootID,
+		FilePath: relativizeToMount(rc.FilePath, share.Path),
 	})
 
 	w.WriteHeader(http.StatusNoContent)

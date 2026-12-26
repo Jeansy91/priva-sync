@@ -153,6 +153,9 @@ impl ApiSnapshot {
 
         let status = res.status();
         if status == StatusCode::NOT_FOUND {
+            expect_missing(res, "move file", &[
+                "FILE_NOT_FOUND", "SOURCE_NOT_FOUND", "SOURCE_NOT_IN_DATABASE", "SOURCE_FILE_MOVED",
+            ]).await?;
             return Ok(MoveOutcome::NotFound);
         }
         if matches!(status.as_u16(), 400 | 403 | 422) {
@@ -199,6 +202,7 @@ impl ApiSnapshot {
         let res = req.send().await?;
 
         if res.status() == StatusCode::NOT_FOUND {
+            expect_missing(res, "delete file", &["FILE_NOT_FOUND"]).await?;
             return Ok(DeleteOutcome::Deleted);
         }
         if res.status() == StatusCode::CONFLICT {
@@ -242,6 +246,17 @@ impl ApiSnapshot {
             .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(String::from))
             .unwrap_or_default();
         Ok(id)
+    }
+}
+
+/// A 404 speaks for the file only with one of the `missing` codes. The server
+/// also answers 404 for the folder or share around it, and when it cannot read
+/// that from its database: then the request is to be tried again. An answer
+/// without a readable code counts as missing, as before.
+async fn expect_missing(res: reqwest::Response, op: &str, missing: &[&str]) -> Result<()> {
+    match super::ServerError::from_response(res, "").await.code {
+        Some(code) if !missing.contains(&code.as_str()) => Err(anyhow::anyhow!("{op}: HTTP 404 ({code})")),
+        _ => Ok(()),
     }
 }
 
@@ -572,5 +587,27 @@ mod tests {
         let snap = snap_for(server.url());
         let id = snap.create_directory("share-1", "/sub", true).await.unwrap();
         assert_eq!(id, "", "a garbled response body must still count as success with an empty id");
+    }
+
+    #[tokio::test]
+    async fn a_404_for_the_folder_around_the_file_is_no_answer_about_the_file() {
+        for (code, gone) in [
+            ("FILE_NOT_FOUND", true),
+            ("SYNC_ROOT_NOT_FOUND", false),
+            ("SHARE_NOT_FOUND", false),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            for method in ["DELETE", "PATCH"] {
+                server.mock(method, "/api/v1/sync-roots/r1/files")
+                    .match_query(mockito::Matcher::Any)
+                    .with_status(404)
+                    .with_body(format!(r#"{{"error":"x","code":"{code}"}}"#))
+                    .create_async().await;
+            }
+            let snap = client_for(server.url()).snapshot().unwrap();
+
+            assert_eq!(snap.delete_file("r1", "/a", -1, false).await.is_ok(), gone, "delete {code}");
+            assert_eq!(snap.move_file("r1", "/a", "/b", -1, false).await.is_ok(), gone, "move {code}");
+        }
     }
 }

@@ -61,6 +61,16 @@ impl IgnoreMatcher {
     }
 }
 
+/// What operating systems leave behind in folders (the system files of the
+/// default patterns): nothing is lost when it goes with its folder.
+const SYSTEM_JUNK: &str = ".DS_Store\n._*\n.Spotlight-V100\n.Trashes\n.AppleDouble\n\
+                           Thumbs.db\nehthumbs.db\ndesktop.ini";
+
+/// Whether the file or folder at `db_rel` is, or is inside, [`SYSTEM_JUNK`].
+pub(crate) fn is_system_junk(db_rel: &str) -> bool {
+    IgnoreMatcher::from_patterns(SYSTEM_JUNK).is_ignored_db_path(db_rel, false)
+}
+
 /// One pattern line the gitignore engine rejected. `line` is 1-based so
 /// it maps straight onto the editor's row numbers; `message` is the engine's
 /// own error so the UI can show why.
@@ -264,5 +274,15 @@ mod tests {
         assert!(IgnoreMatcher::from_patterns("*.log\n!important.log").has_negations());
         assert!(!IgnoreMatcher::from_patterns(crate::db::DEFAULT_IGNORE_PATTERNS).has_negations(),
             "the shipped defaults have none — a fresh client gets the cheap path");
+    }
+
+    #[test]
+    fn system_junk_is_what_operating_systems_leave_behind() {
+        for junk in ["/a/Thumbs.db", "/.DS_Store", "/a/desktop.ini", "/.Trashes/x"] {
+            assert!(is_system_junk(junk), "{junk}");
+        }
+        for kept in ["/.env", "/a.tmp", "/a.bak", "/node_modules/x"] {
+            assert!(!is_system_junk(kept), "{kept}");
+        }
     }
 }

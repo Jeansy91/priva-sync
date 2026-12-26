@@ -41,9 +41,22 @@ func (h *ShareHandler) CreatePublicLink(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, ErrShareFieldsMiss, "path and kind (read|write) required")
 		return
 	}
-	if req.Kind == "write" && isFileShare(r.Context(), h.files, &model.Share{SyncRootID: &rootID, Path: req.Path}) {
-		writeError(w, http.StatusBadRequest, ErrShareFieldsMiss, "write link not allowed for files")
+	cleanPath, err := sanitizePath(req.Path)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, ErrInvalidPath, "invalid path")
 		return
+	}
+	req.Path = cleanPath
+	if req.Kind == "write" {
+		isFile, err := isFileShare(r.Context(), h.files, &model.Share{SyncRootID: &rootID, Path: req.Path})
+		if err != nil {
+			writeInternalError(w, "public link: file lookup failed", err)
+			return
+		}
+		if isFile {
+			writeError(w, http.StatusBadRequest, ErrShareFieldsMiss, "write link not allowed for files")
+			return
+		}
 	}
 	expiresAt, ok := parseOptionalExpiry(req.ExpiresAt)
 	if !ok {
@@ -53,7 +66,7 @@ func (h *ShareHandler) CreatePublicLink(w http.ResponseWriter, r *http.Request) 
 
 	agg, err := h.shares.EnsurePublicShare(r.Context(), claims.UserID, rootID, req.Path)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+		writeLookupError(w, err, ErrFileNotFound, "file not found")
 		return
 	}
 	token, err := generateToken()
@@ -93,7 +106,7 @@ func (h *ShareHandler) DeletePublicLink(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	share, err := h.shares.FindPublicShare(r.Context(), claims.UserID, rootID, path)
+	share, err := h.findPublicShare(r.Context(), claims.UserID, rootID, path)
 	if errors.Is(err, repository.ErrNotFound) {
 		w.WriteHeader(http.StatusNoContent)
 		return

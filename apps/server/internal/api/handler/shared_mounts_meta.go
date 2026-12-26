@@ -30,9 +30,18 @@ func (h *ShareHandler) MountStats(w http.ResponseWriter, r *http.Request) {
 	if share == nil {
 		return
 	}
-	if isFileShare(r.Context(), h.files, share) {
+	isFile, err := isFileShare(r.Context(), h.files, share)
+	if err != nil {
+		writeInternalError(w, "mount listing: file lookup failed", err)
+		return
+	}
+	if isFile {
 		dbFile, err := h.files.FindByPath(r.Context(), *share.SyncRootID, share.Path)
-		if err != nil || dbFile.IsDeleted {
+		if err != nil {
+			writeLookupError(w, err, ErrFileNotFound, "file not found")
+			return
+		}
+		if dbFile.IsDeleted {
 			writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
 			return
 		}
@@ -181,12 +190,11 @@ func (h *ShareHandler) DownloadMountFile(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	dbFile, err := h.files.FindByPath(r.Context(), *share.SyncRootID, target)
-	if err != nil || dbFile.IsDeleted || dbFile.IsDir {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+	if !requireLiveFile(w, dbFile, err) {
 		return
 	}
 	w.Header().Set("Content-Disposition", contentDispositionAttachment(path.Base(target)))
 	w.Header().Set("X-Content-Hash", hex.EncodeToString(dbFile.ContentHash))
 	w.Header().Set("X-Server-Version", strconv.FormatInt(dbFile.ServerVersion, 10))
-	serveFileContent(w, r, h.storage, share.UserID, share.SyncRootID.String(), target, dbFile)
+	serveFileContent(w, r, h.files, h.storage, share.UserID, *share.SyncRootID, target, dbFile)
 }

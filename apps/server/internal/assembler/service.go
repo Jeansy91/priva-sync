@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -144,6 +145,9 @@ func (s *Service) attempt(ctx context.Context, sess *model.UploadSession) *failu
 	written, hash, err := s.storage.FinalizeChunks(sess.ID, sess.UserID, rootID, stagingPath, tee)
 	if err != nil {
 		slog.Error("assembler: assembly failed", "session_id", sess.ID, "error", err)
+		if errors.Is(err, syscall.ENOTDIR) {
+			return &failure{errcode.ParentNotDirectory, true}
+		}
 		if errors.Is(err, fs.ErrNotExist) {
 			// A chunk that is gone does not come back; another attempt would
 			// only reread whatever is left of it.
@@ -197,6 +201,9 @@ func (s *Service) attempt(ctx context.Context, sess *model.UploadSession) *failu
 			return &failure{errcode.QuotaExceeded, true}
 		}
 		slog.Error("assembler: commit failed", "session_id", sess.ID, "error", err)
+		if code, refused := refusalCode(err); refused {
+			return &failure{code, true}
+		}
 		return &failure{errcode.UploadFailed, false}
 	}
 
@@ -216,6 +223,19 @@ func (s *Service) attempt(ctx context.Context, sess *model.UploadSession) *failu
 		slog.Warn("assembler: chunk cleanup failed", "session_id", sess.ID, "error", err)
 	}
 	return nil
+}
+
+// refusalCode names the commit errors that depend on the path alone.
+func refusalCode(err error) (string, bool) {
+	switch {
+	case errors.Is(err, repository.ErrParentNotDirectory), errors.Is(err, syscall.ENOTDIR):
+		return errcode.ParentNotDirectory, true
+	case errors.Is(err, repository.ErrPathIsDirectory):
+		return errcode.PathIsDirectory, true
+	case errors.Is(err, storage.ErrReservedPath), errors.Is(err, storage.ErrInvalidUserPath):
+		return errcode.InvalidPath, true
+	}
+	return "", false
 }
 
 func (s *Service) discard(sess *model.UploadSession, rootID, stagingPath string) {

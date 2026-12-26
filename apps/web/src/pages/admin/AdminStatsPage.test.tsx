@@ -39,4 +39,14 @@ describe('AdminStatsPage — DE', () => {
     expect(await findByText('42')).toBeInTheDocument()        // 24h logins
     expect((await findAllByText('7')).length).toBeGreaterThan(0) // users.total bzw. shares.active
   })
+
+  it('zeigt nicht lesbare Kennzahlen als Strich statt als 0', async () => {
+    vi.spyOn(apiClient.admin, 'getStats' as any).mockResolvedValue({
+      ...SAMPLE, sync_roots: { total: 0 }, unavailable: ['sync_roots'],
+    })
+    const { findByRole, findAllByText, queryByText } = renderWithI18n(<AdminStatsPage />, { lang: 'de' })
+    expect(await findByRole('status')).toHaveTextContent('nicht gelesen')
+    expect((await findAllByText('—')).length).toBe(1)
+    expect(queryByText('12')).not.toBeInTheDocument()
+  })
 })

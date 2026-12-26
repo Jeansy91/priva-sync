@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"privasync/server/internal/api/middleware"
+	"privasync/server/internal/repository"
 )
 
 // mountGrantOf names the recipient grant a mount request runs under, for
@@ -30,20 +32,23 @@ func mountGrantOf(r *http.Request) mountGrant {
 //
 // Without it a download, media or office-preview token kept working for its
 // whole lifetime after the share, the grant or the giver's account was gone.
-func (h *FileHandler) mountGrantStillValid(ctx context.Context, m mountGrant, rootID uuid.UUID, p string) bool {
+func (h *FileHandler) mountGrantStillValid(ctx context.Context, m mountGrant, rootID uuid.UUID, p string) (bool, error) {
 	if !m.isMount() {
-		return true
+		return true, nil
 	}
 	share, err := h.shares.FindMountByGrant(ctx, m.GrantID, m.RecipientID)
+	if errors.Is(err, repository.ErrNotFound) {
+		return false, nil
+	}
 	if err != nil {
-		return false
+		return false, err
 	}
 	if share.ExpiresAt != nil && time.Now().After(*share.ExpiresAt) {
-		return false
+		return false, nil
 	}
 	if share.SyncRootID == nil || *share.SyncRootID != rootID {
-		return false
+		return false, nil
 	}
 	base := strings.TrimSuffix(share.Path, "/")
-	return p == share.Path || p == base || strings.HasPrefix(p, base+"/")
+	return p == share.Path || p == base || strings.HasPrefix(p, base+"/"), nil
 }

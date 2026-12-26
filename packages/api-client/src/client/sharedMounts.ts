@@ -41,21 +41,14 @@ export function makeSharedMountsApi(http: HttpClient) {
       u.searchParams.set('path', path)
       if (size) u.searchParams.set('size', size.toString())
       if (fit)  u.searchParams.set('fit',  fit)
-      return fetch(u.toString(), {
-        headers:     http.authHeaders(),
-        credentials: 'include',
-      })
+      return http.fetch(u.toString())
     },
 
     download: (shareID: string, path: string, opts: { range?: string } = {}): Promise<Response> => {
       const u = new URL(`${http.absoluteBase()}/api/v1/shared-mounts/${shareID}/download`)
       u.searchParams.set('path', path)
-      return fetch(u.toString(), {
-        headers: {
-          ...http.authHeaders(),
-          ...(opts.range ? { Range: opts.range } : {}),
-        },
-        credentials: 'include',
+      return http.fetch(u.toString(), {
+        headers: opts.range ? { Range: opts.range } : {},
       })
     },
 
@@ -146,10 +139,7 @@ export function makeSharedMountsApi(http: HttpClient) {
 
     // The loser copy's bytes, served from the giver's storage.
     conflictFile: (shareID: string, conflictID: string): Promise<Response> =>
-      fetch(`${http.absoluteBase()}/api/v1/shared-mounts/${shareID}/conflicts/${conflictID}/file`, {
-        headers:     http.authHeaders(),
-        credentials: 'include',
-      }),
+      http.fetch(`${http.absoluteBase()}/api/v1/shared-mounts/${shareID}/conflicts/${conflictID}/file`),
 
     // Resolve a conflict inside the mount. Requires can_write; the server
     // resolves under the giver so quota/storage stay with the owner.
@@ -163,13 +153,9 @@ export function makeSharedMountsApi(http: HttpClient) {
       }),
 
     upload: (shareID: string, path: string, file: Blob, mtime?: Date) =>
-      fetch(`${http.baseURL}/api/v1/shared-mounts/${shareID}/files?path=${encodeURIComponent(path)}`, {
+      http.fetch(`${http.baseURL}/api/v1/shared-mounts/${shareID}/files?path=${encodeURIComponent(path)}`, {
         method: 'POST',
-        headers: {
-          'Authorization': http.accessToken ? `Bearer ${http.accessToken}` : '',
-          'X-File-Mtime':  mtime?.toISOString() ?? new Date().toISOString(),
-        },
-        credentials: 'include',
+        headers: { 'X-File-Mtime': mtime?.toISOString() ?? new Date().toISOString() },
         body: file,
       }).then(async (res) => {
         if (!res.ok) throw new ApiRequestError(res.status, await res.json())
@@ -180,8 +166,9 @@ export function makeSharedMountsApi(http: HttpClient) {
     // files.saveText; `ifMatch` is the loaded server_version.
     saveText: (shareID: string, path: string, content: string, opts: { ifMatch?: number; mtime?: Date } = {}): Promise<SaveResult> =>
       putText(
+        http,
         `${http.absoluteBase()}/api/v1/shared-mounts/${shareID}/files?path=${encodeURIComponent(path)}`,
-        content, http.accessToken, opts,
+        content, opts,
       ),
   }
 }

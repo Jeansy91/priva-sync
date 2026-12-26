@@ -13,6 +13,7 @@ import (
 	"privasync/server/internal/jobs"
 	"privasync/server/internal/model"
 	"privasync/server/internal/repository"
+	"privasync/server/internal/thumbnail"
 )
 
 // writeThumbFile creates a fake cache entry at <dir>/<hexHash>_256_cover.jpg.
@@ -28,7 +29,7 @@ func writeThumbFile(t *testing.T, dir, hexHash string) string {
 	return path
 }
 
-// PruneThumbs walks <data>/thumbs/v2/<userID>/<rootID>/*, deleting entries
+// PruneThumbs walks <data>/thumbs/v3/<userID>/<rootID>/*, deleting entries
 // whose owning user/root no longer exists in the DB, plus entries whose
 // content-hash prefix no longer matches a live (non-deleted) file in that
 // root. This exercises the DB-backed orchestration (loadActiveHashesByRoot +
@@ -60,7 +61,7 @@ func TestPruneThumbs_RemovesOrphansAndStaleKeepsLive(t *testing.T) {
 		t.Fatalf("upsert live file: %v", err)
 	}
 
-	thumbsRoot := filepath.Join(stor.DataPath(), "thumbs", "v2")
+	thumbsRoot := filepath.Join(stor.DataPath(), "thumbs", thumbnail.CacheVersion)
 	liveDir := filepath.Join(thumbsRoot, u.ID.String(), root.ID.String())
 	liveHex := hex.EncodeToString(liveHash)
 	liveThumb := writeThumbFile(t, liveDir, liveHex)
@@ -76,12 +77,18 @@ func TestPruneThumbs_RemovesOrphansAndStaleKeepsLive(t *testing.T) {
 	orphanUserDir := filepath.Join(thumbsRoot, orphanUserID.String(), uuid.New().String())
 	writeThumbFile(t, orphanUserDir, "ee00ee00ee00ee00ee00ee00ee00ee00")
 
+	// An earlier cache version goes even where its entry is still live.
+	oldThumb := writeThumbFile(t, filepath.Join(stor.DataPath(), "thumbs", "v2", u.ID.String(), root.ID.String()), liveHex)
+
 	removed, err := jobs.PruneThumbs(ctx, pool, stor.DataPath())
 	if err != nil {
 		t.Fatalf("PruneThumbs: %v", err)
 	}
-	if removed != 3 {
-		t.Errorf("removed = %d, want 3 (stale hash + orphan root + orphan user)", removed)
+	if removed != 4 {
+		t.Errorf("removed = %d, want 4 (old version + stale hash + orphan root + orphan user)", removed)
+	}
+	if _, err := os.Stat(oldThumb); !os.IsNotExist(err) {
+		t.Errorf("thumb of the old cache version should be removed, stat err = %v", err)
 	}
 
 	if _, err := os.Stat(liveThumb); err != nil {
@@ -98,7 +105,7 @@ func TestPruneThumbs_RemovesOrphansAndStaleKeepsLive(t *testing.T) {
 	}
 }
 
-// No thumbs/v2 directory at all is the common case (fresh install) and must
+// No thumbs/v3 directory at all is the common case (fresh install) and must
 // short-circuit to (0, nil) rather than erroring on the missing root.
 func TestPruneThumbs_MissingDirIsNoop(t *testing.T) {
 	pool, stor, _, _ := newPruneEnv(t)
@@ -108,6 +115,24 @@ func TestPruneThumbs_MissingDirIsNoop(t *testing.T) {
 	}
 	if removed != 0 {
 		t.Errorf("removed = %d, want 0", removed)
+	}
+}
+
+// Caches of earlier versions go as a whole, also before the current one exists.
+func TestPruneThumbs_RemovesObsoleteCacheVersions(t *testing.T) {
+	pool, stor, _, _ := newPruneEnv(t)
+	old := filepath.Join(stor.DataPath(), "thumbs", "v2")
+	writeThumbFile(t, filepath.Join(old, uuid.NewString(), uuid.NewString()), "aabbcc")
+
+	removed, err := jobs.PruneThumbs(context.Background(), pool, stor.DataPath())
+	if err != nil {
+		t.Fatalf("PruneThumbs: %v", err)
+	}
+	if removed != 1 {
+		t.Errorf("removed = %d, want 1", removed)
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Errorf("obsolete cache should be removed, stat err = %v", err)
 	}
 }
 

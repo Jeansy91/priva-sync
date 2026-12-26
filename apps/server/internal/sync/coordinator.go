@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -38,6 +39,7 @@ type Coordinator interface {
 	DeleteSubtree(ctx context.Context, cmd DeleteSubtreeCmd) (DeleteSubtreeResult, error)
 	RestoreFromTrash(ctx context.Context, cmd RestoreCmd) (RestoreResult, error)
 	EmptyTrash(ctx context.Context, cmd EmptyTrashCmd) error
+	PurgeTrash(ctx context.Context, cmd PurgeTrashCmd) error
 	DeleteSyncRoot(ctx context.Context, cmd DeleteSyncRootCmd) (DeleteSyncRootResult, error)
 	ResolveConflict(ctx context.Context, cmd ResolveConflictCmd) (ResolveConflictResult, error)
 }
@@ -119,6 +121,22 @@ func resolveActor(actor, owner uuid.UUID) uuid.UUID {
 	return actor
 }
 
+// lastConflictStamp is the Unix second of the latest conflict name.
+var lastConflictStamp atomic.Int64
+
+// nextConflictStamp returns the current second, or the one after the last it
+// handed out. Two copies of one path therefore never share a name, which would
+// let the second overwrite the first; under a burst the stamps run ahead.
+func nextConflictStamp() time.Time {
+	for {
+		last := lastConflictStamp.Load()
+		next := max(time.Now().Unix(), last+1)
+		if lastConflictStamp.CompareAndSwap(last, next) {
+			return time.Unix(next, 0).UTC()
+		}
+	}
+}
+
 // buildConflictPath constructs a conflict-marker path that preserves the
 // original extension so the OS/shell still opens it correctly.
 // e.g. "/docs/report.pdf" -> "/docs/report.conflict-20260419T153000.pdf".
@@ -128,7 +146,7 @@ func buildConflictPath(orig string) string {
 	dir, name := path.Split(orig)
 	ext := path.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
-	marker := fmt.Sprintf(".conflict-%s", time.Now().UTC().Format("20060102T150405"))
+	marker := fmt.Sprintf(".conflict-%s", nextConflictStamp().Format("20060102T150405"))
 	// An "extension" too long to keep next to the marker is part of the name.
 	if len(ext) > storage.MaxSegmentBytes/2 {
 		stem, ext = name, ""

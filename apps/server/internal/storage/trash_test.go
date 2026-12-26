@@ -123,7 +123,7 @@ func TestDeleteTrash_NonexistentIsNotAnError(t *testing.T) {
 }
 
 func TestParseTrashTimestamp_InvertsTrashTimestamp(t *testing.T) {
-	now := time.Date(2026, 4, 17, 18, 22, 3, 0, time.UTC)
+	now := time.Date(2026, 4, 17, 18, 22, 3, 5, time.UTC)
 	encoded := trashTimestamp(now)
 
 	got, err := ParseTrashTimestamp(encoded)
@@ -138,5 +138,13 @@ func TestParseTrashTimestamp_InvertsTrashTimestamp(t *testing.T) {
 func TestParseTrashTimestamp_InvalidInputRejected(t *testing.T) {
 	if _, err := ParseTrashTimestamp("not-a-timestamp"); err == nil {
 		t.Fatal("parseTrashTimestamp: want error for malformed input")
+	}
+}
+
+// Trash directories written before the timestamp had nanoseconds must still parse.
+func TestParseTrashTimestamp_WholeSeconds(t *testing.T) {
+	got, err := ParseTrashTimestamp("2026-04-17T18-22-03Z")
+	if err != nil || !got.Equal(time.Date(2026, 4, 17, 18, 22, 3, 0, time.UTC)) {
+		t.Fatalf("got %v, %v", got, err)
 	}
 }

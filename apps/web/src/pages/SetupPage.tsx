@@ -15,7 +15,7 @@ function makeSetupSchema(t: (k: string) => string) {
     token:    z.string().min(1, t('setup.tokenRequired')),
     username: z.string().min(1, t('setup.usernameRequired')),
     email:    z.string().email(t('setup.emailInvalid')),
-    password: z.string().min(8, t('setup.passwordMin')),
+    password: z.string().min(12, t('setup.passwordMin')),
   })
 }
 

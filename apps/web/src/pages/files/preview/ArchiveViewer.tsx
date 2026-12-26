@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { AlertCircle, FileIcon as FileIconLucide, Folder, Loader2 } from 'lucide-react'
 import { useTranslation } from '@privasync/i18n'
 import { archiveListFrom, type FileSource } from '../../../lib/fileSource'
+import { formatBytes } from '../../../lib/format'
 
 type Entry = { path: string; size: number; isDir: boolean }
 
@@ -75,12 +76,4 @@ export function ArchiveViewer({ source, path }: { source: FileSource; path: stri
       </table>
     </div>
   )
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B'
-  const k = 1024
-  const sizes = ['B', 'KB', 'MB', 'GB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`
 }

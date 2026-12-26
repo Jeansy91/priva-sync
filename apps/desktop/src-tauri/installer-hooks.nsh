@@ -88,11 +88,11 @@ FunctionEnd
 
 ; Runs register-context-menu-v2.ps1 and handles its exit codes (see above).
 !macro PRIVASYNC_CONTEXTMENU_ACTION action
-  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\register-context-menu-v2.ps1" -Action ${action}'
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\register-context-menu-v2.ps1" -Action ${action}'
   Pop $0
   ${If} $0 == 10
     !insertmacro PRIVASYNC_ELEVATE_INSTALL_CERT
-    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\register-context-menu-v2.ps1" -Action ${action} -ElevationDone'
+    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\register-context-menu-v2.ps1" -Action ${action} -ElevationDone'
     Pop $0
   ${EndIf}
   ${If} $0 == 20
@@ -110,7 +110,7 @@ FunctionEnd
 ; Uninstaller variant: only Remove, never needs the certificate path (and an
 ; installer Function cannot be called from the uninstaller anyway).
 !macro PRIVASYNC_CONTEXTMENU_UNINSTALL
-  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\register-context-menu-v2.ps1" -Action Remove'
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\register-context-menu-v2.ps1" -Action Remove'
   Pop $0
   ${If} $0 == 20
     !insertmacro PRIVASYNC_ELEVATE_REMOVE_CERT
@@ -142,7 +142,14 @@ FunctionEnd
 ; path without killing Explorer or forcing a reboot.
 !macro PRIVASYNC_RELEASE_SHELL_DLL
   IfFileExists "$INSTDIR\privasync_shell.dll" 0 privasync_shell_free
-    ExecWait 'regsvr32.exe /u /s "$INSTDIR\privasync_shell.dll"'
+    ; Unregistering runs the DLL's own code: not from a user-writable folder
+    ; in an elevated installer. Moving it aside below needs no unregistering.
+    Push $0
+    UserInfo::GetAccountType
+    Pop $0
+    StrCmp $0 "Admin" +2
+      ExecWait '"$SYSDIR\regsvr32.exe" /u /s "$INSTDIR\privasync_shell.dll"'
+    Pop $0
     Delete "$INSTDIR\privasync_shell.dll"
     IfFileExists "$INSTDIR\privasync_shell.dll" 0 privasync_shell_free
       ; Still there: Explorer has it mapped. Rename it out of the way.
@@ -165,16 +172,21 @@ FunctionEnd
   ;  (a) register-context-menu.ps1 + register-context-menu-elevated.ps1: old
   ;      script with the elevated helper, supports PrepareInstall.
   ;  (b) only register-context-menu.ps1: oldest, only accepts Remove.
+  ; An elevated installer runs none of them: the folder is user-writable.
+  ; POSTINSTALL registers the new files either way.
+  UserInfo::GetAccountType
+  Pop $0
+  StrCmp $0 "Admin" privasync_preinstall_context_removed
   IfFileExists "$INSTDIR\register-context-menu-v2.ps1" 0 privasync_preinstall_not_v2
   !insertmacro PRIVASYNC_CONTEXTMENU_ACTION PrepareInstall
   Goto privasync_preinstall_context_removed
   privasync_preinstall_not_v2:
   IfFileExists "$INSTDIR\register-context-menu.ps1" 0 privasync_preinstall_context_removed
   IfFileExists "$INSTDIR\register-context-menu-elevated.ps1" 0 privasync_legacy_context_remove
-  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\register-context-menu.ps1" -Action PrepareInstall'
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\register-context-menu.ps1" -Action PrepareInstall'
   Goto privasync_legacy_checked
   privasync_legacy_context_remove:
-  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\register-context-menu.ps1" -Action Remove'
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\register-context-menu.ps1" -Action Remove'
   privasync_legacy_checked:
   Pop $0
   ${If} $0 != 0

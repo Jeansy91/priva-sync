@@ -26,6 +26,7 @@ func TestRecoverShares_RevokedLegacyTokenStaysRevoked(t *testing.T) {
 		t.Fatalf("create root: %v", err)
 	}
 
+	sharedPath(t, fx, owner.ID, sr.ID, "/dir")
 	old := "old-" + uuid.NewString()
 	created, err := fx.shares.Create(ctx, &model.Share{
 		UserID: owner.ID, SyncRootID: &sr.ID, Path: "/dir",

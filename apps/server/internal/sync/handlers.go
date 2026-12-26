@@ -3,7 +3,10 @@ package sync
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
+	"syscall"
 
 	"github.com/google/uuid"
 
@@ -95,27 +98,31 @@ func BuildHandlers(stor *storage.Service, hub *sse.Hub, mailer *mail.Mailer, use
 	reg := outbox.Registry{}
 
 	outbox.Register(reg, func(ctx context.Context, p RenamePayload) error {
-		return stor.Move(p.UserID, p.RootID.String(), p.From, p.To, mergeResolver(ctx, stor, files, ob, p))
+		return classify(stor.Move(p.UserID, p.RootID.String(), p.From, p.To, mergeResolver(ctx, stor, files, ob, p)))
 	})
 	outbox.Register(reg, func(_ context.Context, p CopyPayload) error {
 		if p.Tree {
-			return stor.CopyEntries(p.UserID, p.RootID.String(), p.From, p.To, p.Entries)
+			return classify(stor.CopyEntries(p.UserID, p.RootID.String(), p.From, p.To, p.Entries))
 		}
-		return stor.CopyPath(p.UserID, p.RootID.String(), p.From, p.To)
+		return classify(stor.CopyPath(p.UserID, p.RootID.String(), p.From, p.To))
 	})
-	outbox.Register(reg, func(_ context.Context, p TrashPayload) error {
-		return stor.MoveFile(p.UserID, p.RootID.String(), p.From, p.To)
+	outbox.Register(reg, func(ctx context.Context, p TrashPayload) error {
+		// A folder is never trashed as a whole. Older versions queued that for
+		// a mount folder, whose files stayed live.
+		if files != nil && stor.IsDir(p.UserID, p.RootID.String(), p.From) {
+			retired, err := retireFolderTrash(ctx, stor, files, p)
+			if err != nil || retired {
+				return err
+			}
+		}
+		return classify(stor.MoveFile(p.UserID, p.RootID.String(), p.From, p.To))
 	})
 	outbox.Register(reg, func(_ context.Context, p UntrashPayload) error {
-		return stor.MoveFile(p.UserID, p.RootID.String(), p.From, p.To)
+		return classify(stor.MoveFile(p.UserID, p.RootID.String(), p.From, p.To))
 	})
 	outbox.Register(reg, func(ctx context.Context, p PrunePayload) error {
 		return stor.PruneEmptyDirs(p.UserID, p.RootID.String(), p.From, func(dir string) (bool, error) {
-			row, err := files.FindByPath(ctx, p.RootID, dir)
-			if errors.Is(err, repository.ErrNotFound) {
-				return false, nil
-			}
-			return err == nil && row.IsDir, err
+			return liveDirRow(ctx, files, p.RootID, dir)
 		})
 	})
 	outbox.Register(reg, func(_ context.Context, p DeletePayload) error {
@@ -129,4 +136,40 @@ func BuildHandlers(stor *storage.Service, hub *sse.Hub, mailer *mail.Mailer, use
 	registerMailHandlers(reg, mailer, users, ob, baseURL)
 
 	return reg
+}
+
+// retireFolderTrash settles a trash entry whose source is a folder without
+// touching a single file: live rows keep their bytes where they are, only empty
+// directories go. It reports false when the trash record is a file's.
+func retireFolderTrash(ctx context.Context, stor *storage.Service, files *repository.FileRepository, p TrashPayload) (bool, error) {
+	retired, err := files.RetireFolderTrash(ctx, p.RootID, p.From, p.To)
+	if err != nil || !retired {
+		return false, err
+	}
+	err = stor.PruneEmptyDirs(p.UserID, p.RootID.String(), p.From, func(dir string) (bool, error) {
+		return liveDirRow(ctx, files, p.RootID, dir)
+	})
+	return true, err
+}
+
+func liveDirRow(ctx context.Context, files *repository.FileRepository, rootID uuid.UUID, dir string) (bool, error) {
+	row, err := files.FindByPath(ctx, rootID, dir)
+	if errors.Is(err, repository.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil && row.IsDir, err
+}
+
+// classify marks the storage errors that a retry alone cannot resolve.
+func classify(err error) error {
+	for _, permanent := range []error{
+		syscall.ENOTDIR, syscall.EISDIR, syscall.ENAMETOOLONG,
+		fs.ErrExist, // includes ENOTEMPTY and storage.ErrMergeBlocked
+		storage.ErrInvalidMove, storage.ErrInvalidUserPath,
+	} {
+		if errors.Is(err, permanent) {
+			return fmt.Errorf("%w: %w", outbox.ErrDeterministic, err)
+		}
+	}
+	return err
 }

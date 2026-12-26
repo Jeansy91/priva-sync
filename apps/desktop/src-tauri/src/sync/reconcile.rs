@@ -15,13 +15,13 @@ use crate::cloud_files::{self, PlaceholderInfo};
 use crate::db::SyncRootEntry;
 use super::local_fs::{LocalFs, Stamp, SystemFs};
 use crate::db::LocalDb;
-use super::{mark_server_initiated_remove, moves, refresh_identity, LocalChange, SyncEngine, adopt_server_files, apply_server_dir_entry, hash_file, TransferOp, CHANGES_PAGE_LIMIT, RETRY_STAT_BATCH_SIZE};
+use super::{mark_server_initiated_remove, moves, refresh_identity, LocalChange, SyncEngine, adopt_server_files, apply_server_dir_entry, hash_file, TransferOp, CHANGES_PAGE_LIMIT, RETRY_STAT_BATCH_SIZE, Progress};
 use super::engine_placeholders::record_dirty_dirs;
 use super::predicates::{detect_renames, merge_prefix_moves, RenamePlan};
 use super::retry::{compute_next_retry, with_retry};
 use super::paths::{
-    canonicalize_server_path, check_server_path, resolve_row_path, takes_over_nfc_file,
-    vet_server_path,
+    canonicalize_server_path, check_server_path, resolve_row_path, skip_linked_rel,
+    make_conflict_path, takes_over_nfc_file, vet_server_path,
 };
 use super::ignore::IgnoreMatcher;
 use super::failure::{record_failure, materialise_conflict};
@@ -311,17 +311,21 @@ impl SyncEngine {
         }
         // Folder moves of our own coming back: a version the answer to one did
         // not reach is made up for here.
-        for event in moves {
-            if self.db.move_echoes(&root.id, &event.old_prefix, &event.new_prefix).unwrap_or(0) > 0 {
-                if let Err(e) = moves::heal_moved_versions(&self.db, &self.api, root, &event.new_prefix).await {
-                    warn!("cannot check the versions under '{}': {e:#}", event.new_prefix);
-                }
-            }
+        let own: Vec<&str> = moves.iter()
+            .filter(|e| self.db.move_echoes(&root.id, &e.old_prefix, &e.new_prefix).unwrap_or(0) > 0)
+            .map(|e| e.new_prefix.as_str())
+            .collect();
+        if let Err(e) = moves::heal_moved_versions(&self.db, &self.api, root, &own).await {
+            warn!("cannot check the versions under {} moved folder(s): {e:#}", own.len());
         }
         // After the renames: a folder move brings the rows to where they are meant.
         taken.note(&self.db, &root.id, changes, moves)?;
 
+        let mut progress = Progress::new();
         for (i, entry) in changes.iter().enumerate() {
+            if progress.due() {
+                info!("'{}': {i}/{total} server change(s) processed", root.name);
+            }
             if settled_by_rename(&self.db, &root.id, &plan, entry) {
                 continue;
             }
@@ -352,7 +356,11 @@ impl SyncEngine {
         // creating, replacing or removing something inside it — which is
         // exactly what clears those directories' Explorer status. Recorded up
         // front so a partially-applied change still gets its folders settled.
-        self.mark_dirs_dirty(&root.id, &entry.path, entry.is_dir && !entry.is_deleted);
+        // Only a vetted path: it is joined onto the sync folder later.
+        let base = Path::new(&root.local_path);
+        if let Some(path) = vet_server_path(base, &entry.path, crate::long_paths::enabled()) {
+            self.mark_dirs_dirty(&root.id, &path, entry.is_dir && !entry.is_deleted);
+        }
 
         if let Err(e) = self.apply_server_change(root, entry, Some(taken)).await {
             // The page comes again as a whole: nothing to note about one entry.
@@ -394,7 +402,11 @@ impl SyncEngine {
     ) -> bool {
         let matcher = IgnoreMatcher::from_patterns(&self.db.get_ignore_patterns().unwrap_or_default());
         let long_paths = crate::long_paths::enabled();
+        let mut progress = Progress::new();
         for (i, (old, new)) in plan.renames.iter().enumerate() {
+            if progress.due() {
+                info!("'{}': {i}/{} server rename(s) processed", root.name, plan.renames.len());
+            }
             let earlier = earlier_in_page(&plan.renames, i);
             if !root.read_only && !another_page(&self.db, &root.id) {
                 return false;
@@ -573,6 +585,12 @@ impl SyncEngine {
             }
         }
 
+        // Nothing is written or removed through a link, and what rows there are
+        // behind one are let go (ADR-0105). Done with, not a failure.
+        if skip_linked_rel(&self.db, &root.id, base, &entry.path)? {
+            return Ok(());
+        }
+
         // A name a swap parks a file under for a moment (ADR-0101). Whoever
         // swapped moves it on; it never becomes a local file.
         if !entry.is_deleted && moves::is_parked(&entry.path) {
@@ -725,6 +743,11 @@ impl SyncEngine {
                         entry.path,
                     ),
                 );
+                // A file without a row was never uploaded (an excluded one,
+                // say): there is no other copy of it.
+                if let Some(copy) = save_unknown_file(&self.db, &SystemFs, &root.id, &entry.path, &local_path)? {
+                    warn!("'{}' was never uploaded, kept as '{}'", entry.path, copy.display());
+                }
                 self.download_server_entry(root, entry, &local_path, &seen).await
             }
             ServerChangeAction::AlreadyInSync => {
@@ -1102,6 +1125,19 @@ pub(super) fn take_unchanged_content(
         }
     }
     Ok(true)
+}
+
+/// Copy the file at `local_path` aside before the server's content goes over
+/// it, when no row knows of it: nobody else has those bytes.
+pub(super) fn save_unknown_file(
+    db: &LocalDb, fs: &dyn LocalFs, root_id: &str, rel: &str, local_path: &Path,
+) -> Result<Option<std::path::PathBuf>> {
+    if db.get_file(root_id, rel)?.is_some() || !local_path.is_file() || fs.is_dehydrated(local_path) {
+        return Ok(None);
+    }
+    let copy = make_conflict_path(local_path);
+    std::fs::copy(local_path, &copy)?;
+    Ok(Some(copy))
 }
 
 /// Stage a server tombstone for the inbound bulk-delete guard. Only a path

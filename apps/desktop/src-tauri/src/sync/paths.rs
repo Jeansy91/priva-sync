@@ -256,6 +256,75 @@ fn entry_exists(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// A path below the sync root that is, or lies behind, a link (ADR-0105).
+#[derive(Debug)]
+struct BehindLink(PathBuf);
+
+impl std::fmt::Display for BehindLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not synced, behind a link: {}", self.0.display())
+    }
+}
+
+impl std::error::Error for BehindLink {}
+
+/// The first link on the way from `base` down to `path`, `path` included;
+/// `base` itself may be one. A link is what Rust calls a symlink: a symlink,
+/// and on Windows every name-surrogate reparse point (junction, mount point).
+/// Cloud Files placeholders are reparse points too, but no surrogates.
+pub(super) fn link_below(base: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
+    let Ok(below) = path.strip_prefix(base) else { return Ok(None) };
+    let mut at = base.to_path_buf();
+    for part in below.components() {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(Some(at)),
+            Ok(_) => {}
+            Err(e) if is_not_there(&e) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
+/// Links are not synced (ADR-0105). What rows there are at and below `link`
+/// are forgotten, so that none of them can ever be taken for a deletion: the
+/// server keeps what it has.
+fn forget_link(db: &LocalDb, root_id: &str, base: &Path, link: &Path) -> Result<()> {
+    static REPORTED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+    if REPORTED.lock().is_ok_and(|mut seen| {
+        seen.get_or_insert_default().insert(link.to_path_buf())
+    }) {
+        warn!("not synced: '{}' is a link", link.display());
+    }
+    db.forget_subtree(root_id, &row_key(db, root_id, base, link)?)
+}
+
+/// Whether `path` is or lies behind a link; its rows are forgotten then.
+pub(super) fn skip_linked(db: &LocalDb, root_id: &str, base: &Path, path: &Path) -> Result<bool> {
+    let Some(link) = link_below(base, path)? else { return Ok(false) };
+    forget_link(db, root_id, base, &link)?;
+    Ok(true)
+}
+
+/// [`skip_linked`] for a DB or server path. Other reasons for which it cannot
+/// be resolved are left to the caller.
+pub(super) fn skip_linked_rel(db: &LocalDb, root_id: &str, base: &Path, rel: &str) -> Result<bool> {
+    let Err(e) = resolve_row_path(db, root_id, base, rel) else { return Ok(false) };
+    let Some(BehindLink(link)) = e.get_ref().and_then(|e| e.downcast_ref()) else { return Ok(false) };
+    forget_link(db, root_id, base, link)?;
+    Ok(true)
+}
+
+/// `path`, unless it leads through a link: nothing the server asks for is
+/// written, moved or removed through one.
+fn refuse_links(base: &Path, path: PathBuf) -> io::Result<PathBuf> {
+    match link_below(base, &path)? {
+        Some(link) => Err(io::Error::other(BehindLink(link))),
+        None => Ok(path),
+    }
+}
+
 /// Turn a DB/server path into the local path of the entry it names (ADR-0099).
 ///
 /// Rows and server paths are NFC, but the name on disk may be NFD, which
@@ -266,9 +335,10 @@ fn entry_exists(path: &Path) -> io::Result<bool> {
 ///
 /// Where nothing exists, the result is the path to create: below the deepest
 /// existing directory in its on-disk spelling, the remainder as given. An
-/// error means the filesystem did not answer, never that the file is gone.
+/// error means the filesystem did not answer, or that the path leads through a
+/// link (ADR-0105), never that the file is gone.
 pub(crate) fn resolve_local_path(base: &Path, rel: &str) -> io::Result<PathBuf> {
-    resolve(base, rel, true)
+    refuse_links(base, resolve(base, rel, true)?)
 }
 
 /// The non-ASCII names of the directories listed during one resolution, so
@@ -423,10 +493,10 @@ pub(crate) fn resolve_row_path(
         if raw.trim_start_matches('/') != rel.trim_start_matches('/')
             && db.get_file(root_id, &raw).map_err(io::Error::other)?.is_some()
         {
-            return Ok(plain_join(base, rel));
+            return refuse_links(base, plain_join(base, rel));
         }
     }
-    Ok(path)
+    refuse_links(base, path)
 }
 
 /// The DB key of an on-disk path: the NFC form, unless a row already carries
@@ -950,5 +1020,24 @@ mod tests {
     fn short_valid_path_has_no_issue() {
         let base = Path::new("C:/Sync");
         assert!(check_server_path(base, "/notes.txt", false).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_counts_as_a_link() {
+        let tmp = crate::test_support::temp_dir();
+        let base = tmp.path().join("root");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(base.join("j"))
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        assert_eq!(link_below(&base, &base.join("j/x")).unwrap(), Some(base.join("j")));
     }
 }

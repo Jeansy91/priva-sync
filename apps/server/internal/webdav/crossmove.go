@@ -34,7 +34,7 @@ func (d *davFS) moveAcrossRoots(ctx context.Context, srcRoot *model.SyncRoot, sr
 			}
 			return d.h.stor.MakeDir(d.userID, dstRoot.ID.String(), dstPath)
 		}
-		return d.copyFileAcross(ctx, srcRoot, row.Path, dstRoot, dstPath)
+		return d.copyFileAcross(ctx, srcRoot, &row, dstRoot, dstPath)
 	})
 	if err != nil {
 		return err
@@ -53,8 +53,9 @@ func (d *davFS) moveAcrossRoots(ctx context.Context, srcRoot *model.SyncRoot, sr
 
 // copyFileAcross streams one file's bytes from the source root into a staging
 // file in the destination root and finalises it through the coordinator.
-func (d *davFS) copyFileAcross(ctx context.Context, srcRoot *model.SyncRoot, srcPath string, dstRoot *model.SyncRoot, dstPath string) error {
-	in, err := d.h.stor.Open(d.userID, srcRoot.ID.String(), srcPath)
+func (d *davFS) copyFileAcross(ctx context.Context, srcRoot *model.SyncRoot, src *model.File, dstRoot *model.SyncRoot, dstPath string) error {
+	// The source is deleted afterwards, so copying other bytes would lose it.
+	in, err := d.openContent(ctx, srcRoot.ID, src.Path, src)
 	if err != nil {
 		return err
 	}

@@ -95,6 +95,9 @@ func (h *FileHandler) CreateDirectory(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, ErrDestinationOccupied, "path occupied by a file")
 			return
 		}
+		if writeDomainError(w, err) {
+			return
+		}
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
@@ -138,8 +141,7 @@ func (h *FileHandler) DownloadFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	dbFile, err := h.files.FindByPath(r.Context(), rootID, cleanPath)
-	if !isLiveFile(dbFile, err) {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+	if !requireLiveFile(w, dbFile, err) {
 		return
 	}
 
@@ -147,7 +149,7 @@ func (h *FileHandler) DownloadFile(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Hash", hex.EncodeToString(dbFile.ContentHash))
 	w.Header().Set("X-Server-Version", strconv.FormatInt(dbFile.ServerVersion, 10))
 
-	serveFileContent(w, r, h.storage, claims.UserID, root.ID.String(), cleanPath, dbFile)
+	serveFileContent(w, r, h.files, h.storage, claims.UserID, root.ID, cleanPath, dbFile)
 }
 
 // DELETE /api/v1/sync-roots/{rootID}/files?path=/foo/bar.txt
@@ -164,8 +166,8 @@ func (h *FileHandler) DeleteFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	existing, err := h.files.FindByPath(r.Context(), mc.RootID, cleanPath)
-	if errors.Is(err, repository.ErrNotFound) {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+	if err != nil {
+		writeLookupError(w, err, ErrFileNotFound, "file not found")
 		return
 	}
 
@@ -295,6 +297,9 @@ func (h *FileHandler) MoveFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, ErrSourceNotInDB, "source file not found in database")
 		return
 	}
+	if writeDomainError(w, err) {
+		return
+	}
 	if err != nil {
 		slog.Error("move: coordinator failed", "from", fromPath, "to", toPath, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
@@ -333,6 +338,9 @@ func (h *FileHandler) copyFile(w http.ResponseWriter, r *http.Request, mc Mutati
 	}
 	if errors.Is(err, quota.ErrExceeded) {
 		writeError(w, http.StatusInsufficientStorage, ErrQuotaExceeded, "storage quota exceeded")
+		return
+	}
+	if writeDomainError(w, err) {
 		return
 	}
 	if err != nil {

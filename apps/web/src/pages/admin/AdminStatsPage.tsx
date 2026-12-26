@@ -7,7 +7,7 @@ import { Button, cn } from '@privasync/ui'
 import { useTranslation } from '@privasync/i18n'
 import { apiClient } from '../../store/auth'
 import { useScrolled } from '../../hooks/useScrolled'
-import type { AdminStats } from '@privasync/api-client'
+import type { AdminStatName, AdminStats } from '@privasync/api-client'
 import { PageHeader } from '../../components/PageHeader'
 
 function formatBytes(b: number, locale: string): string {
@@ -110,10 +110,13 @@ export default function AdminStatsPage() {
 
   useEffect(() => { load() }, [load])
 
-  const fmt = (n: number) => n.toLocaleString(locale)
-  const bytes = (n: number) => formatBytes(n, locale)
+  // A statistic the server could not read is a dash, never its placeholder 0.
+  const missing = (name: AdminStatName) => stats?.unavailable?.includes(name) ?? false
+  const fmt = (name: AdminStatName | null, n: number) =>
+    name && missing(name) ? '—' : n.toLocaleString(locale)
+  const bytes = (name: AdminStatName, n: number) => (missing(name) ? '—' : formatBytes(n, locale))
 
-  const diskFreePct = stats && stats.storage.disk_total_bytes > 0
+  const diskFreePct = stats && !missing('disk') && stats.storage.disk_total_bytes > 0
     ? Math.round(100 * stats.storage.disk_free_bytes / stats.storage.disk_total_bytes)
     : null
   const diskUsedPct = diskFreePct !== null ? 100 - diskFreePct : null
@@ -152,61 +155,68 @@ export default function AdminStatsPage() {
             </div>
           )}
 
+          {stats && (stats.unavailable?.length ?? 0) > 0 && (
+            <div role="status" className="flex items-center gap-2 rounded-md border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-sm text-amber-700 dark:text-amber-400">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              {t('adminStats.partial')}
+            </div>
+          )}
+
           {stats && (
             <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
               <Card icon={<Server className="h-4 w-4" />} title={t('adminStats.cards.system')}>
                 <Row label={t('adminStats.fields.version')} value={stats.version} />
                 <Row label={t('adminStats.fields.uptime')}  value={formatUptime(stats.health.uptime_seconds, t)} />
-                <Row label={t('adminStats.fields.dbSize')}  value={bytes(stats.health.db_size_bytes)} />
+                <Row label={t('adminStats.fields.dbSize')}  value={bytes('db_size', stats.health.db_size_bytes)} />
                 <Row
                   label={t('adminStats.fields.outboxPending')}
-                  value={fmt(stats.health.outbox_pending)}
-                  accent={stats.health.outbox_pending > 0 ? 'warn' : 'ok'}
+                  value={fmt('outbox_pending', stats.health.outbox_pending)}
+                  accent={missing('outbox_pending') ? undefined : stats.health.outbox_pending > 0 ? 'warn' : 'ok'}
                 />
               </Card>
 
               <Card icon={<Users className="h-4 w-4" />} title={t('adminStats.cards.users')}>
-                <Row label={t('adminStats.fields.usersTotal')}  value={fmt(stats.users.total)} />
-                <Row label={t('adminStats.fields.usersActive')} value={fmt(stats.users.active)} />
-                <Row label={t('adminStats.fields.usersAdmin')}  value={fmt(stats.users.admin)} />
-                <Row label={t('adminStats.fields.usersTotp')}   value={fmt(stats.users.totp)} />
+                <Row label={t('adminStats.fields.usersTotal')}  value={fmt(null, stats.users.total)} />
+                <Row label={t('adminStats.fields.usersActive')} value={fmt(null, stats.users.active)} />
+                <Row label={t('adminStats.fields.usersAdmin')}  value={fmt(null, stats.users.admin)} />
+                <Row label={t('adminStats.fields.usersTotp')}   value={fmt(null, stats.users.totp)} />
                 <Row
                   label={t('adminStats.fields.usersLocked')}
-                  value={fmt(stats.users.locked)}
+                  value={fmt('locked', stats.users.locked)}
                   accent={stats.users.locked > 0 ? 'danger' : undefined}
                 />
               </Card>
 
               <Card icon={<FolderTree className="h-4 w-4" />} title={t('adminStats.cards.syncRoots')}>
-                <Row label={t('adminStats.fields.syncRootsTotal')} value={fmt(stats.sync_roots.total)} />
+                <Row label={t('adminStats.fields.syncRootsTotal')} value={fmt('sync_roots', stats.sync_roots.total)} />
               </Card>
 
               <Card icon={<Files className="h-4 w-4" />} title={t('adminStats.cards.files')}>
-                <Row label={t('adminStats.fields.filesLive')}      value={fmt(stats.files.live)} />
-                <Row label={t('adminStats.fields.filesTrash')}     value={fmt(stats.files.trash)} />
+                <Row label={t('adminStats.fields.filesLive')}      value={fmt('files', stats.files.live)} />
+                <Row label={t('adminStats.fields.filesTrash')}     value={fmt('files', stats.files.trash)} />
                 <Row
                   label={t('adminStats.fields.filesConflicts')}
-                  value={fmt(stats.files.conflicts)}
+                  value={fmt('conflicts', stats.files.conflicts)}
                   accent={stats.files.conflicts > 0 ? 'warn' : undefined}
                 />
               </Card>
 
               <Card icon={<Share2 className="h-4 w-4" />} title={t('adminStats.cards.shares')}>
-                <Row label={t('adminStats.fields.sharesTotal')}   value={fmt(stats.shares.total)} />
-                <Row label={t('adminStats.fields.sharesActive')}  value={fmt(stats.shares.active)} />
-                <Row label={t('adminStats.fields.sharesPwd')}     value={fmt(stats.shares.password_protected)} />
+                <Row label={t('adminStats.fields.sharesTotal')}   value={fmt('shares', stats.shares.total)} />
+                <Row label={t('adminStats.fields.sharesActive')}  value={fmt('shares', stats.shares.active)} />
+                <Row label={t('adminStats.fields.sharesPwd')}     value={fmt('shares', stats.shares.password_protected)} />
               </Card>
 
               <Card icon={<HardDrive className="h-4 w-4" />} title={t('adminStats.cards.storage')}>
-                <Row label={t('adminStats.fields.storageUsed')}  value={bytes(stats.storage.used_bytes)} />
-                <Row label={t('adminStats.fields.storageTrash')} value={bytes(stats.storage.trash_bytes)} />
-                <Row label={t('adminStats.fields.storageQuota')} value={bytes(stats.storage.quota_bytes)} />
+                <Row label={t('adminStats.fields.storageUsed')}  value={bytes('storage', stats.storage.used_bytes)} />
+                <Row label={t('adminStats.fields.storageTrash')} value={bytes('storage', stats.storage.trash_bytes)} />
+                <Row label={t('adminStats.fields.storageQuota')} value={bytes('storage', stats.storage.quota_bytes)} />
                 <Row
                   label={t('adminStats.fields.diskFree')}
-                  value={`${bytes(stats.storage.disk_free_bytes)}${diskFreePct !== null ? ` (${diskFreePct}%)` : ''}`}
+                  value={`${bytes('disk', stats.storage.disk_free_bytes)}${diskFreePct !== null ? ` (${diskFreePct}%)` : ''}`}
                   accent={diskAccent}
                 />
-                <Row label={t('adminStats.fields.diskTotal')} value={bytes(stats.storage.disk_total_bytes)} />
+                <Row label={t('adminStats.fields.diskTotal')} value={bytes('disk', stats.storage.disk_total_bytes)} />
                 {diskUsedPct !== null && (
                   <div className="pt-2">
                     <ProgressBar percent={diskUsedPct} accent={diskAccent} />
@@ -217,21 +227,21 @@ export default function AdminStatsPage() {
               <Card icon={<ShieldAlert className="h-4 w-4" />} title={t('adminStats.cards.quotaHealth')}>
                 <Row
                   label={t('adminStats.fields.warning80')}
-                  value={fmt(stats.quota_health.warning80)}
+                  value={fmt('quota_health', stats.quota_health.warning80)}
                   accent={stats.quota_health.warning80 > 0 ? 'warn' : undefined}
                 />
                 <Row
                   label={t('adminStats.fields.critical95')}
-                  value={fmt(stats.quota_health.critical95)}
+                  value={fmt('quota_health', stats.quota_health.critical95)}
                   accent={stats.quota_health.critical95 > 0 ? 'danger' : undefined}
                 />
               </Card>
 
               <Card icon={<Activity className="h-4 w-4" />} title={t('adminStats.cards.activity24h')}>
-                <Row label={t('adminStats.fields.logins')}       value={fmt(stats.activity_24h.logins)} />
+                <Row label={t('adminStats.fields.logins')}       value={fmt('activity_24h', stats.activity_24h.logins)} />
                 <Row
                   label={t('adminStats.fields.failedLogins')}
-                  value={fmt(stats.activity_24h.failed_logins)}
+                  value={fmt('activity_24h', stats.activity_24h.failed_logins)}
                   accent={stats.activity_24h.failed_logins > 0 ? 'warn' : undefined}
                 />
               </Card>
