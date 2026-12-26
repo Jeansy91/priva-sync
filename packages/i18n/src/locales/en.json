@@ -224,7 +224,7 @@
     "emailInvalid": "Invalid email",
     "passwordLabel": "Password",
     "passwordPlaceholder": "Enter password",
-    "passwordMin": "At least 8 characters",
+    "passwordMin": "At least 12 characters",
     "submit": "Create admin",
     "errorGeneric": "Unknown error"
   },
@@ -949,7 +949,7 @@
     "PASSKEY_VERIFICATION_FAILED": "Passkey could not be verified.",
     "PASSKEY_NOT_FOUND": "Passkey not found.",
     "CURRENT_PASSWORD_WRONG": "Current password is incorrect.",
-    "PASSWORD_TOO_SHORT": "Password must be at least 8 characters.",
+    "PASSWORD_TOO_SHORT": "Password must be at least 12 characters.",
     "NEW_PASSWORD_TOO_SHORT": "New password must be at least 12 characters.",
     "PASSWORD_RESET_FIELDS_REQUIRED": "Token and new password required.",
     "TOKEN_REQUIRED": "Token required.",

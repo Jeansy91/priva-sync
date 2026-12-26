@@ -54,3 +54,26 @@ describe("server error codes", () => {
     expect(codes.filter((code) => !errors[code])).toEqual([]);
   });
 });
+
+describe("password length in texts", () => {
+  const validation = Object.entries(sources).find(([path]) =>
+    path.endsWith("/account_validation.go"),
+  )?.[1];
+  const minimum = validation?.match(/minPasswordLen = (\d+)/)?.[1];
+
+  it.each([
+    ["de", de],
+    ["en", en],
+  ])("matches the server policy in %s", (_lang, locale) => {
+    expect(minimum).toBeDefined();
+    for (const text of [
+      locale.errors.PASSWORD_TOO_SHORT,
+      locale.errors.NEW_PASSWORD_TOO_SHORT,
+      locale.setup.passwordMin,
+      locale.passwordReset.passwordMin,
+      locale.settings.password.minLength,
+    ]) {
+      expect(text).toContain(` ${minimum} `);
+    }
+  });
+});
