@@ -28,7 +28,7 @@ use crate::db::{LocalDb, LocalFile, MoveOp, SyncRootEntry, SyncStatus};
 
 use super::ignore::IgnoreMatcher;
 use super::local_fs::{Held, find, LocalFs, Location, Stamp};
-use super::paths::{relative_path, resolve_row_path, row_key};
+use super::paths::{is_safe_server_path, relative_path, resolve_row_path, row_key};
 
 /// What became of the file of a row that is missing from its path.
 #[derive(Debug, PartialEq, Eq)]
@@ -2446,7 +2446,10 @@ fn live<'a>(stats: &'a [FileStatEntry], path: &str) -> Option<&'a FileStatEntry>
 
 /// Whether the server has nothing but folders below `dir`.
 async fn server_folder_is_empty(api: &AuthedApi, root: &SyncRootEntry, dir: &str) -> Result<bool> {
+    // Whatever is wrong with the listing: not empty.
+    let mut seen = HashSet::from([dir.to_string()]);
     let mut folders = vec![dir.to_string()];
+    let mut listed = 0;
     while let Some(folder) = folders.pop() {
         let mut cursor = String::new();
         loop {
@@ -2456,14 +2459,23 @@ async fn server_folder_is_empty(api: &AuthedApi, root: &SyncRootEntry, dir: &str
                     async move { snap.list_dir(&root.server_root_id, folder, cursor, root.is_mount()).await }
                 })
                 .await?;
+            listed += page.entries.len().max(1);
+            if listed > MAX_LISTED_ENTRIES {
+                return Ok(false);
+            }
             for entry in page.entries {
-                if !entry.is_dir {
+                if !entry.is_dir || !listed_in(&folder, &entry.path) {
                     return Ok(false);
                 }
-                folders.push(entry.path);
+                if seen.insert(entry.path.clone()) {
+                    folders.push(entry.path);
+                }
             }
             if page.next_cursor.is_empty() {
                 break;
+            }
+            if page.next_cursor == cursor {
+                return Ok(false);
             }
             cursor = page.next_cursor;
         }
@@ -2471,10 +2483,25 @@ async fn server_folder_is_empty(api: &AuthedApi, root: &SyncRootEntry, dir: &str
     Ok(true)
 }
 
+/// Bound on what one walk over server listings takes in, pages included:
+/// far beyond any real folder, so that a server cannot keep it going for ever.
+const MAX_LISTED_ENTRIES: usize = 5_000_000;
+
+/// Whether `path`, as listed for `folder`, names an entry directly in it that
+/// is safe to use as a local path.
+fn listed_in(folder: &str, path: &str) -> bool {
+    path.strip_prefix(folder)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+        && is_safe_server_path(path)
+}
+
 /// The files the server has below `dir`.
 async fn server_files(api: &AuthedApi, root: &SyncRootEntry, dir: &str) -> Result<Vec<String>> {
+    let mut seen = HashSet::from([dir.to_string()]);
     let mut folders = vec![dir.to_string()];
     let mut files = Vec::new();
+    let mut listed = 0;
     while let Some(folder) = folders.pop() {
         let mut cursor = String::new();
         loop {
@@ -2484,9 +2511,14 @@ async fn server_files(api: &AuthedApi, root: &SyncRootEntry, dir: &str) -> Resul
                     async move { snap.list_dir(&root.server_root_id, folder, cursor, root.is_mount()).await }
                 })
                 .await?;
+            listed += page.entries.len().max(1);
+            // A partial list would pass for the whole folder.
+            if listed > MAX_LISTED_ENTRIES {
+                return Err(Refused(format!("the server lists too much below '{dir}'")).into());
+            }
             for entry in page.entries {
-                // Only what lies below: nothing here may be walked twice.
-                if !under(&entry.path, &folder) || entry.path == folder {
+                // Only what lies in it, and nothing twice.
+                if !listed_in(&folder, &entry.path) || !seen.insert(entry.path.clone()) {
                     continue;
                 }
                 if entry.is_dir {
@@ -2497,6 +2529,9 @@ async fn server_files(api: &AuthedApi, root: &SyncRootEntry, dir: &str) -> Resul
             }
             if page.next_cursor.is_empty() {
                 break;
+            }
+            if page.next_cursor == cursor {
+                return Err(Refused(format!("the server repeats a page of '{folder}'")).into());
             }
             cursor = page.next_cursor;
         }
@@ -2982,4 +3017,51 @@ fn take_name(db: &LocalDb, root: &SyncRootEntry, op: &MoveOp, free: &str) -> Res
     db.rewrite_moves(&root.id, &changed, &[], local.as_ref().map(|(o, n)| (o.as_str(), n.as_str())))?;
     fetch_theirs(db, &root.id, op)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_direct_safe_entries_of_a_listing_are_taken() {
+        let mut server = mockito::Server::new_async().await;
+        server.mock("GET", "/api/v1/sync-roots/srv-1/files")
+            .match_query(mockito::Matcher::UrlEncoded("path".into(), "/d".into()))
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({ "entries": [
+                { "path": "/d/a" },
+                { "path": "/d/a" },
+                { "path": "/elsewhere/b" },
+                { "path": "/d/.." },
+                { "path": "/d/x/y" },
+                { "path": "/d\\c" },
+            ]}).to_string())
+            .create_async().await;
+        let (api, _tmp) = crate::api::authed_for(server.url(), "token");
+        let root = crate::test_support::sync_root("r1", "/unused");
+
+        assert_eq!(server_files(&api, &root, "/d").await.unwrap(), vec!["/d/a".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_folder_whose_listing_leads_elsewhere_is_not_empty() {
+        let mut server = mockito::Server::new_async().await;
+        for (dir, entry) in [("/d", "/elsewhere"), ("/elsewhere", "/elsewhere")] {
+            server.mock("GET", "/api/v1/sync-roots/srv-1/files")
+                .match_query(mockito::Matcher::UrlEncoded("path".into(), dir.into()))
+                .with_header("content-type", "application/json")
+                .with_body(serde_json::json!({ "entries": [{ "path": entry, "is_dir": true }] }).to_string())
+                .expect_at_most(1)
+                .create_async().await;
+        }
+        let (api, _tmp) = crate::api::authed_for(server.url(), "token");
+        let root = crate::test_support::sync_root("r1", "/unused");
+
+        let empty = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server_folder_is_empty(&api, &root, "/d"),
+        ).await;
+        assert!(!empty.expect("the walk ends").unwrap());
+    }
 }
