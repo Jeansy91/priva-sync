@@ -259,3 +259,67 @@ func TestDelivery_DeltaDeclinesAPendingBase(t *testing.T) {
 		t.Fatalf("delta request: %d %s %v", rec.Code, rec.Body, errors.Unwrap(err))
 	}
 }
+
+// ─── Mount conflicts stay inside the mount ───────────────────────────────────
+
+func TestMountConflicts_CopyOutsideTheMountIsHidden(t *testing.T) {
+	m := newMoveRig(t)
+	owner := &userAndClaims{UserID: m.claims.UserID, Claims: m.claims}
+	bob := makeUser(t, m.env, "conf_bob")
+	m.put(t, "/shared/a.txt")
+	m.put(t, "/private/a.txt")
+	// The destination is taken and lies outside the share, so the copy does too.
+	m.move(t, "/shared/a.txt", "/private/a.txt")
+	m.env.drainOutbox(t)
+	list, err := m.env.conflicts.ListOpenConflicts(context.Background(), m.claims.UserID, m.root)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("conflicts: %d %v", len(list), err)
+	}
+	for _, share := range []string{"/shared", "/shared/a.txt"} {
+		grant := createUserShare(t, m.env, owner, bob, m.root, share, true)
+		call := func(h http.HandlerFunc) *httptest.ResponseRecorder {
+			r := reqWithClaims("POST", "/x", nil, bob.Claims)
+			w, _ := fetch(h, withURLParams(r, "shareID", grant.String(), "conflictID", list[0].ID.String()))
+			return w
+		}
+		if w := call(m.env.shareH.MountConflicts); w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != "[]" {
+			t.Errorf("%s list: %d %s", share, w.Code, w.Body)
+		}
+		for name, h := range map[string]http.HandlerFunc{
+			"versions": m.env.shareH.MountConflictVersions,
+			"file":     m.env.shareH.MountConflictFile,
+			"resolve":  m.env.shareH.ResolveMountConflict,
+		} {
+			want := http.StatusNotFound
+			// A shared file is read-only and refused before any lookup.
+			if name == "resolve" && share == "/shared/a.txt" {
+				want = http.StatusForbidden
+			}
+			if w := call(h); w.Code != want {
+				t.Errorf("%s %s: %d %s", share, name, w.Code, w.Body)
+			}
+		}
+	}
+}
+
+// The copy of a shared file lies next to it, outside the share path, and stays
+// the recipient's to see and resolve.
+func TestMountConflicts_SharedFileKeepsItsOwnCopy(t *testing.T) {
+	m := newMoveRig(t)
+	owner := &userAndClaims{UserID: m.claims.UserID, Claims: m.claims}
+	bob := makeUser(t, m.env, "conf_file_bob")
+	m.put(t, "/d/a.txt")
+	grant := createUserShare(t, m.env, owner, bob, m.root, "/d/a.txt", true)
+	rec := m.serve(t, m.env.handler.UploadFile, "PUT", "path=/d/a.txt", "a second version")
+	m.env.drainOutbox(t)
+	list, err := m.env.conflicts.ListOpenConflicts(context.Background(), m.claims.UserID, m.root)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("conflicts: %d %v (upload %d %s)", len(list), err, rec.Code, rec.Body)
+	}
+	r := reqWithClaims("GET", "/x", nil, bob.Claims)
+	w, _ := fetch(m.env.shareH.MountConflictFile,
+		withURLParams(r, "shareID", grant.String(), "conflictID", list[0].ID.String()))
+	if w.Code != http.StatusOK || w.Body.String() != "a second version" {
+		t.Fatalf("copy of the shared file: %d %q", w.Code, w.Body)
+	}
+}
