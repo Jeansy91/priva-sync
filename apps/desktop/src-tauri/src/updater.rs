@@ -620,4 +620,14 @@ mod tests {
         assert!(url.path().starts_with("/updates/"));
         assert!(url.as_str().contains("current_version"));
     }
+
+    // The feed's version field is not signed: only the signature binds a
+    // package to it.
+    #[test]
+    fn the_updater_requires_the_version_in_the_signature() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let updater: tauri_plugin_updater::Config =
+            serde_json::from_value(conf["plugins"]["updater"].clone()).unwrap();
+        assert!(updater.require_signed_version);
+    }
 }
