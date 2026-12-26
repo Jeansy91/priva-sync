@@ -38,6 +38,7 @@ type Coordinator interface {
 	DeleteSubtree(ctx context.Context, cmd DeleteSubtreeCmd) (DeleteSubtreeResult, error)
 	RestoreFromTrash(ctx context.Context, cmd RestoreCmd) (RestoreResult, error)
 	EmptyTrash(ctx context.Context, cmd EmptyTrashCmd) error
+	PurgeTrash(ctx context.Context, cmd PurgeTrashCmd) error
 	DeleteSyncRoot(ctx context.Context, cmd DeleteSyncRootCmd) (DeleteSyncRootResult, error)
 	ResolveConflict(ctx context.Context, cmd ResolveConflictCmd) (ResolveConflictResult, error)
 }

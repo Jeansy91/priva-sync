@@ -6,6 +6,7 @@ package cron
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -17,6 +18,9 @@ import (
 	"privasync/server/internal/repository"
 	"privasync/server/internal/storage"
 )
+
+// errChanged: the record was restored or purged after the sweep listed it.
+var errChanged = errors.New("trash record changed")
 
 // Purger sweeps soft-deleted files older than Retention and hard-deletes
 // them. Per file: storage delete first, then a TX that publishes
@@ -68,7 +72,9 @@ func (p *Purger) PurgeOnce(ctx context.Context) (int, error) {
 		if f.TrashPath == nil {
 			return nil
 		}
-		if err := p.purgeOne(ctx, f); err != nil {
+		if err := p.purgeOne(ctx, f); errors.Is(err, errChanged) {
+			return nil
+		} else if err != nil {
 			slog.Warn("trash purge: file failed", "file_id", f.ID, "error", err)
 			return nil
 		}
@@ -89,9 +95,6 @@ func (p *Purger) purgeOne(ctx context.Context, f model.File) error {
 	if err != nil {
 		return fmt.Errorf("sync root lookup: %w", err)
 	}
-	if err := p.stor.DeleteTrash(f.UserID, f.SyncRootID.String(), *f.TrashPath); err != nil {
-		return fmt.Errorf("storage delete: %w", err)
-	}
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
@@ -102,8 +105,16 @@ func (p *Purger) purgeOne(ctx context.Context, f model.File) error {
 	}
 	// Row first, counters second: the same lock order as every coordinator
 	// mutation, which holds its files row while it books the user's quota.
-	if err := p.trash.PurgeTrashRecordTx(ctx, tx, f.ID); err != nil {
+	purged, err := p.trash.DeleteTrashedTx(ctx, tx, f.ID, *f.TrashPath)
+	if err != nil {
 		return fmt.Errorf("delete record: %w", err)
+	}
+	if !purged {
+		return errChanged
+	}
+	// While the row is locked, so a restore cannot want the bytes any more.
+	if err := p.stor.DeleteTrash(f.UserID, f.SyncRootID.String(), *f.TrashPath); err != nil {
+		return fmt.Errorf("storage delete: %w", err)
 	}
 	if err := p.bus.PublishCritical(ctx, tx, evt); err != nil {
 		return fmt.Errorf("publish: %w", err)

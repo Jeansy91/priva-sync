@@ -66,7 +66,6 @@ type fileConflictStore interface {
 type fileTrashStore interface {
 	ListTrash(ctx context.Context, syncRootID uuid.UUID) ([]model.File, error)
 	FindTrashedByID(ctx context.Context, fileID, rootID, userID uuid.UUID) (*model.File, error)
-	PurgeTrashRecord(ctx context.Context, fileID uuid.UUID) error
 }
 
 type fileShareStore interface {

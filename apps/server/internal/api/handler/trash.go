@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"os"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -80,6 +79,9 @@ func (h *FileHandler) RestoreTrash(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, ErrDestinationOccupied, "destination path already exists")
 		return
 	}
+	if writeDomainError(w, err) {
+		return
+	}
 	if err != nil {
 		slog.Error("restore: coordinator failed", "file_id", fileID, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
@@ -123,39 +125,19 @@ func (h *FileHandler) PurgeTrash(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	trashed, err := h.trash.FindTrashedByID(r.Context(), fileID, rootID, claims.UserID)
+	err = h.coordinator.PurgeTrash(r.Context(), syncpkg.PurgeTrashCmd{
+		UserID: claims.UserID, SyncRootID: rootID, FileID: fileID,
+	})
 	if errors.Is(err, repository.ErrNotFound) {
 		writeError(w, http.StatusNotFound, ErrTrashedNotFound, "trashed file not found")
 		return
 	}
 	if err != nil {
-		slog.Error("purge: find trashed failed", "file_id", fileID, "error", err)
+		slog.Error("purge: coordinator failed", "file_id", fileID, "error", err)
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
 
-	// Best-effort disk delete — a missing physical file (legacy row, manual
-	// cleanup, FS race with the retention sweep) must not block the DB purge,
-	// otherwise the trash list would carry zombie rows the user cannot remove.
-	if trashed.TrashPath != nil && *trashed.TrashPath != "" {
-		if err := h.storage.DeleteTrash(claims.UserID, trashed.SyncRootID.String(), *trashed.TrashPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			slog.Warn("purge: storage delete failed", "file_id", fileID, "trash_path", *trashed.TrashPath, "error", err)
-		}
-	}
-
-	if err := h.trash.PurgeTrashRecord(r.Context(), fileID); err != nil {
-		slog.Error("purge: record delete failed", "file_id", fileID, "error", err)
-		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
-		return
-	}
-
-	// Recount instead of delta-shift: legacy trash rows from before the
-	// trash_bytes counter existed never incremented it, so a delta path
-	// cannot heal that drift. Recount derived from the `files` table is
-	// authoritative and the bus subscriber re-evaluates the threshold band.
-	if err := h.quota.RecomputeViaBus(r.Context(), claims.UserID); err != nil {
-		slog.Warn("purge: recompute quota failed", "user_id", claims.UserID, "error", err)
-	}
 	syncpkg.PublishEphemeral(h.hub, claims.UserID, sseevents.QuotaUpdated{})
 	syncpkg.PublishEphemeral(h.hub, claims.UserID, sseevents.TrashPurged{RootID: rootID, FileID: fileID})
 
