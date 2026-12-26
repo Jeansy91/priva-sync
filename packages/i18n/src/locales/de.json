@@ -929,6 +929,8 @@
     "INTERNAL_ERROR": "Interner Serverfehler.",
     "INVALID_REQUEST_BODY": "Ungültige Anfrage.",
     "INVALID_PATH": "Ungültiger Pfad.",
+    "PARENT_NOT_DIRECTORY": "Der übergeordnete Pfad ist kein Ordner.",
+    "PATH_IS_DIRECTORY": "An diesem Pfad liegt bereits ein Ordner.",
     "UNSUPPORTED_OPERATION": "Operation nicht unterstützt.",
     "INVALID_CREDENTIALS": "Benutzername oder Passwort ist falsch.",
     "TOO_MANY_ATTEMPTS": "Zu viele fehlgeschlagene Versuche. Bitte später erneut versuchen.",

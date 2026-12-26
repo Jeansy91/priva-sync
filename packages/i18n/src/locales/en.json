@@ -929,6 +929,8 @@
     "INTERNAL_ERROR": "Internal server error.",
     "INVALID_REQUEST_BODY": "Invalid request.",
     "INVALID_PATH": "Invalid path.",
+    "PARENT_NOT_DIRECTORY": "The parent path is not a folder.",
+    "PATH_IS_DIRECTORY": "There is already a folder at this path.",
     "UNSUPPORTED_OPERATION": "Operation not supported.",
     "INVALID_CREDENTIALS": "Incorrect username or password.",
     "TOO_MANY_ATTEMPTS": "Too many failed attempts. Please try again later.",
