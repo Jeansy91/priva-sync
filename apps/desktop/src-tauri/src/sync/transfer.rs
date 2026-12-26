@@ -453,6 +453,9 @@ impl SyncEngine {
         let snapshot_store = self.snapshot_store.clone();
 
         let task_root = root.clone();
+        // Deletes of folders wait until everything else of the batch is done:
+        // one takes along whatever is below it on the server.
+        let folder_deletes = Arc::new(std::sync::Mutex::new(Vec::new()));
         // Owned root fields needed inside 'static tasks.
         let root_id = root.id.clone();
         let root_name = root.name.clone();
@@ -480,6 +483,7 @@ impl SyncEngine {
             let root_server_id = root_server_id.clone();
             let root_local = root_local.clone();
             let task_root = task_root.clone();
+            let folder_deletes = folder_deletes.clone();
 
             join_set.spawn(async move {
                 // No task-wide permit here: each network attempt below
@@ -543,6 +547,7 @@ impl SyncEngine {
                 let decided = decide_upload_action(file.is_dir, is_delete);
                 let skipped = matches!(decided, UploadAction::Delete) && root_is_skipped(&db, &root_id);
                 let held_back = matches!(decided, UploadAction::Delete)
+                    && !file.is_dir
                     && !skipped
                     && {
                         let (db, root, row) = (db.clone(), task_root.clone(), file.clone());
@@ -601,6 +606,11 @@ impl SyncEngine {
                     // probed: a deletion caused by removing the root can only
                     // be seen once the root is already paused. The row stays.
                     UploadAction::Delete if skipped || root_is_skipped(&db, &root_id) => {}
+                    UploadAction::Delete if file.is_dir => {
+                        if let Ok(mut later) = folder_deletes.lock() {
+                            later.push(file.clone());
+                        }
+                    }
                     UploadAction::Delete if held_back => {
                         if let Err(e) = db.set_status(&root_id, &file.path, SyncStatus::Disappeared) {
                             warn!("cannot hold back the delete of '{}': {e:#}", file.path);
@@ -762,6 +772,17 @@ impl SyncEngine {
             }
         }
 
+        // One at a time, with nothing else in flight. Outermost first: its
+        // delete answers those of the folders below. Skipped ones stay queued.
+        let mut folders = std::mem::take(&mut *folder_deletes.lock().unwrap_or_else(|e| e.into_inner()));
+        folders.sort_by_key(|f: &crate::db::LocalFile| f.path.matches('/').count());
+        for folder in folders {
+            if preempted || root_is_skipped(&self.db, &root.id) {
+                break;
+            }
+            self.delete_folder_row(root, &folder).await;
+        }
+
         // Carry this batch's tally into the next one, so the bar continues
         // instead of restarting. Cleared by `process_uploads` once the root's
         // queue is empty — that, not the end of a batch, is the end of a drain.
@@ -775,6 +796,45 @@ impl SyncEngine {
         // batches made the transfer look finished every 2000 files.
 
         Ok(preempted)
+    }
+
+    async fn delete_folder_row(&self, root: &SyncRootEntry, folder: &crate::db::LocalFile) {
+        // Gone with a folder above it.
+        if matches!(self.db.get_file(&root.id, &folder.path), Ok(None)) {
+            return;
+        }
+        let may = {
+            let (db, root, row) = (self.db.clone(), root.clone(), folder.clone());
+            moves::blocking(move || Ok(moves::may_delete(&db, &SystemFs, &root, &row))).await.unwrap_or(false)
+        };
+        if !may {
+            if let Err(e) = self.db.set_status(&root.id, &folder.path, SyncStatus::Disappeared) {
+                warn!("cannot hold back the delete of '{}': {e:#}", folder.path);
+            }
+            return;
+        }
+        match moves::delete_folder(&self.db, &self.api, root, folder).await {
+            Ok(moves::FolderDelete::Deleted) => {
+                if delete_reached_server(folder) {
+                    if let Ok(mut v) = self.transfers.lock() {
+                        v.push(TransferRecord {
+                            op: TransferOp::Deleted,
+                            path: folder.path.clone(),
+                            root_name: root.name.clone(),
+                        });
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) if is_auth_failure(&e) => leave_pending_on_auth_failure(&folder.path, &e),
+            Err(e) => {
+                record_failure(
+                    "delete", "delete", &folder.path, &e, folder.attempt_count + 1,
+                    |next_retry| { let _ = self.db.set_failed(&root.id, &folder.path, &e.to_string(), next_retry); },
+                    |payload| { self.app.emit("sync_failure", payload).ok(); },
+                );
+            }
+        }
     }
 }
 
