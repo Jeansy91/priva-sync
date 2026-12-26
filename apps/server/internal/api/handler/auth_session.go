@@ -425,7 +425,7 @@ func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
 	user, err := h.users.FindByID(r.Context(), claims.UserID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, ErrUserNotFound, "user not found")
+		writeLookupError(w, err, ErrUserNotFound, "user not found")
 		return
 	}
 	var avatarURL *string

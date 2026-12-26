@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 // DirectoryStats holds the recursive aggregates for a directory:
@@ -20,6 +21,15 @@ type DirectoryStats struct {
 
 // DirectoryStats returns the recursive aggregates under dirPath.
 func (r *FileRepository) DirectoryStats(ctx context.Context, syncRootID uuid.UUID, dirPath string) (DirectoryStats, error) {
+	return directoryStats(ctx, r.db, syncRootID, dirPath)
+}
+
+// DirectoryStatsTx is DirectoryStats inside the caller's transaction.
+func (r *FileRepository) DirectoryStatsTx(ctx context.Context, tx pgx.Tx, syncRootID uuid.UUID, dirPath string) (DirectoryStats, error) {
+	return directoryStats(ctx, tx, syncRootID, dirPath)
+}
+
+func directoryStats(ctx context.Context, q rowScanner, syncRootID uuid.UUID, dirPath string) (DirectoryStats, error) {
 	prefix := dirPath
 	if prefix == "" {
 		prefix = "/"
@@ -31,7 +41,7 @@ func (r *FileRepository) DirectoryStats(ctx context.Context, syncRootID uuid.UUI
 	lo, hi, _ := pathPrefixRange(prefix)
 
 	var stats DirectoryStats
-	err := r.db.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		SELECT
 		    COALESCE(COUNT(*) FILTER (WHERE is_dir = FALSE), 0)                        AS file_count,
 		    COALESCE(SUM(size) FILTER (WHERE is_dir = FALSE), 0)                       AS total_size,

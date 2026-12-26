@@ -11,15 +11,20 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"privasync/server/internal/thumbnail"
 )
 
-// PruneThumbs entfernt Cache-Dateien unterhalb von <data>/thumbs/v2, die
+// obsoleteThumbVersions are cache directories no handler reads any more.
+var obsoleteThumbVersions = []string{"v2"}
+
+// PruneThumbs entfernt Cache-Dateien unterhalb von <data>/thumbs/v3, die
 // keinem aktiven Inhalt mehr zugeordnet sind. Verwaiste Einträge entstehen,
 // wenn Dateien geändert (neuer Hash), gelöscht oder ihre Sync-Roots /
 // Benutzer entfernt werden — die alten Cache-Einträge bleiben sonst
 // dauerhaft auf der Platte liegen.
 //
-// Layout: thumbs/v2/<userID>/<rootID>/<hex(hash)>_<size>_<fit>.<jpg|png>
+// Layout: thumbs/v3/<userID>/<rootID>/<hex(hash)>_<size>_<fit>.<jpg|png>
 //
 // Eine Datei wird gelöscht, wenn EINE der folgenden Bedingungen zutrifft:
 //   - userID-Verzeichnis gehört keinem existierenden Benutzer mehr
@@ -27,12 +32,17 @@ import (
 //   - der Content-Hash kommt in keiner aktiven (nicht-gelöschten) Datei
 //     dieser Sync-Root mehr vor
 //
-// Leere User- und Root-Verzeichnisse werden ebenfalls entfernt.
+// Leere User- und Root-Verzeichnisse werden ebenfalls entfernt, ebenso die
+// Cache-Verzeichnisse früherer Versionen.
 // Liefert die Anzahl entfernter Dateien.
 func PruneThumbs(ctx context.Context, pool *pgxpool.Pool, dataPath string) (int, error) {
-	root := filepath.Join(dataPath, "thumbs", "v2")
+	removed := 0
+	for _, version := range obsoleteThumbVersions {
+		removed += removeAll(filepath.Join(dataPath, "thumbs", version))
+	}
+	root := filepath.Join(dataPath, "thumbs", thumbnail.CacheVersion)
 	if _, err := os.Stat(root); os.IsNotExist(err) {
-		return 0, nil
+		return removed, nil
 	}
 
 	users, err := loadIDSet(ctx, pool, `SELECT id FROM users`)
@@ -48,7 +58,6 @@ func PruneThumbs(ctx context.Context, pool *pgxpool.Pool, dataPath string) (int,
 		return 0, fmt.Errorf("load content hashes: %w", err)
 	}
 
-	removed := 0
 	userDirs, err := os.ReadDir(root)
 	if err != nil {
 		return 0, fmt.Errorf("read thumbs dir: %w", err)

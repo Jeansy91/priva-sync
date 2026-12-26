@@ -23,6 +23,11 @@ import (
 	_ "golang.org/x/image/webp"
 )
 
+// CacheVersion names the cache directory below <data>/thumbs and is part of the
+// ETag. Raising it drops every cached thumbnail, on the server and in clients:
+// v3 discards images that may have been rendered from another file's bytes.
+const CacheVersion = "v3"
+
 const (
 	DefaultSize  = 256
 	MaxSize      = 512

@@ -26,10 +26,7 @@ export function makeFilesApi(http: HttpClient) {
       http.request<void>('DELETE', `/sync-roots/${rootID}`),
 
     downloadSyncRoot: (rootID: string) =>
-      fetch(`${http.baseURL}/api/v1/sync-roots/${rootID}/download`, {
-        headers:     http.authHeaders(),
-        credentials: 'include',
-      }),
+      http.fetch(`${http.baseURL}/api/v1/sync-roots/${rootID}/download`),
 
     /** Mint a short-lived URL the browser can hit without an Authorization
      *  header — needed for native streaming downloads (otherwise
@@ -143,13 +140,9 @@ export function makeFilesApi(http: HttpClient) {
       ),
 
     upload: (rootID: string, path: string, file: Blob, mtime?: Date) =>
-      fetch(`${http.baseURL}/api/v1/sync-roots/${rootID}/files?path=${encodeURIComponent(path)}`, {
+      http.fetch(`${http.baseURL}/api/v1/sync-roots/${rootID}/files?path=${encodeURIComponent(path)}`, {
         method: 'PUT',
-        headers: {
-          'Authorization': http.accessToken ? `Bearer ${http.accessToken}` : '',
-          'X-File-Mtime': mtime?.toISOString() ?? new Date().toISOString(),
-        },
-        credentials: 'include',
+        headers: { 'X-File-Mtime': mtime?.toISOString() ?? new Date().toISOString() },
         body: file,
       }).then(async (res) => {
         if (!res.ok) throw new ApiRequestError(res.status, await res.json())
@@ -157,12 +150,8 @@ export function makeFilesApi(http: HttpClient) {
       }),
 
     download: (rootID: string, path: string, opts: { range?: string } = {}) =>
-      fetch(`${http.baseURL}/api/v1/sync-roots/${rootID}/files/download?path=${encodeURIComponent(path)}`, {
-        headers: {
-          ...http.authHeaders(),
-          ...(opts.range ? { Range: opts.range } : {}),
-        },
-        credentials: 'include',
+      http.fetch(`${http.baseURL}/api/v1/sync-roots/${rootID}/files/download?path=${encodeURIComponent(path)}`, {
+        headers: opts.range ? { Range: opts.range } : {},
       }),
 
     /** Mint a short-lived, multi-use URL a native <video>/<audio> element can
@@ -184,8 +173,9 @@ export function makeFilesApi(http: HttpClient) {
     // stale value comes back as a SaveConflict (see putText).
     saveText: (rootID: string, path: string, content: string, opts: { ifMatch?: number; mtime?: Date } = {}): Promise<SaveResult> =>
       putText(
+        http,
         `${http.absoluteBase()}/api/v1/sync-roots/${rootID}/files?path=${encodeURIComponent(path)}`,
-        content, http.accessToken, opts,
+        content, opts,
       ),
 
     thumbnail: (
@@ -194,13 +184,9 @@ export function makeFilesApi(http: HttpClient) {
       size  = 256,
       fit: 'square' | 'contain' = 'square',
     ) =>
-      fetch(
+      http.fetch(
         `${http.baseURL}/api/v1/sync-roots/${rootID}/files/thumbnail`
         + `?path=${encodeURIComponent(path)}&size=${size}&fit=${fit}`,
-        {
-          headers:     http.authHeaders(),
-          credentials: 'include',
-        },
       ),
 
     archiveList: (rootID: string, path: string) =>
@@ -277,10 +263,7 @@ export function makeFilesApi(http: HttpClient) {
     // The loser copy's bytes. Upload/move conflicts have no files row at the
     // conflict path, so the path-based download cannot serve them.
     conflictFile: (conflictID: string): Promise<Response> =>
-      fetch(`${http.absoluteBase()}/api/v1/conflicts/${conflictID}/file`, {
-        headers:     http.authHeaders(),
-        credentials: 'include',
-      }),
+      http.fetch(`${http.absoluteBase()}/api/v1/conflicts/${conflictID}/file`),
 
     resolveConflict: (conflictID: string, strategy?: ResolveStrategy) =>
       http.request<void>('POST', `/conflicts/${conflictID}/resolve`,

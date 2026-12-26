@@ -42,6 +42,17 @@ describe('ArchiveViewer', () => {
     expect(getByText(/2 .*Eintr/i)).toBeInTheDocument()
   })
 
+  it('zeigt auch sehr grosse Groessen mit Einheit', async () => {
+    vi.spyOn(apiClient.files, 'archiveList').mockResolvedValue({
+      entries: [{ name: 'huge.bin', size: 1024 ** 5, is_dir: false }],
+    } as any)
+    const { findByText } = renderWithI18n(
+      <ArchiveViewer source={rootSrc} path="/a.zip" name="a.zip" />,
+      { lang: 'de' },
+    )
+    await findByText('1 PB')
+  })
+
   it('zeigt eine Fehlermeldung, wenn das Laden fehlschlaegt', async () => {
     vi.spyOn(apiClient.files, 'archiveList').mockRejectedValue(new Error('boom'))
     const { findByText } = renderWithI18n(

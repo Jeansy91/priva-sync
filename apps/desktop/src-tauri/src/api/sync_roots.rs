@@ -84,7 +84,10 @@ impl ApiClient {
             .await?;
 
         check_status(res.status(), "stat files")?;
-        let parsed: FilesStatResponse = res.json().await?;
+        let mut parsed: FilesStatResponse = res.json().await?;
+        // Only what was asked for: callers act on these paths.
+        let asked: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
+        parsed.results.retain(|r| asked.contains(r.path.as_str()));
         Ok(parsed.results)
     }
 }
@@ -320,5 +323,19 @@ mod tests {
 
         assert!(results.is_empty());
         mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn stat_files_drops_answers_nobody_asked_for() {
+        let mut server = mockito::Server::new_async().await;
+        server.mock("POST", "/api/v1/sync-roots/r1/files/stat")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"results":[{"path":"/a","found":false},{"path":"/../b","found":false}]}"#)
+            .create_async().await;
+
+        let stats = client_for(server.url()).stat_files("r1", false, &["/a".to_string()]).await.unwrap();
+
+        assert_eq!(stats.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(), vec!["/a"]);
     }
 }

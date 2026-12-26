@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -547,4 +548,24 @@ func TestCompleteUpload_ReplaysAStoredFailure(t *testing.T) {
 		t.Fatalf("second complete = %d, want 422; body=%s", second.Code, second.Body.String())
 	}
 	assertCode(t, second, ErrContentHashMismatch)
+}
+
+// A hash that is not 32 bytes of hex used to be dropped, and with it the check
+// of the assembled file.
+func TestInitUpload_MalformedContentHashRejected(t *testing.T) {
+	env := newTestEnv(t)
+	claims := createTestUser(t, env)
+	root := createTestSyncRoot(t, env, claims.UserID, "hash-"+uniqueSuffix())
+	for hash, want := range map[string]int{
+		"": 201, strings.Repeat("ab", 32): 201,
+		"abcd": 400, strings.Repeat("zz", 32): 400, strings.Repeat("ab", 33): 400,
+	} {
+		body := `{"path":"/h.txt","total_size":3,"content_hash":"` + hash + `"}`
+		r := reqWithClaims("POST", "/x", strings.NewReader(body), claims)
+		w := httptest.NewRecorder()
+		env.uploadH.InitUpload(w, withURLParams(r, "rootID", root.ID.String()))
+		if w.Code != want {
+			t.Errorf("content_hash %q: %d %s", hash, w.Code, w.Body)
+		}
+	}
 }

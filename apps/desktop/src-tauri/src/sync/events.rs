@@ -20,7 +20,8 @@ use super::local_fs::{LocalFs, SystemFs};
 use super::moves;
 use super::ignore::IgnoreMatcher;
 use super::paths::{
-    find_root, is_row_file, raw_relative_path, row_key, surviving_spelling,
+    find_root, is_row_file, link_below, raw_relative_path, row_key, skip_linked,
+    surviving_spelling,
 };
 use super::transfer_decide::{is_staged_for_upload, upload_is_settled};
 
@@ -153,6 +154,10 @@ pub(super) fn record_rename(
     // What is checked here still holds when the move is recorded.
     let _gate = db.gate();
     let base = Path::new(&root.local_path);
+    // To or behind a link: each side is judged on its own (ADR-0105).
+    if link_below(base, to)?.is_some() {
+        return Ok(RenameStep::StageBoth);
+    }
     // A rename that only changed the normalisation: the row and the server
     // path stay as they are.
     if is_respelling(db, &root.id, base, from, to) {
@@ -229,6 +234,9 @@ pub(super) fn stage_delete(
         return Ok(None);
     }
     let base = Path::new(&root.local_path);
+    if skip_linked(db, &root.id, base, path)? {
+        return Ok(None);
+    }
     let rel = row_key(db, &root.id, base, path)?;
     // The row's file is still there under another spelling: nothing was
     // deleted, at most its content changed hands.
@@ -262,10 +270,9 @@ pub(super) fn stage_delete(
             return Ok(Some(rel));
         }
         // Without a row there is nothing this client could be deleting; the
-        // path may have been vacated by a move recorded before this event.
-        if fs.can_locate() {
-            return Ok(None);
-        }
+        // path may have been vacated by a move recorded before this event, or
+        // have been a link (ADR-0105).
+        return Ok(None);
     }
     // A row with a known identity might be the near side of a rename
     // (ADR-0063): don't tell the server anything yet, just mark it gone
@@ -335,6 +342,9 @@ pub(super) fn stage_upload_with(
     // Read-only mounts produce no pending uploads — a local edit on a
     // can_write=false mount is discarded by the next reconcile (ADR-0011).
     if !root_accepts_local_mutations(root) {
+        return Ok(None);
+    }
+    if skip_linked(db, &root.id, Path::new(&root.local_path), path)? {
         return Ok(None);
     }
     if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
@@ -493,6 +503,9 @@ pub(super) fn stage_dir_created_with(
         return Ok(None);
     }
     let base = Path::new(&root.local_path);
+    if skip_linked(db, &root.id, base, path)? {
+        return Ok(None);
+    }
     let rel = row_key(db, &root.id, base, path)?;
     // Global exclusions: never stage a matching directory for upload.
     if IgnoreMatcher::from_patterns(&db.get_ignore_patterns().unwrap_or_default())

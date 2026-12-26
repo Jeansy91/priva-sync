@@ -18,6 +18,7 @@ use super::engine_placeholders::record_dirty_dirs;
 use super::failure::{leave_pending_on_auth_failure, record_failure};
 use super::local_fs::SystemFs;
 use super::moves;
+use super::paths::skip_linked_rel;
 use super::retry::with_retry_throttled;
 use super::snapshot;
 use super::transfer_decide::{
@@ -74,6 +75,14 @@ impl SyncEngine {
         // hit the file under its old name.
         let held = moves::held_paths(&self.db, &root.id)?;
         pending.retain(|f| !moves::is_held(&held, &f.path));
+        // Neither uploaded nor deleted through a link (ADR-0105).
+        let base = Path::new(&root.local_path);
+        pending.retain(|f| {
+            !skip_linked_rel(&self.db, &root.id, base, &f.path).unwrap_or_else(|e| {
+                warn!("cannot check '{}' for links: {e:#}", f.path);
+                true
+            })
+        });
         if pending.is_empty() && listed > 0 {
             return Ok(());
         }

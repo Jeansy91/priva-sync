@@ -14,6 +14,7 @@ import (
 	"privasync/server/internal/auth"
 	"privasync/server/internal/model"
 	"privasync/server/internal/repository"
+	syncpkg "privasync/server/internal/sync"
 )
 
 // Drives FileHandler's ErrInternal (500) branches through the narrow role
@@ -29,6 +30,9 @@ type fakeFileStore struct {
 	entries []model.File
 }
 
+func (f fakeFileStore) Deliverable(context.Context, uuid.UUID, string, *model.File) (bool, error) {
+	return true, f.errOn["Deliverable"]
+}
 func (f fakeFileStore) FindByPath(context.Context, uuid.UUID, string) (*model.File, error) {
 	if e := f.errOn["FindByPath"]; e != nil {
 		return nil, e
@@ -146,9 +150,14 @@ func (f fakeTrashStore) FindTrashedByID(_ context.Context, fileID, _, _ uuid.UUI
 	}
 	return &model.File{ID: fileID}, nil // TrashPath nil → skips storage delete
 }
-func (f fakeTrashStore) PurgeTrashRecord(context.Context, uuid.UUID) error {
-	return f.errOn["PurgeTrashRecord"]
+
+// failingPurge is a coordinator whose PurgeTrash fails with err.
+type failingPurge struct {
+	syncpkg.Coordinator
+	err error
 }
+
+func (f failingPurge) PurgeTrash(context.Context, syncpkg.PurgeTrashCmd) error { return f.err }
 
 type fakeFileShareStore struct{ errOn map[string]error }
 
@@ -330,29 +339,25 @@ func TestFileListTrash_ErrorIs500(t *testing.T) {
 }
 
 func TestFilePurgeTrash_ErrorsAre500(t *testing.T) {
-	t.Run("find fails", func(t *testing.T) {
-		env := fileErrEnv{trash: fakeTrashStore{errOn: map[string]error{"FindTrashedByID": errBoom}}}
-		r := withURLParams(rootReq(http.MethodDelete, "/trash/x", ""), "rootID", uuid.NewString(), "fileID", uuid.NewString())
-		w := httptest.NewRecorder()
-		env.handler().PurgeTrash(w, r)
-		assert500(t, w)
-	})
-	t.Run("purge record fails", func(t *testing.T) {
-		env := fileErrEnv{trash: fakeTrashStore{errOn: map[string]error{"PurgeTrashRecord": errBoom}}}
-		r := withURLParams(rootReq(http.MethodDelete, "/trash/x", ""), "rootID", uuid.NewString(), "fileID", uuid.NewString())
-		w := httptest.NewRecorder()
-		env.handler().PurgeTrash(w, r)
-		assert500(t, w)
-	})
-	t.Run("trashed not found is 404", func(t *testing.T) {
-		env := fileErrEnv{trash: fakeTrashStore{errOn: map[string]error{"FindTrashedByID": repository.ErrNotFound}}}
-		r := withURLParams(rootReq(http.MethodDelete, "/trash/x", ""), "rootID", uuid.NewString(), "fileID", uuid.NewString())
-		w := httptest.NewRecorder()
-		env.handler().PurgeTrash(w, r)
-		if w.Code != http.StatusNotFound {
-			t.Fatalf("status = %d, want 404; body=%s", w.Code, w.Body.String())
-		}
-	})
+	for name, tc := range map[string]struct {
+		err  error
+		want int
+	}{
+		"purge fails":              {errBoom, http.StatusInternalServerError},
+		"trashed not found is 404": {repository.ErrNotFound, http.StatusNotFound},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := fileErrEnv{syncRoots: fakeSyncRootStore{}}
+			h := env.handler()
+			h.coordinator = failingPurge{err: tc.err}
+			r := withURLParams(rootReq(http.MethodDelete, "/trash/x", ""), "rootID", uuid.NewString(), "fileID", uuid.NewString())
+			w := httptest.NewRecorder()
+			h.PurgeTrash(w, r)
+			if w.Code != tc.want {
+				t.Fatalf("status = %d, want %d; body=%s", w.Code, tc.want, w.Body.String())
+			}
+		})
+	}
 }
 
 // ── conflicts.go ───────────────────────────────────────────────────────────

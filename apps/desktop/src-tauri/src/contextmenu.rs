@@ -595,4 +595,19 @@ mod tests {
         let u = web_share_url("https://w", "Root", "", true);
         assert_eq!(u, "https://w/files/Root?share=%2F&dir=1");
     }
+
+    // A bare program name is looked up beside the installer first.
+    #[test]
+    fn the_installers_start_system_tools_by_full_path() {
+        for script in [include_str!("../installer-hooks.nsh"), include_str!("../wix/context-menu.wxs")] {
+            for tool in ["powershell.exe", "regsvr32.exe"] {
+                for (at, _) in script.match_indices(tool) {
+                    let before = &script[..at];
+                    let line = &before[before.rfind('\n').map_or(0, |i| i + 1)..];
+                    let comment = line.trim_start().starts_with(';');
+                    assert!(comment || before.ends_with('\\'), "{line}{tool}");
+                }
+            }
+        }
+    }
 }

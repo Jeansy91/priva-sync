@@ -184,6 +184,7 @@ func TestPurgeTrash_RemovesBytesFromDisk(t *testing.T) {
 	if w.Code != http.StatusNoContent {
 		t.Fatalf("status = %d, want 204; body=%s", w.Code, w.Body.String())
 	}
+	env.drainOutbox(t) // the blob leaves through the outbox
 	if n := countFiles(); n != 0 {
 		t.Errorf("%d file(s) still on disk under .trash after purge", n)
 	}

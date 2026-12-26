@@ -34,7 +34,7 @@ use crate::db::{LocalDb, SyncRootEntry};
 use super::SyncEngine;
 use super::engine_loop::root_is_skipped;
 use super::ignore;
-use super::paths::{is_row_file, relative_path, resolve_row_path, row_key};
+use super::paths::{is_row_file, relative_path, resolve_row_path, row_key, skip_linked};
 use super::{is_server_initiated_remove, ServerRemoves};
 use super::local_fs::{LocalFs, SystemFs};
 use super::moves;
@@ -398,6 +398,12 @@ async fn walk_once_with(
     for (rel, entry) in top_entries {
         let child_path = entry.path();
 
+        // Before the checkpoint: a link may have appeared since (ADR-0105).
+        if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+            skip_linked(db, &root.id, &base, &child_path)?;
+            continue;
+        }
+
         // Fast-forward past an already-completed subtree from a prior partial
         // run. Safe to skip its I/O entirely (not just its expensive work)
         // because that subtree's own deletion-detection already ran and
@@ -740,18 +746,25 @@ fn reconcile_directory(
     // point is now a path at any depth, and "everything sorting before it is
     // done" is only true if each level is walked in that order. Memory stays
     // at one directory's width — the bound this walk already had.
-    let mut children: Vec<(String, std::path::PathBuf)> = entries
+    let mut children: Vec<(String, std::path::PathBuf, bool)> = entries
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let path = e.path();
             let rel = relative_path(base, &path).ok()?;
-            Some((rel, path))
+            let link = e.file_type().is_ok_and(|t| t.is_symlink());
+            Some((rel, path, link))
         })
         .collect();
     children.sort_by(|a, b| a.0.cmp(&b.0));
     let any_entries = !children.is_empty();
 
-    for (rel, child_path) in children {
+    for (rel, child_path, link) in children {
+        // Neither entered nor uploaded (ADR-0105).
+        if link {
+            skip_linked(db, &root.id, base, &child_path)?;
+            continue;
+        }
+
         // Already done by an earlier run: skip whole, but mark seen so this
         // directory's deletion scan does not read it as gone.
         if checkpoint.action(&rel) == Resume::Skip {

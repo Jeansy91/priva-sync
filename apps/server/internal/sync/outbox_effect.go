@@ -3,6 +3,7 @@ package sync
 import (
 	"encoding/json"
 	"strings"
+	"syscall"
 
 	"github.com/google/uuid"
 
@@ -91,5 +92,22 @@ func OutboxHolds(stor *storage.Service) func(outbox.Kind, json.RawMessage, strin
 				diskPath(p.UserID, p.RootID, p.To+"/"+rel))
 		}
 		return held, false
+	}
+}
+
+// OutboxBlocker tells the outbox worker which file keeps a failed move or copy
+// from creating the directories of its destination. Wired once in main.go.
+func OutboxBlocker(stor *storage.Service) func(outbox.Kind, json.RawMessage, string) string {
+	return func(kind outbox.Kind, raw json.RawMessage, lastError string) string {
+		var p RenamePayload
+		if kind == outbox.KindStorageDelete || kind == outbox.KindStoragePrune ||
+			!strings.Contains(lastError, syscall.ENOTDIR.Error()) || json.Unmarshal(raw, &p) != nil {
+			return ""
+		}
+		file, ok := stor.FileAbove(p.UserID, p.RootID.String(), p.To)
+		if !ok {
+			return ""
+		}
+		return diskPath(p.UserID, p.RootID, file)
 	}
 }

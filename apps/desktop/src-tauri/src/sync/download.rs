@@ -78,6 +78,13 @@ pub(super) fn staging_path(dest: &Path) -> PathBuf {
     dest.with_file_name(format!("{name}.{}.tmp", uuid::Uuid::new_v4()))
 }
 
+/// Whether `name` is one [`staging_path`] makes: a download of this client.
+pub(super) fn is_staging_name(name: &str) -> bool {
+    name.strip_suffix(".tmp")
+        .and_then(|stem| stem.rsplit_once('.'))
+        .is_some_and(|(_, id)| id.len() == 36 && uuid::Uuid::try_parse(id).is_ok())
+}
+
 /// What the server's feed promised about a file, checked against the bytes
 /// that actually arrive. The body is untrusted: a server (or anything in the
 /// path) may send more, less or other bytes than it announced.

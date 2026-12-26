@@ -11,7 +11,7 @@ const (
 	// Generic
 	ErrInternal      = "INTERNAL_ERROR"
 	ErrInvalidBody   = "INVALID_REQUEST_BODY"
-	ErrInvalidPath   = "INVALID_PATH"
+	ErrInvalidPath   = errcode.InvalidPath
 	ErrUnsupportedOp = "UNSUPPORTED_OPERATION"
 	ErrTooManyPaths  = "TOO_MANY_PATHS"
 
@@ -73,6 +73,8 @@ const (
 
 	// Files / paths
 	ErrFileNotFound        = "FILE_NOT_FOUND"
+	ErrParentNotDirectory  = errcode.ParentNotDirectory
+	ErrPathIsDirectory     = errcode.PathIsDirectory
 	ErrSourceNotFound      = "SOURCE_NOT_FOUND"
 	ErrSourceNotInDB       = "SOURCE_NOT_IN_DATABASE"
 	ErrSourceMoved         = "SOURCE_FILE_MOVED"

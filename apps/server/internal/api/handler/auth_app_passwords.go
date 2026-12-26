@@ -41,7 +41,7 @@ func (h *AuthHandler) CreateAppPassword(w http.ResponseWriter, r *http.Request) 
 
 	user, err := h.users.FindByID(r.Context(), claims.UserID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, ErrUserNotFound, "user not found")
+		writeLookupError(w, err, ErrUserNotFound, "user not found")
 		return
 	}
 	if !requireCurrentPassword(w, user, req.CurrentPassword) {

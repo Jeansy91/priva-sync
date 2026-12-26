@@ -39,11 +39,13 @@ describe('PasskeySection — listing', () => {
 
   it('renders a passkey with its last-used date', async () => {
     vi.spyOn(apiClient.auth, 'listPasskeys').mockResolvedValue([
-      passkey({ last_used_at: '2026-02-01T00:00:00Z' }),
+      passkey({ last_used_at: '2026-02-01T12:00:00Z' }),
     ])
     const { findByText } = renderWithI18n(<PasskeySection />)
     expect(await findByText('YubiKey')).toBeInTheDocument()
-    expect(await findByText(/Zuletzt verwendet/)).toBeInTheDocument()
+    // The app language (de), not the browser's (en-US under jsdom).
+    const date = new Date('2026-02-01T12:00:00Z').toLocaleDateString('de-DE')
+    expect(await findByText(`Zuletzt verwendet am ${date}`, { exact: false })).toBeInTheDocument()
   })
 
   it('renders "never used" when there is no last-used date', async () => {

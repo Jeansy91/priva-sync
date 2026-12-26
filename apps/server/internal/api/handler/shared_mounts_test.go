@@ -58,6 +58,7 @@ type mountListEntry struct {
 // shared-mounts endpoints address. Mirrors the real CreateShare wire path.
 func createUserShare(t *testing.T, env *testEnv, alice, bob *userAndClaims, rootID uuid.UUID, path string, canWrite bool) uuid.UUID {
 	t.Helper()
+	ensureSharedPath(t, env, alice.UserID, rootID, path)
 	body := map[string]any{
 		"path":           path,
 		"share_type":     "user",
@@ -81,6 +82,18 @@ func createUserShare(t *testing.T, env *testEnv, alice, bob *userAndClaims, root
 		t.Fatalf("decode share: %v", err)
 	}
 	return resp.GrantID
+}
+
+// ensureSharedPath makes sure path has a live row: shares need one. An existing
+// file or directory is left as it is.
+func ensureSharedPath(t *testing.T, env *testEnv, ownerID, rootID uuid.UUID, path string) {
+	t.Helper()
+	if _, err := env.files.FindByPath(context.Background(), rootID, path); err == nil || path == "/" {
+		return
+	}
+	if _, err := env.files.CreateDirectory(context.Background(), ownerID, rootID, path, time.Now()); err != nil {
+		t.Fatalf("create %s: %v", path, err)
+	}
 }
 
 // shareAggregateID returns the user-share aggregate id for a path — the
@@ -295,6 +308,7 @@ func TestListSharedMounts_ExcludesPublicShares(t *testing.T) {
 	bob := makeUser(t, env, "bob_"+uniqueSuffix())
 	root := createTestSyncRoot(t, env, alice.UserID, "pub_"+uniqueSuffix())
 
+	ensureSharedPath(t, env, alice.UserID, root.ID, "/dir")
 	body := bytes.NewBufferString(`{"path":"/dir","share_type":"public"}`)
 	r := reqWithClaims(http.MethodPost,
 		"/api/v1/sync-roots/"+root.ID.String()+"/shares", body, alice.Claims)
@@ -391,6 +405,7 @@ func TestListMountFiles_GoneWhenExpired(t *testing.T) {
 	root := createTestSyncRoot(t, env, alice.UserID, "ph_"+uniqueSuffix())
 	uploadFileAs(t, env, alice.Claims, root.ID, "/2024/x.txt", []byte("x"))
 
+	ensureSharedPath(t, env, alice.UserID, root.ID, "/dir")
 	past := time.Now().Add(-1 * time.Hour).UTC().Format(time.RFC3339)
 	body := map[string]any{
 		"path":           "/2024",
@@ -506,7 +521,9 @@ func TestUploadMountFile_StoresFileInOwnerRoot(t *testing.T) {
 	w = httptest.NewRecorder()
 	env.handler.ListFiles(w, r)
 	var resp struct {
-		Entries []struct{ Name string `json:"name"` } `json:"entries"`
+		Entries []struct {
+			Name string `json:"name"`
+		} `json:"entries"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &resp)
 	names := map[string]bool{}
@@ -566,7 +583,9 @@ func TestDeleteMountFile_RemovesFromOwnerListing(t *testing.T) {
 	w = httptest.NewRecorder()
 	env.handler.ListFiles(w, r)
 	var resp struct {
-		Entries []struct{ Name string `json:"name"` } `json:"entries"`
+		Entries []struct {
+			Name string `json:"name"`
+		} `json:"entries"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &resp)
 	for _, e := range resp.Entries {
@@ -624,7 +643,9 @@ func TestMoveMountFile_RenamesWithinShare(t *testing.T) {
 	w = httptest.NewRecorder()
 	env.handler.ListFiles(w, r)
 	var resp struct {
-		Entries []struct{ Name string `json:"name"` } `json:"entries"`
+		Entries []struct {
+			Name string `json:"name"`
+		} `json:"entries"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &resp)
 	names := map[string]bool{}
@@ -917,6 +938,7 @@ func TestListSharedMounts_HidesExpiredShares(t *testing.T) {
 	bob := makeUser(t, env, "bob_"+uniqueSuffix())
 	root := createTestSyncRoot(t, env, alice.UserID, "exp_"+uniqueSuffix())
 
+	ensureSharedPath(t, env, alice.UserID, root.ID, "/dir")
 	past := time.Now().Add(-1 * time.Hour).UTC().Format(time.RFC3339)
 	body := map[string]any{
 		"path":           "/dir",

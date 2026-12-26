@@ -127,7 +127,7 @@ func (c *Impl) CopyFile(ctx context.Context, cmd CopyCmd) (CopyResult, error) {
 }
 
 // copyDirectory duplicates a folder subtree: it gates the whole subtree's byte
-// sum against quota, forges the descendant rows (repository.CopyDirectory),
+// sum against quota (early, and again when booking it), forges the descendant rows (repository.CopyDirectory),
 // enqueues one recursive storage copy, and announces the new folder via
 // FileAdded. The byte sum is booked once as a FileUploaded so the user is
 // charged for the full duplicate; over-quota fails closed before any write.
@@ -144,15 +144,19 @@ func (c *Impl) copyDirectory(ctx context.Context, cmd CopyCmd, rootID uuid.UUID)
 		return CopyResult{}, err
 	}
 
-	entries, err := c.files.SubtreeEntries(ctx, cmd.SyncRootID, cmd.From)
-	if err != nil {
-		return CopyResult{}, err
-	}
-
 	actor := resolveActor(cmd.ActorUserID, cmd.UserID)
 	var dir *model.File
 	err = c.withRootTx(ctx, cmd.SyncRootID, func(tx pgx.Tx, batch *outbox.Batch) error {
-		var err error
+		// Sum and file list are read under the root lock, so they describe
+		// exactly the rows that are copied. The booking enforces the quota.
+		stats, err := c.files.DirectoryStatsTx(ctx, tx, cmd.SyncRootID, cmd.From)
+		if err != nil {
+			return err
+		}
+		entries, err := c.files.SubtreeEntriesTx(ctx, tx, cmd.SyncRootID, cmd.From)
+		if err != nil {
+			return err
+		}
 		dir, err = c.files.CopyDirectoryTx(ctx, tx, cmd.SyncRootID, cmd.From, cmd.To, actor)
 		if err != nil {
 			return err

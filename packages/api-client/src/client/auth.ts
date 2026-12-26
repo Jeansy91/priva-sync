@@ -104,10 +104,8 @@ export function makeAuthApi(http: HttpClient) {
     uploadAvatar: async (file: Blob): Promise<{ avatar_url: string }> => {
       const form = new FormData()
       form.append('avatar', file)
-      const res = await fetch(`${http.absoluteBase()}/api/v1/auth/avatar`, {
+      const res = await http.fetch(`${http.absoluteBase()}/api/v1/auth/avatar`, {
         method: 'PUT',
-        headers: http.authHeaders(),
-        credentials: 'include',
         body: form,
       })
       if (!res.ok) {
@@ -147,10 +145,7 @@ export function makeAuthApi(http: HttpClient) {
       http.request<void>('POST', '/auth/profile/email-change/confirm', { body: { token } }),
 
     fetchAvatar: async (userID: string): Promise<Blob | null> => {
-      const res = await fetch(`${http.absoluteBase()}/api/v1/auth/avatar/${userID}`, {
-        headers:     http.authHeaders(),
-        credentials: 'include',
-      })
+      const res = await http.fetch(`${http.absoluteBase()}/api/v1/auth/avatar/${userID}`)
       if (res.status === 404) return null
       if (!res.ok) throw new ApiRequestError(res.status, { error: res.statusText })
       return res.blob()

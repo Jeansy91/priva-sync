@@ -12,6 +12,11 @@ describe('formatBytes', () => {
     expect(formatBytes(3 * 1024 ** 3)).toBe('3 GB')
     expect(formatBytes(2.25 * 1024 ** 4)).toBe('2.3 TB')
   })
+
+  it('keeps a unit for very large sizes', () => {
+    expect(formatBytes(1024 ** 5)).toBe('1 PB')
+    expect(formatBytes(2048 * 1024 ** 5)).toBe('2048 PB')
+  })
 })
 
 describe('localeTag', () => {

@@ -15,7 +15,7 @@ import (
 
 // TrashRepository owns the soft-delete lifecycle of `files` rows:
 // SoftDelete → ListTrash / FindTrashedByID → RestoreFromTrash /
-// PurgeTrashRecord. The active-row CRUD lives in FileRepository
+// DeleteTrashedTx. The active-row CRUD lives in FileRepository
 // (see ADR-0001). Shares scanFile + fileColumns at package level.
 type TrashRepository struct {
 	db *pgxpool.Pool
@@ -162,20 +162,18 @@ func (r *TrashRepository) ListTrashedBefore(ctx context.Context, userID uuid.UUI
 	return files, rows.Err()
 }
 
-// PurgeTrashRecord removes a single file record permanently after the
-// physical file has been deleted from the trash directory.
-func (r *TrashRepository) PurgeTrashRecord(ctx context.Context, fileID uuid.UUID) error {
-	_, err := r.db.Exec(ctx, `DELETE FROM files WHERE id = $1`, fileID)
-	return err
-}
-
-// PurgeTrashRecordTx is the TX-bound variant of PurgeTrashRecord. The
-// coordinator's empty-trash pipeline batches multiple deletes inside a
-// single domain TX so the outbox inserts that follow are atomic with the
-// row removals.
-func (r *TrashRepository) PurgeTrashRecordTx(ctx context.Context, tx pgx.Tx, fileID uuid.UUID) error {
-	_, err := tx.Exec(ctx, `DELETE FROM files WHERE id = $1`, fileID)
-	return err
+// DeleteTrashedTx removes a trash record only while it still is the one the
+// caller read: deleted, and with the same trash path. It reports whether it did;
+// a restore that got there first wins.
+func (r *TrashRepository) DeleteTrashedTx(ctx context.Context, tx pgx.Tx, fileID uuid.UUID, trashPath string) (bool, error) {
+	tag, err := tx.Exec(ctx,
+		`DELETE FROM files WHERE id = $1 AND is_deleted = TRUE AND trash_path = $2`,
+		fileID, trashPath,
+	)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // ListAllTrashedByUser returns every soft-deleted file across the user's
@@ -275,7 +273,7 @@ func (r *TrashRepository) RestoreFromTrashTx(ctx context.Context, tx pgx.Tx, fil
 		    deleted_at            = NULL,
 		    updated_at            = NOW(),
 		    last_modifier_user_id = $2
-		WHERE id = $1
+		WHERE id = $1 AND is_deleted = TRUE
 		RETURNING `+fileColumns,
 		fileID, actor,
 	), &out)
@@ -300,7 +298,7 @@ func (r *TrashRepository) RestoreFromTrashTx(ctx context.Context, tx pgx.Tx, fil
 // The directory therefore carries the larger seq. A client that meets the
 // file first creates the folder on the way to writing it, so the order costs
 // nothing.
-func restoreAncestors(ctx context.Context, q execer, f *model.File) error {
+func restoreAncestors(ctx context.Context, q querier, f *model.File) error {
 	if err := ensureAncestors(ctx, q, f.SyncRootID, f.Path); err != nil {
 		return fmt.Errorf("materialising directories above %s: %w", f.Path, err)
 	}
@@ -336,7 +334,7 @@ func (r *TrashRepository) RestoreFromTrashAtPathTx(ctx context.Context, tx pgx.T
 		    updated_at            = NOW(),
 		    server_version        = server_version + 1,
 		    last_modifier_user_id = $3
-		WHERE id = $1
+		WHERE id = $1 AND is_deleted = TRUE
 		RETURNING `+fileColumns,
 		fileID, newPath, actor,
 	), &out)

@@ -85,3 +85,7 @@ type Effect struct {
 // ErrNotFound signals that the requested row is gone (already done, pruned,
 // or never existed). Callers treat it as "nothing to do".
 var ErrNotFound = errors.New("outbox: entry not found")
+
+// ErrDeterministic marks a handler error that another attempt cannot resolve on
+// its own, so the worker retries the row much less often (ADR-0103).
+var ErrDeterministic = errors.New("outbox: will fail again")
