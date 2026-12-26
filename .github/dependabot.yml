@@ -61,6 +61,29 @@ updates:
       # independently (0.100). Bump it by hand together with `windows`.
       - dependency-name: windows-core
 
+  # Windows Explorer shell extension, a standalone crate with its own lockfile.
+  - package-ecosystem: cargo
+    directory: /apps/desktop/shell
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Berlin
+    # Wait a week before proposing a new release, so broken or malicious
+    # versions are usually yanked before they reach this repository.
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      shell-minor-patch:
+        update-types: [minor, patch]
+    ignore:
+      # Both are direct dependencies here and must stay on matching versions,
+      # and no CI job compiles this Windows-only crate. Bump them by hand.
+      - dependency-name: windows
+      - dependency-name: windows-core
+
   - package-ecosystem: docker
     directory: /
     schedule:

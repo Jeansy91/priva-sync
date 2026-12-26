@@ -13,9 +13,11 @@ import (
 	"github.com/google/uuid"
 
 	"privasync/server/internal/api/middleware"
+	"privasync/server/internal/delivery"
 	"privasync/server/internal/model"
 	"privasync/server/internal/repository"
 	sseevents "privasync/server/internal/sse/events"
+	"privasync/server/internal/storage"
 	syncpkg "privasync/server/internal/sync"
 )
 
@@ -129,10 +131,26 @@ func (h *FileHandler) GetConflictFile(w http.ResponseWriter, r *http.Request) {
 	if d == nil {
 		return
 	}
-	w.Header().Set("Content-Disposition", contentDispositionAttachment(path.Base(d.ConflictPath)))
-	if err := h.storage.ServeFile(d.OwnerID, d.SyncRootID.String(), d.ConflictPath, w); err != nil {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+	serveConflictCopy(w, r, h.files, h.storage, d)
+}
+
+// serveConflictCopy hands out the loser copy. It has no files row of its own,
+// so only pending storage work can hold it back.
+func serveConflictCopy(
+	w http.ResponseWriter,
+	r *http.Request,
+	idx delivery.Index,
+	stor *storage.Service,
+	d *repository.ConflictDetail,
+) {
+	f, err := delivery.Open(r.Context(), idx, stor, d.OwnerID, d.SyncRootID, d.ConflictPath, nil)
+	if err != nil {
+		writeDeliveryError(w, d.ConflictPath, err)
+		return
 	}
+	defer func() { _ = f.Close() }()
+	w.Header().Set("Content-Disposition", contentDispositionAttachment(path.Base(d.ConflictPath)))
+	_, _ = io.Copy(w, f)
 }
 
 // readResolveStrategy parses the optional request body of a resolve call.
@@ -179,6 +197,9 @@ func (h *FileHandler) ResolveConflict(w http.ResponseWriter, r *http.Request) {
 	})
 	if errors.Is(err, repository.ErrNotFound) {
 		writeError(w, http.StatusNotFound, ErrConflictNotFound, "conflict not found")
+		return
+	}
+	if writeDomainError(w, err) {
 		return
 	}
 	if err != nil {

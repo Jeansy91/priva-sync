@@ -21,8 +21,8 @@ export interface RequestOptions {
 /**
  * Thin HTTP layer used by every domain factory. Owns the access token,
  * the unauthorized + refresh callbacks, and the `request` JSON helper.
- * Domain APIs that bypass JSON (Blob upload/download) reach for the
- * `baseURL` + `accessToken` getters directly.
+ * Domain APIs that bypass JSON (Blob upload/download) go through `fetch`,
+ * which shares the 401 recovery with `request`.
  */
 export class HttpClient {
   readonly baseURL: string
@@ -66,9 +66,31 @@ export class HttpClient {
     return this.baseURL || (typeof window !== 'undefined' ? window.location.origin : '')
   }
 
-  /** Authorization header for raw fetch() calls outside the JSON pipeline. */
-  authHeaders(): Record<string, string> {
-    return this._accessToken ? { 'Authorization': `Bearer ${this._accessToken}` } : {}
+  /**
+   * fetch() for authenticated calls outside the JSON pipeline. Adds the
+   * Authorization header and, like `request`, refreshes and retries once on
+   * 401. A stream body is consumed by the first attempt, so such a call gets
+   * the 401 back after the refresh. The response is returned unchecked.
+   */
+  async fetch(
+    url: string,
+    init: Omit<RequestInit, 'headers'> & { headers?: Record<string, string> } = {},
+  ): Promise<Response> {
+    const send = () => fetch(url, {
+      ...init,
+      credentials: 'include',
+      headers: {
+        ...init.headers,
+        ...(this._accessToken ? { 'Authorization': `Bearer ${this._accessToken}` } : {}),
+      },
+    })
+
+    const sentWith = this._accessToken
+    const res = await send()
+    if (res.status !== 401 || !(await this.recoverFrom401(sentWith))) return res
+
+    const consumed = typeof ReadableStream !== 'undefined' && init.body instanceof ReadableStream
+    return consumed ? res : send()
   }
 
   async request<T>(

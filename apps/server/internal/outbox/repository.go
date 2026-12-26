@@ -104,17 +104,21 @@ func (r *Repository) ClaimBatch(ctx context.Context, limit int, held ...uuid.UUI
 }
 
 // PendingStorage lists the pending storage rows in enqueue order, with only ID,
-// Kind, Payload, Attempts and LastError set. With onlyIfFailed the list is empty
-// while none of them has failed.
-func (r *Repository) PendingStorage(ctx context.Context, onlyIfFailed bool) ([]Entry, error) {
-	rows, err := r.pool.Query(ctx, `
+// Kind, Payload, Attempts and LastError set. With onlyAffected the list is
+// limited to the sync roots that have a failed row: only there a row can have
+// to wait, as paths never overlap across roots.
+func (r *Repository) PendingStorage(ctx context.Context, onlyAffected bool) ([]Entry, error) {
+	query := `
 		SELECT id, kind, payload, attempts, last_error FROM outbox
-		WHERE done_at IS NULL AND starts_with(kind, 'storage_')
-		  AND (NOT $1 OR EXISTS (
-		      SELECT 1 FROM outbox
-		      WHERE done_at IS NULL AND attempts > 0 AND starts_with(kind, 'storage_')))
-		ORDER BY ord ASC
-	`, onlyIfFailed)
+		WHERE done_at IS NULL AND starts_with(kind, 'storage_')`
+	if onlyAffected {
+		query += `
+		  AND COALESCE(payload->>'root_id', '') = ANY(ARRAY(
+		      SELECT DISTINCT COALESCE(payload->>'root_id', '') FROM outbox
+		      WHERE done_at IS NULL AND attempts > 0 AND starts_with(kind, 'storage_')))`
+	}
+	rows, err := r.pool.Query(ctx, query+`
+		ORDER BY ord ASC`)
 	if err != nil {
 		return nil, err
 	}

@@ -10,14 +10,14 @@
     <CustomAction
       Id="RegisterPrivaSyncContextMenu"
       Directory="INSTALLDIR"
-      ExeCommand='powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "register-context-menu-v2.ps1" -Action Install -ElevationDone'
+      ExeCommand='"[System64Folder]WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "register-context-menu-v2.ps1" -Action Install -ElevationDone'
       Execute="deferred"
       Impersonate="yes"
       Return="check" />
     <CustomAction
       Id="UnregisterPrivaSyncContextMenu"
       Directory="INSTALLDIR"
-      ExeCommand="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;&amp; '.\register-context-menu-v2.ps1' -Action Remove; if ($LASTEXITCODE -eq 20) { exit 0 }; exit $LASTEXITCODE&quot;"
+      ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;&amp; '.\register-context-menu-v2.ps1' -Action Remove; if ($LASTEXITCODE -eq 20) { exit 0 }; exit $LASTEXITCODE&quot;"
       Execute="deferred"
       Impersonate="yes"
       Return="check" />

@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 
 	"privasync/server/internal/api/middleware"
+	"privasync/server/internal/delivery"
 )
 
 type archiveEntry struct {
@@ -61,25 +62,19 @@ func (h *FileHandler) writeArchiveListing(w http.ResponseWriter, r *http.Request
 	}
 
 	dbFile, err := h.files.FindByPath(r.Context(), rootID, cleanPath)
-	if !isLiveFile(dbFile, err) {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+	if !requireLiveFile(w, dbFile, err) {
 		return
 	}
 
 	// archive/zip reads through the file handle's ReaderAt; nothing is buffered.
-	f, err := h.storage.Open(ownerID, rootID.String(), cleanPath)
+	f, err := delivery.Open(r.Context(), h.files, h.storage, ownerID, rootID, cleanPath, dbFile)
 	if err != nil {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+		writeDeliveryError(w, cleanPath, err)
 		return
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
-		return
-	}
 
-	reader, err := zip.NewReader(f, st.Size())
+	reader, err := zip.NewReader(f, dbFile.Size)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, ErrInvalidArchive, "could not read archive")
 		return

@@ -31,7 +31,10 @@ make lint-server                        # go vet
 pnpm --filter @privasync/web test       # web (Vitest)
 pnpm --filter @privasync/desktop test   # desktop frontend (Vitest)
 cd apps/desktop/src-tauri && cargo test # desktop Rust code
+cd apps/desktop/src-tauri && cargo clippy --locked --all-targets -- -D warnings -A dead_code -A unused_imports
 ```
+
+CI runs `go vet`, the TypeScript check and this Clippy command on every pull request, so run them locally too.
 
 CI enforces coverage thresholds. They are measured baselines: they are only ever raised, never lowered (see [Testabdeckung](docs/development.md#testabdeckung)).
 

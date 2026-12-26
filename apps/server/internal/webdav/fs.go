@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"path"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	gwebdav "golang.org/x/net/webdav"
 
+	"privasync/server/internal/delivery"
 	"privasync/server/internal/model"
 	"privasync/server/internal/repository"
 	syncpkg "privasync/server/internal/sync"
@@ -147,7 +150,7 @@ func (d *davFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
 	case kindRootList, kindDir:
 		return dirInfo(r.displayName()), nil
 	case kindFile:
-		return fileInfoFromRow(r.file), nil
+		return d.fileInfo(r.root.ID, r.file), nil
 	default:
 		return nil, os.ErrNotExist
 	}
@@ -200,14 +203,42 @@ func (d *davFS) OpenFile(ctx context.Context, name string, flag int, perm os.Fil
 		}
 		return &dirHandle{name: r.displayName(), infos: infos}, nil
 	case kindFile:
-		osf, err := d.h.stor.Open(d.userID, r.root.ID.String(), r.sub)
+		osf, err := d.openContent(ctx, r.root.ID, r.sub, r.file)
 		if err != nil {
 			return nil, err
 		}
-		return &fileHandle{f: osf, info: fileInfoFromRow(r.file)}, nil
+		return &fileHandle{f: osf, info: d.fileInfo(r.root.ID, r.file)}, nil
 	default:
 		return nil, os.ErrNotExist
 	}
+}
+
+// openContent opens a file for reading through the delivery check (ADR-0104).
+// Content that is not ready looks like a missing file.
+func (d *davFS) openContent(ctx context.Context, rootID uuid.UUID, filePath string, row *model.File) (*os.File, error) {
+	f, err := delivery.Open(ctx, d.h.files, d.h.stor, d.userID, rootID, filePath, row)
+	if errors.Is(err, delivery.ErrNotReady) {
+		return nil, os.ErrNotExist
+	}
+	return f, err
+}
+
+// fileInfo is fileInfoFromRow with the content type answered through
+// openContent: the library would otherwise open the file to sniff it and fail a
+// whole PROPFIND over one file that is not ready.
+func (d *davFS) fileInfo(rootID uuid.UUID, row *model.File) fileInfo {
+	fi := fileInfoFromRow(row)
+	fi.sniff = func(ctx context.Context) string {
+		f, err := d.openContent(ctx, rootID, row.Path, row)
+		if err != nil {
+			return "application/octet-stream"
+		}
+		defer func() { _ = f.Close() }()
+		head := make([]byte, 512)
+		n, _ := io.ReadFull(f, head)
+		return http.DetectContentType(head[:n])
+	}
+	return fi
 }
 
 const dirPageSize = 1000
@@ -237,7 +268,7 @@ func (d *davFS) dirInfos(ctx context.Context, rootID uuid.UUID, sub string) ([]f
 			if e.IsDir {
 				infos = append(infos, dirInfo(e.Path))
 			} else {
-				infos = append(infos, fileInfoFromRow(&e))
+				infos = append(infos, d.fileInfo(rootID, &e))
 			}
 		}
 		if len(entries) < dirPageSize {

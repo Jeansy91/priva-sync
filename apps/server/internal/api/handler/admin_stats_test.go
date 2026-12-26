@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"reflect"
 	"testing"
@@ -449,6 +450,13 @@ func TestAdminStats_FailingQueryZeroesOnlyItsOwnValues(t *testing.T) {
 		assertNum(t, group(got, "shares"), key, 0)
 	}
 	assertNum(t, group(got, "health"), "outbox_pending", 0)
+	// The zeros above are placeholders, and the answer says which.
+	if names := fmt.Sprint(got["unavailable"]); names != "[outbox_pending shares]" {
+		t.Errorf("unavailable = %s", names)
+	}
+	if names := fmt.Sprint(healthy["unavailable"]); names != "[]" {
+		t.Errorf("healthy unavailable = %s", names)
+	}
 	for _, key := range []string{"users", "sync_roots", "files", "quota_health", "storage"} {
 		if !reflect.DeepEqual(group(got, key), group(healthy, key)) {
 			t.Errorf("%s: got %v want %v", key, group(got, key), group(healthy, key))

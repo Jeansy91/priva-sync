@@ -91,6 +91,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	setSecurityHeaders(w, r)
 
 	userID, err := h.authenticate(r)
+	if err != nil && !errors.Is(err, errUnauthorized) {
+		slog.Error("webdav: authentication failed", "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
 	if err != nil {
 		w.Header().Set("WWW-Authenticate", `Basic realm="PrivaSync WebDAV"`)
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
@@ -166,11 +171,19 @@ func (h *Handler) authenticate(r *http.Request) (string, error) {
 		if err != nil || claims.TokenType != auth.TokenTypeAccess {
 			return "", errUnauthorized
 		}
-		user, err := h.users.FindByID(r.Context(), claims.UserID)
-		if err != nil || !user.IsActive {
+		// The same check as the API: a token from before a password change,
+		// role change or deactivation is worth nothing here either.
+		state, err := h.users.SessionState(r.Context(), claims.UserID)
+		if errors.Is(err, repository.ErrNotFound) {
 			return "", errUnauthorized
 		}
-		return user.ID.String(), nil
+		if err != nil {
+			return "", err
+		}
+		if !state.IsActive || state.TokenVersion != claims.TokenVersion {
+			return "", errUnauthorized
+		}
+		return claims.UserID.String(), nil
 	}
 
 	// Basic Auth (rclone, file managers). The credential is an app password,

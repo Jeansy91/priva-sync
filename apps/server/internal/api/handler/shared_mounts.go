@@ -135,13 +135,16 @@ func requireWritableMount(w http.ResponseWriter, share *model.Share) bool {
 // directory) inside the giver's sync-root. Used by the mount endpoints
 // that need to dispatch over kind when the Share struct itself does not
 // carry an explicit is_file flag.
-func isFileShare(ctx context.Context, files shareFileStore, share *model.Share) bool {
+func isFileShare(ctx context.Context, files shareFileStore, share *model.Share) (bool, error) {
 	if share.SyncRootID == nil {
-		return false
+		return false, nil
 	}
 	f, err := files.FindByPath(ctx, *share.SyncRootID, share.Path)
-	if err != nil || f.IsDeleted {
-		return false
+	if errors.Is(err, repository.ErrNotFound) {
+		return false, nil
 	}
-	return !f.IsDir
+	if err != nil {
+		return false, err
+	}
+	return !f.IsDeleted && !f.IsDir, nil
 }

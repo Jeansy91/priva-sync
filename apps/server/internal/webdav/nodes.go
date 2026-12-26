@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"io"
 	"io/fs"
+	"mime"
 	"os"
 	"path"
 	"time"
@@ -23,6 +24,8 @@ type fileInfo struct {
 	modTime time.Time
 	isDir   bool
 	etag    string // hex BLAKE3 content hash; empty for directories
+	// sniff reads the content type off the bytes; see davFS.fileInfo.
+	sniff func(context.Context) string
 }
 
 func dirInfo(name string) fileInfo {
@@ -56,6 +59,18 @@ func (fi fileInfo) ETag(ctx context.Context) (string, error) {
 		return "", gwebdav.ErrNotImplemented
 	}
 	return `"` + fi.etag + `"`, nil
+}
+
+// ContentType goes by the extension and falls back to the bytes, like the
+// library's default.
+func (fi fileInfo) ContentType(ctx context.Context) (string, error) {
+	if ct := mime.TypeByExtension(path.Ext(fi.name)); ct != "" && !fi.isDir {
+		return ct, nil
+	}
+	if fi.sniff == nil {
+		return "", gwebdav.ErrNotImplemented
+	}
+	return fi.sniff(ctx), nil
 }
 
 // ─── Directory handle ─────────────────────────────────────────────────────────

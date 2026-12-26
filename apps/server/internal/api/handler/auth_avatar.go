@@ -96,12 +96,20 @@ func (h *AuthHandler) GetAvatar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, err := h.users.FindByID(r.Context(), userID)
-	if err != nil || user.AvatarPath == nil {
+	if err != nil {
+		writeLookupError(w, err, ErrAvatarNotPresent, "no avatar")
+		return
+	}
+	if user.AvatarPath == nil {
 		writeError(w, http.StatusNotFound, ErrAvatarNotPresent, "no avatar")
 		return
 	}
 	//#nosec G703 -- userID is a parsed uuid.UUID (line 92); AvatarPath joins it as `<uuid>.png`, no user-controlled path segment
 	f, err := os.Open(h.stor.AvatarPath(userID))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		writeInternalError(w, "avatar: open failed", err)
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusNotFound, ErrAvatarNotPresent, "no avatar")
 		return

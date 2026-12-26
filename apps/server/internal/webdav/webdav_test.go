@@ -968,3 +968,71 @@ func TestAuth_BearerTokenAccepted(t *testing.T) {
 		t.Errorf("bearer listing missing root\nbody: %s", rec.Body.String())
 	}
 }
+
+// A token from before a password change is as dead here as on the API.
+func TestAuth_BearerTokenFollowsTheSession(t *testing.T) {
+	r := newRig(t)
+	u := r.makeUser(t)
+	r.makeRoot(t, u.ID, "Docs")
+	ctx := context.Background()
+
+	token, err := auth.IssueAccessToken(r.authCfg.JWTSecret, time.Hour, u.ID, model.RoleUser, 0)
+	if err != nil {
+		t.Fatalf("issue token: %v", err)
+	}
+	status := func() int {
+		req := httptest.NewRequest("PROPFIND", "/", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Depth", "1")
+		rec := httptest.NewRecorder()
+		r.handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if got := status(); got != http.StatusMultiStatus {
+		t.Fatalf("current token: %d", got)
+	}
+	if _, err := r.pool.Exec(ctx, `UPDATE users SET token_version = token_version + 1 WHERE id = $1`, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := status(); got != http.StatusUnauthorized {
+		t.Fatalf("outdated token: %d", got)
+	}
+}
+
+// While a folder rename waits, its files are listed but not readable, and no
+// request may read or copy what still lies under the new name.
+func TestGet_PendingFileIsNotFound(t *testing.T) {
+	r := newRig(t)
+	u := r.makeUser(t)
+	docs := r.makeRoot(t, u.ID, "Docs")
+	other := r.makeRoot(t, u.ID, "Other")
+	r.putFile(t, u, docs, "/priv/f", []byte("secret"))
+	r.putFile(t, u, docs, "/pub/f", []byte("public"))
+	for _, mv := range [][2]string{{"/priv", "/archive"}, {"/pub", "/priv"}} {
+		if _, err := r.coord.MoveFile(context.Background(), syncpkg.MoveCmd{
+			UserID: u.ID, SyncRootID: docs.ID, From: mv[0], To: mv[1],
+		}); err != nil {
+			t.Fatalf("move %v: %v", mv, err)
+		}
+	}
+
+	if rec := r.do(t, u, "GET", "/Docs/priv/f", nil, ""); rec.Code != http.StatusNotFound {
+		t.Errorf("GET while pending: %d %q", rec.Code, rec.Body)
+	}
+	// The name has no known type, so the listing would sniff the bytes.
+	if rec := r.do(t, u, "PROPFIND", "/Docs/priv", nil, "1"); rec.Code != http.StatusMultiStatus {
+		t.Errorf("PROPFIND while pending: %d %s", rec.Code, rec.Body)
+	}
+	for _, method := range []string{"COPY", "MOVE"} {
+		rec := r.doWithHeaders(t, u, method, "/Docs/priv/f", nil,
+			map[string]string{"Destination": "/" + other.Name + "/f-" + method})
+		if rec.Code < 300 {
+			t.Errorf("%s while pending: %d", method, rec.Code)
+		}
+	}
+
+	r.drainOutbox(t)
+	if rec := r.do(t, u, "GET", "/Docs/priv/f", nil, ""); rec.Code != http.StatusOK || rec.Body.String() != "public" {
+		t.Errorf("GET after the outbox: %d %q", rec.Code, rec.Body)
+	}
+}

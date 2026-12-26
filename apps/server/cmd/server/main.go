@@ -246,6 +246,7 @@ func run() error {
 	outboxWorker := outbox.NewWorker(outboxRepo, outboxHandlers)
 	outboxWorker.Effect = syncpkg.OutboxEffect
 	outboxWorker.Holds = syncpkg.OutboxHolds(stor)
+	outboxWorker.Blocker = syncpkg.OutboxBlocker(stor)
 	outboxCtx, outboxCancel := context.WithCancel(context.Background())
 	outboxStopped := make(chan struct{})
 	go func() {

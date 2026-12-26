@@ -279,6 +279,7 @@ func TestRecover_ShareRoundTrip_PreservesTargetUser(t *testing.T) {
 		ExpiresAt:    &exp,
 		CanWrite:     true,
 	}
+	sharedPath(t, fx, owner.ID, sr.ID, share.Path)
 	created, err := fx.shares.Create(ctx, share)
 	if err != nil {
 		t.Fatalf("create share: %v", err)
@@ -322,6 +323,7 @@ func TestDeleteSyncRoot_RemovesMetaFiles(t *testing.T) {
 		t.Fatalf("create root: %v", err)
 	}
 	tok := "tok-" + uuid.NewString()
+	sharedPath(t, fx, u.ID, sr.ID, "/Tmp/x")
 	sh, err := fx.shares.Create(ctx, &model.Share{
 		UserID:     u.ID,
 		SyncRootID: &sr.ID,
@@ -517,5 +519,13 @@ func TestRecover_TrashedFileRestored(t *testing.T) {
 	}
 	if !strings.Contains(gotTrashPath, ".trash/") {
 		t.Errorf("trash_path = %q, want it to contain .trash/", gotTrashPath)
+	}
+}
+
+// sharedPath creates the directory a share is anchored to.
+func sharedPath(t *testing.T, fx *fixture, ownerID, rootID uuid.UUID, p string) {
+	t.Helper()
+	if _, err := repository.NewFileRepository(fx.pool).CreateDirectory(context.Background(), ownerID, rootID, p, time.Now()); err != nil {
+		t.Fatalf("create %s: %v", p, err)
 	}
 }

@@ -101,7 +101,7 @@ func (h *AuthHandler) RegisterPasskeyBegin(w http.ResponseWriter, r *http.Reques
 	}
 	user, err := h.users.FindByID(r.Context(), claims.UserID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, ErrUserNotFound, "user not found")
+		writeLookupError(w, err, ErrUserNotFound, "user not found")
 		return
 	}
 	if !requireCurrentPassword(w, user, req.CurrentPassword) {
@@ -140,7 +140,7 @@ func (h *AuthHandler) RegisterPasskeyFinish(w http.ResponseWriter, r *http.Reque
 	claims := middleware.ClaimsFromContext(r.Context())
 	user, err := h.users.FindByID(r.Context(), claims.UserID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, ErrUserNotFound, "user not found")
+		writeLookupError(w, err, ErrUserNotFound, "user not found")
 		return
 	}
 

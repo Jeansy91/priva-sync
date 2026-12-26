@@ -14,12 +14,13 @@ import (
 	"github.com/google/uuid"
 
 	"privasync/server/internal/api/middleware"
+	"privasync/server/internal/delivery"
 	"privasync/server/internal/thumbnail"
 )
 
 // GET /api/v1/sync-roots/{rootID}/files/thumbnail?path=/foo.png&size=128
 // Liefert ein quadratisches, mittig zugeschnittenes JPEG-Thumbnail.
-// Cache liegt unter <data>/thumbs/<userID>/<rootID>/<hash>_<size>.jpg —
+// Cache liegt unter <data>/thumbs/<version>/<userID>/<rootID>/<hash>_<size>_<fit>.<ext> —
 // pro Content-Hash, sodass identische Inhalte denselben Thumb teilen.
 func (h *FileHandler) Thumbnail(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
@@ -54,8 +55,7 @@ func (h *FileHandler) serveThumbnail(w http.ResponseWriter, r *http.Request, use
 	}
 
 	dbFile, err := h.files.FindByPath(r.Context(), rootID, cleanPath)
-	if !isLiveFile(dbFile, err) {
-		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+	if !requireLiveFile(w, dbFile, err) {
 		return
 	}
 
@@ -70,11 +70,15 @@ func (h *FileHandler) serveThumbnail(w http.ResponseWriter, r *http.Request, use
 
 	// SVG ist Vektorformat, klein -> 1:1 ausliefern statt rasterisieren.
 	if isSVG {
+		f, err := delivery.Open(r.Context(), h.files, h.storage, userID, rootID, cleanPath, dbFile)
+		if err != nil {
+			writeDeliveryError(w, cleanPath, err)
+			return
+		}
+		defer func() { _ = f.Close() }()
 		w.Header().Set("Content-Type", "image/svg+xml")
 		w.Header().Set("Cache-Control", "private, max-age=86400")
-		if err := h.storage.ServeFile(userID, rootID.String(), cleanPath, w); err != nil {
-			writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
-		}
+		_, _ = io.Copy(w, f)
 		return
 	}
 	if !format.Available() {
@@ -102,13 +106,13 @@ func (h *FileHandler) serveThumbnail(w http.ResponseWriter, r *http.Request, use
 	// pixels, so the cache and the ETag are probed for both variants -- before
 	// any decoding or rendering happens.
 	hashHex := hex.EncodeToString(dbFile.ContentHash)
-	cacheDir := filepath.Join(h.storage.DataPath(), "thumbs", "v2", userID.String(), rootID.String())
+	cacheDir := filepath.Join(h.storage.DataPath(), "thumbs", thumbnail.CacheVersion, userID.String(), rootID.String())
 	variants := []struct{ ext, mime string }{{"png", "image/png"}, {"jpg", "image/jpeg"}}
 	// ETag bindet content-hash + size + fit + mime — Browser revalidieren so
 	// bei jedem Parameter-Wechsel statt eine veraltete Antwort aus dem disk
 	// cache zu liefern.
 	etagFor := func(outExt string) string {
-		return `"` + hashHex + "-" + strconv.Itoa(size) + "-" + fit + "-" + outExt + `"`
+		return `"` + thumbnail.CacheVersion + "-" + hashHex + "-" + strconv.Itoa(size) + "-" + fit + "-" + outExt + `"`
 	}
 	if inm := r.Header.Get("If-None-Match"); inm != "" {
 		for _, v := range variants {
@@ -159,9 +163,18 @@ func (h *FileHandler) serveThumbnail(w http.ResponseWriter, r *http.Request, use
 	}
 	defer thumbnail.ReleaseSlot()
 
+	// The renderer reads the verified handle, so nothing else can end up in the
+	// cache under this content hash.
+	source, err := delivery.Open(r.Context(), h.files, h.storage, userID, rootID, cleanPath, dbFile)
+	if err != nil {
+		writeDeliveryError(w, cleanPath, err)
+		return
+	}
+	defer func() { _ = source.Close() }()
+
 	// Source dekodieren — output-Format hängt vom dekodierten Bild ab
 	// (echte Alpha-Pixel -> PNG, sonst JPEG), nicht von der Datei-Endung.
-	src, err := format.Render(h.storage, userID, rootID.String(), cleanPath)
+	src, err := format.Render(openedSource{source}, userID, rootID.String(), cleanPath)
 	if errors.Is(err, thumbnail.ErrSourceUnavailable) {
 		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
 		return
@@ -198,6 +211,23 @@ func (h *FileHandler) serveThumbnail(w http.ResponseWriter, r *http.Request, use
 	}
 
 	_ = thumbnail.Encode(w, thumb, useAlpha)
+}
+
+// openedSource hands a renderer an already opened file instead of letting it
+// resolve the path again.
+type openedSource struct{ f *os.File }
+
+func (s openedSource) Open(uuid.UUID, string, string) (*os.File, error) {
+	_, err := s.f.Seek(0, io.SeekStart)
+	return s.f, err
+}
+
+func (s openedSource) ServeFile(_ uuid.UUID, _, _ string, w io.Writer) error {
+	if _, err := s.f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	_, err := io.Copy(w, s.f)
+	return err
 }
 
 func matchesMagic(mime string, hdr []byte) bool {

@@ -124,13 +124,17 @@ pub fn resolve_reveal(
 ///
 /// On Windows the single argument is meant for `raw_arg` (explorer parses its
 /// own command line and wants the quotes around the path).
-pub fn reveal_invocation(os: &str, target: &Path, is_dir: bool) -> (&'static str, Vec<String>) {
+pub fn reveal_invocation(os: &str, target: &Path, is_dir: bool) -> Option<(&'static str, Vec<String>)> {
     let path = target.to_string_lossy().into_owned();
-    match os {
+    // A quote would end the quoted argument early; no Windows name has one.
+    if os == "windows" && path.contains('"') {
+        return None;
+    }
+    Some(match os {
         "macos"   => ("open", vec!["-R".to_string(), path]),
         "windows" => ("explorer.exe", vec![format!("/select,\"{path}\"")]),
         _         => ("xdg-open", vec![reveal_dir(target, is_dir).to_string_lossy().into_owned()]),
-    }
+    })
 }
 
 /// Whether a second-instance argv carries a `privasync://` URL. Such a
@@ -172,7 +176,10 @@ pub fn handle_url(db: &crate::db::LocalDb, url: &str) {
         );
         return;
     };
-    let (program, args) = reveal_invocation(std::env::consts::OS, &target.path, target.is_dir);
+    let Some((program, args)) = reveal_invocation(std::env::consts::OS, &target.path, target.is_dir) else {
+        tracing::warn!("deep link dropped (path with a quote): {:?}", req.path);
+        return;
+    };
     let mut cmd = std::process::Command::new(program);
     #[cfg(target_os = "windows")]
     {
@@ -281,14 +288,14 @@ mod tests {
     fn reveal_invocation_never_opens_the_target() {
         let t = Path::new("/Users/x/Sync/Tool.app");
         assert_eq!(
-            reveal_invocation("macos", t, true),
+            reveal_invocation("macos", t, true).unwrap(),
             ("open", vec!["-R".to_string(), "/Users/x/Sync/Tool.app".to_string()]),
         );
-        let (prog, args) = reveal_invocation("windows", Path::new(r"C:\Sync b\setup.exe"), false);
+        let (prog, args) = reveal_invocation("windows", Path::new(r"C:\Sync b\setup.exe"), false).unwrap();
         assert_eq!(prog, "explorer.exe");
         assert_eq!(args, vec![r#"/select,"C:\Sync b\setup.exe""#.to_string()]);
         // Linux: a file is never handed to xdg-open, only its folder.
-        let (prog, args) = reveal_invocation("linux", Path::new("/home/x/Sync/run.sh"), false);
+        let (prog, args) = reveal_invocation("linux", Path::new("/home/x/Sync/run.sh"), false).unwrap();
         assert_eq!((prog, args), ("xdg-open", vec!["/home/x/Sync".to_string()]));
     }
 
@@ -352,5 +359,11 @@ mod tests {
         let (program, args) = explorer_invocation(r"C:\Users\test\Documents");
         assert_eq!(program, "explorer.exe");
         assert_eq!(args, vec![r"C:\Users\test\Documents".to_string()]);
+    }
+
+    #[test]
+    fn a_quote_never_reaches_the_explorer_command_line() {
+        assert_eq!(reveal_invocation("windows", Path::new(r#"C:\Sync\a",x"#), false), None);
+        assert!(reveal_invocation("linux", Path::new(r#"/home/x/a"b"#), false).is_some());
     }
 }

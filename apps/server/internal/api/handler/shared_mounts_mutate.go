@@ -4,11 +4,30 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"path"
 
+	"github.com/google/uuid"
+
+	"privasync/server/internal/audit"
 	"privasync/server/internal/model"
 	"privasync/server/internal/repository"
 	syncpkg "privasync/server/internal/sync"
 )
+
+// requireFileShareRoot lets a change of the share root itself pass only for a
+// file share: a folder share root belongs to the giver. Writes the failure
+// response and returns false otherwise.
+func (h *ShareHandler) requireFileShareRoot(w http.ResponseWriter, r *http.Request, rootID uuid.UUID, basePath string) bool {
+	isFile, err := isFileShare(r.Context(), h.files, &model.Share{SyncRootID: &rootID, Path: basePath})
+	if err != nil {
+		writeInternalError(w, "mount mutation: file lookup failed", err)
+		return false
+	}
+	if !isFile {
+		writeError(w, http.StatusForbidden, ErrMountRootLocked, "share root cannot be modified")
+	}
+	return isFile
+}
 
 // POST /api/v1/shared-mounts/{shareID}/files?path=<rel>
 //
@@ -17,6 +36,14 @@ import (
 func (h *ShareHandler) UploadMountFile(w http.ResponseWriter, r *http.Request) {
 	mc, basePath, ok := h.resolveMountMutation(w, r)
 	if !ok {
+		return
+	}
+	cleanPath, ok := resolveMutationPath(w, r, basePath)
+	if !ok {
+		return
+	}
+	// Only a file share may be written at its root: that is the shared file.
+	if cleanPath == path.Clean("/"+basePath) && !h.requireFileShareRoot(w, r, mc.RootID, basePath) {
 		return
 	}
 	uploadResolved(w, r, h.mutationDeps(), mc, basePath)
@@ -38,8 +65,12 @@ func (h *ShareHandler) MoveMountFile(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// A folder share root belongs to the giver; recipients only change its contents.
-	if fromPath == basePath && !isFileShare(r.Context(), h.files, &model.Share{SyncRootID: &mc.RootID, Path: basePath}) {
+	if fromPath == basePath && !h.requireFileShareRoot(w, r, mc.RootID, basePath) {
+		return
+	}
+	// Nothing is moved onto the root either: it is taken, and the conflict copy
+	// for a taken destination is made next to it, outside the share.
+	if toPath == path.Clean("/"+basePath) {
 		writeError(w, http.StatusForbidden, ErrMountRootLocked, "share root cannot be modified")
 		return
 	}
@@ -65,6 +96,9 @@ func (h *ShareHandler) MoveMountFile(w http.ResponseWriter, r *http.Request) {
 	})
 	if errors.Is(err, repository.ErrNotFound) {
 		writeError(w, http.StatusNotFound, ErrSourceNotInDB, "source file not found in database")
+		return
+	}
+	if writeDomainError(w, err) {
 		return
 	}
 	if err != nil {
@@ -101,25 +135,63 @@ func (h *ShareHandler) DeleteMountFile(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if cleanPath == basePath && !isFileShare(r.Context(), h.files, &model.Share{SyncRootID: &mc.RootID, Path: basePath}) {
-		writeError(w, http.StatusForbidden, ErrMountRootLocked, "share root cannot be modified")
+	if cleanPath == basePath && !h.requireFileShareRoot(w, r, mc.RootID, basePath) {
+		return
+	}
+	existing, err := h.files.FindByPath(r.Context(), mc.RootID, cleanPath)
+	if errors.Is(err, repository.ErrNotFound) {
+		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+		return
+	}
+	if err != nil {
+		slog.Error("mount delete: lookup failed", "root_id", mc.RootID, "path", cleanPath, "error", err)
+		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
 	// mc.Actor is the recipient — last_modifier_user_id records the actual
 	// writer even though the file lives in the giver's root. See ADR-0013.
-	if _, err := h.coordinator.DeleteFile(r.Context(), syncpkg.DeleteCmd{
-		UserID:      mc.Owner,
-		ActorUserID: mc.Actor,
-		SyncRootID:  mc.RootID,
-		Path:        cleanPath,
-	}); err != nil {
+	audited := map[string]any{"sync_root_id": mc.RootID, "path": cleanPath, "share_path": basePath}
+	if existing.IsDir {
+		// A folder goes like one in an own root: file by file into the trash.
+		res, err := h.coordinator.DeleteSubtree(r.Context(), syncpkg.DeleteSubtreeCmd{
+			UserID: mc.Owner, ActorUserID: mc.Actor, SyncRootID: mc.RootID, Path: cleanPath,
+		})
+		if err != nil {
+			slog.Error("mount delete dir: coordinator failed", "root_id", mc.RootID, "path", cleanPath, "error", err)
+			writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+			return
+		}
+		audited["is_dir"], audited["descendants"], audited["size"] = true, res.Count, res.Bytes
+	} else {
+		ifMatch, ok := parseIfMatch(w, r)
+		if !ok {
+			return
+		}
+		res, err := h.coordinator.DeleteFile(r.Context(), syncpkg.DeleteCmd{
+			UserID: mc.Owner, ActorUserID: mc.Actor, SyncRootID: mc.RootID, Path: cleanPath,
+			IfMatch: ifMatch,
+		})
 		if errors.Is(err, repository.ErrNotFound) {
 			writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
 			return
 		}
-		slog.Error("mount delete: coordinator failed", "root_id", mc.RootID, "path", cleanPath, "error", err)
-		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
-		return
+		if writeDomainError(w, err) {
+			return
+		}
+		if err != nil {
+			slog.Error("mount delete: coordinator failed", "root_id", mc.RootID, "path", cleanPath, "error", err)
+			writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+			return
+		}
+		if res.Conflict == syncpkg.ConflictVersionMismatch {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":          "version conflict",
+				"server_version": res.File.ServerVersion,
+			})
+			return
+		}
+		audited["size"] = existing.Size
 	}
+	_ = h.audits.Log(r.Context(), audit.FromRequest(r, &mc.Actor, audit.EventFileDeleted, audited))
 	w.WriteHeader(http.StatusNoContent)
 }
