@@ -968,3 +968,33 @@ func TestAuth_BearerTokenAccepted(t *testing.T) {
 		t.Errorf("bearer listing missing root\nbody: %s", rec.Body.String())
 	}
 }
+
+// A token from before a password change is as dead here as on the API.
+func TestAuth_BearerTokenFollowsTheSession(t *testing.T) {
+	r := newRig(t)
+	u := r.makeUser(t)
+	r.makeRoot(t, u.ID, "Docs")
+	ctx := context.Background()
+
+	token, err := auth.IssueAccessToken(r.authCfg.JWTSecret, time.Hour, u.ID, model.RoleUser, 0)
+	if err != nil {
+		t.Fatalf("issue token: %v", err)
+	}
+	status := func() int {
+		req := httptest.NewRequest("PROPFIND", "/", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Depth", "1")
+		rec := httptest.NewRecorder()
+		r.handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if got := status(); got != http.StatusMultiStatus {
+		t.Fatalf("current token: %d", got)
+	}
+	if _, err := r.pool.Exec(ctx, `UPDATE users SET token_version = token_version + 1 WHERE id = $1`, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := status(); got != http.StatusUnauthorized {
+		t.Fatalf("outdated token: %d", got)
+	}
+}
