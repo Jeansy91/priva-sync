@@ -148,7 +148,7 @@ func serveConflictCopy(
 		writeDeliveryError(w, d.ConflictPath, err)
 		return
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	w.Header().Set("Content-Disposition", contentDispositionAttachment(path.Base(d.ConflictPath)))
 	_, _ = io.Copy(w, f)
 }

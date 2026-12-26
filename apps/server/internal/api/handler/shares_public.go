@@ -283,7 +283,7 @@ func (h *ShareHandler) PublicShareDownload(w http.ResponseWriter, r *http.Reques
 			writeDeliveryError(w, target, err)
 			return
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		w.Header().Set("Content-Disposition", contentDispositionAttachment(path.Base(target)))
 		w.Header().Set("X-Content-Hash", hex.EncodeToString(dbFile.ContentHash))
 		_, _ = io.Copy(w, f)

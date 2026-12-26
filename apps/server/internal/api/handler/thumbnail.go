@@ -75,7 +75,7 @@ func (h *FileHandler) serveThumbnail(w http.ResponseWriter, r *http.Request, use
 			writeDeliveryError(w, cleanPath, err)
 			return
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		w.Header().Set("Content-Type", "image/svg+xml")
 		w.Header().Set("Cache-Control", "private, max-age=86400")
 		_, _ = io.Copy(w, f)
@@ -170,7 +170,7 @@ func (h *FileHandler) serveThumbnail(w http.ResponseWriter, r *http.Request, use
 		writeDeliveryError(w, cleanPath, err)
 		return
 	}
-	defer source.Close()
+	defer func() { _ = source.Close() }()
 
 	// Source dekodieren — output-Format hängt vom dekodierten Bild ab
 	// (echte Alpha-Pixel -> PNG, sonst JPEG), nicht von der Datei-Endung.

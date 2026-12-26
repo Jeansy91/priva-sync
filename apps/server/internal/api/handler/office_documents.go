@@ -118,7 +118,7 @@ func (h *FileHandler) ServeOfficeDocument(w http.ResponseWriter, r *http.Request
 		writeDeliveryError(w, grant.Path, err)
 		return
 	}
-	defer doc.Close()
+	defer func() { _ = doc.Close() }()
 	_, _ = io.Copy(w, doc)
 }
 

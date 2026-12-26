@@ -233,7 +233,7 @@ func (d *davFS) fileInfo(rootID uuid.UUID, row *model.File) fileInfo {
 		if err != nil {
 			return "application/octet-stream"
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		head := make([]byte, 512)
 		n, _ := io.ReadFull(f, head)
 		return http.DetectContentType(head[:n])

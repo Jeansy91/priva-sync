@@ -42,7 +42,7 @@ func (z *zipStream) add(ctx context.Context, entryName string, row model.File) e
 	if err != nil {
 		return fmt.Errorf("opening %s: %w", row.Path, err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	z.start()
 	entry, err := z.zw.CreateHeader(&zip.FileHeader{
