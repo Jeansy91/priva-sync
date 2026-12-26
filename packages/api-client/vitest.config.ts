@@ -10,9 +10,8 @@ export default defineConfig({
       all: true,
       include: ['src/**/*.ts'],
       exclude: ['src/**/*.test.ts'],
-      // No test files exist yet -- threshold 0 documents the current state
-      //; follow-up: add first tests for this client.
-      thresholds: { lines: 0, statements: 0, functions: 0, branches: 0 },
+      // Just below the measured coverage (ADR-0028); raise only, never lower.
+      thresholds: { lines: 44, statements: 42, functions: 29, branches: 39 },
     },
   },
 })
