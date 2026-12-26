@@ -71,6 +71,7 @@ Zusätzlich zu den Tests prüft CI in den `test-*`-Jobs:
 ```bash
 make lint-server       # go vet ./...              (test-go)
 make typecheck         # TypeScript aller Pakete   (test-node)
+python3 -m unittest discover -s scripts   # Updater-Signaturprüfung (test-node)
 cd apps/desktop/src-tauri && \
   cargo clippy --locked --all-targets -- -D warnings -A dead_code -A unused_imports  # test-desktop-rust
 ```
@@ -97,7 +98,7 @@ misst den **testbaren Kern**: `cmd/*` und die reinen Decoder `thumbnail/render_3
 | Desktop-Rust (`apps/desktop/src-tauri`) | 60.9 % (Lines, 2026-08-05) | ≥ 60 % (erreicht) | 58 % |
 | `packages/ui` | 4.7 % (Lines) | — | 4 % |
 | `packages/i18n` | 63.2 % (Lines) | — | 60 % |
-| `packages/api-client` | 0 % (keine Tests) | — | 0 % |
+| `packages/api-client` | 45 % (Lines, 2026-12-26) | — | 0 % |
 
 Reports lokal: `make check-coverage-server`, `pnpm --filter <paket> exec vitest run --coverage`,
 `make test-desktop-rust-coverage`.
