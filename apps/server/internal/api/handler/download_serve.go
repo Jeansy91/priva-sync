@@ -3,10 +3,10 @@ package handler
 import (
 	"net/http"
 	"path"
-	"time"
 
 	"github.com/google/uuid"
 
+	"privasync/server/internal/model"
 	"privasync/server/internal/storage"
 )
 
@@ -16,6 +16,10 @@ import (
 // requested window, so a client fetching a few kilobytes of a multi-GB file no
 // longer pulls the entire file across the wire (ADR-0047).
 //
+// Bytes of another size than the row says are not the file the row describes:
+// its rename still waits in the outbox, and what sits at the path until then is
+// an earlier or a moved-away file. That answers 404 like a path not there yet.
+//
 // Callers set their own identity headers (X-Content-Hash, X-Server-Version)
 // beforehand; those describe the whole file and stay on a partial response.
 func serveFileContent(
@@ -24,7 +28,7 @@ func serveFileContent(
 	store *storage.Service,
 	ownerID uuid.UUID,
 	rootID, filePath string,
-	mtime time.Time,
+	row *model.File,
 ) {
 	f, err := store.Open(ownerID, rootID, filePath)
 	if err != nil {
@@ -33,5 +37,14 @@ func serveFileContent(
 	}
 	defer f.Close()
 
-	http.ServeContent(w, r, path.Base(filePath), mtime, f)
+	if info, err := f.Stat(); err != nil || info.Size() != row.Size {
+		// The headers describe a file that is not the one at hand.
+		w.Header().Del("X-Content-Hash")
+		w.Header().Del("X-Server-Version")
+		w.Header().Del("Content-Disposition")
+		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+		return
+	}
+
+	http.ServeContent(w, r, path.Base(filePath), row.MTime, f)
 }

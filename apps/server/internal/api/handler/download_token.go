@@ -180,7 +180,7 @@ func (h *FileHandler) ServeTokenDownload(w http.ResponseWriter, r *http.Request)
 			// restarts the transfer instead of splicing two versions.
 			extendDownloadToken(token, fileDownloadResumeWindow)
 			w.Header().Set("Content-Disposition", contentDispositionAttachment(path.Base(grant.Path)))
-			serveFileContent(w, r, h.storage, grant.UserID, grant.RootID.String(), grant.Path, dbFile.MTime)
+			serveFileContent(w, r, h.storage, grant.UserID, grant.RootID.String(), grant.Path, dbFile)
 			return
 		}
 	}

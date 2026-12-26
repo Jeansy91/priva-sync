@@ -188,5 +188,5 @@ func (h *ShareHandler) DownloadMountFile(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Content-Disposition", contentDispositionAttachment(path.Base(target)))
 	w.Header().Set("X-Content-Hash", hex.EncodeToString(dbFile.ContentHash))
 	w.Header().Set("X-Server-Version", strconv.FormatInt(dbFile.ServerVersion, 10))
-	serveFileContent(w, r, h.storage, share.UserID, share.SyncRootID.String(), target, dbFile.MTime)
+	serveFileContent(w, r, h.storage, share.UserID, share.SyncRootID.String(), target, dbFile)
 }

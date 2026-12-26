@@ -147,7 +147,7 @@ func (h *FileHandler) DownloadFile(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Hash", hex.EncodeToString(dbFile.ContentHash))
 	w.Header().Set("X-Server-Version", strconv.FormatInt(dbFile.ServerVersion, 10))
 
-	serveFileContent(w, r, h.storage, claims.UserID, root.ID.String(), cleanPath, dbFile.MTime)
+	serveFileContent(w, r, h.storage, claims.UserID, root.ID.String(), cleanPath, dbFile)
 }
 
 // DELETE /api/v1/sync-roots/{rootID}/files?path=/foo/bar.txt
