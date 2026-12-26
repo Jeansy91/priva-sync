@@ -6,6 +6,7 @@ import { apiClient } from '../../store/auth'
 import type { AppPasswordInfo } from '@privasync/api-client'
 import { Alert, SectionCard } from './SettingsPrimitives'
 import { usePasswordPrompt, reauthErrorMessage } from './PasswordPrompt'
+import { localeTag } from '../../lib/format'
 
 /**
  * App-password management. These are the WebDAV credentials: the account
@@ -18,7 +19,7 @@ import { usePasswordPrompt, reauthErrorMessage } from './PasswordPrompt'
  *   created → show the secret once; the server keeps only a hash
  */
 export function AppPasswordSection() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const { ask: askPassword, dialog: passwordDialog } = usePasswordPrompt()
   const [entries, setEntries] = useState<AppPasswordInfo[] | null>(null)
   const [status, setStatus] = useState<{ type: 'success' | 'error'; msg: string } | null>(null)
@@ -93,7 +94,7 @@ export function AppPasswordSection() {
                 <p className="font-medium">{ap.name}</p>
                 <p className="text-muted-foreground mt-0.5">
                   {ap.last_used_at
-                    ? t('settings.appPassword.lastUsed', { date: new Date(ap.last_used_at).toLocaleDateString() })
+                    ? t('settings.appPassword.lastUsed', { date: new Date(ap.last_used_at).toLocaleDateString(localeTag(i18n.language)) })
                     : t('settings.appPassword.neverUsed')}
                 </p>
               </div>

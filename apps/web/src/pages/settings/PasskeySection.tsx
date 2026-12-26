@@ -6,6 +6,7 @@ import { apiClient } from '../../store/auth'
 import type { PasskeyCredentialInfo } from '@privasync/api-client'
 import { Alert, SectionCard } from './SettingsPrimitives'
 import { usePasswordPrompt, reauthErrorMessage } from './PasswordPrompt'
+import { localeTag } from '../../lib/format'
 import { createPasskey, passkeysSupported, PasskeyCancelledError } from '../../lib/webauthn'
 
 /**
@@ -14,7 +15,7 @@ import { createPasskey, passkeysSupported, PasskeyCancelledError } from '../../l
  *   name → confirm the credential's display name, then persist it
  */
 export function PasskeySection() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const { ask: askPassword, dialog: passwordDialog } = usePasswordPrompt()
   const [passkeys, setPasskeys] = useState<PasskeyCredentialInfo[] | null>(null)
   const [status, setStatus] = useState<{ type: 'success' | 'error'; msg: string } | null>(null)
@@ -113,7 +114,7 @@ export function PasskeySection() {
                 <p className="font-medium">{p.name}</p>
                 <p className="text-muted-foreground mt-0.5">
                   {p.last_used_at
-                    ? t('settings.passkey.lastUsed', { date: new Date(p.last_used_at).toLocaleDateString() })
+                    ? t('settings.passkey.lastUsed', { date: new Date(p.last_used_at).toLocaleDateString(localeTag(i18n.language)) })
                     : t('settings.passkey.neverUsed')}
                 </p>
               </div>
