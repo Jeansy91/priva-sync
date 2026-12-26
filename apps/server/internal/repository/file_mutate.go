@@ -372,6 +372,17 @@ func (r *FileRepository) MoveDirectoryTx(ctx context.Context, tx pgx.Tx, syncRoo
 	if _, err := tx.Exec(ctx, `RESET app.suppress_seq_bump`); err != nil {
 		return nil, fmt.Errorf("resetting seq bump suppression: %w", err)
 	}
+	// Conflict copies inside the folder travel with it on disk.
+	if _, err := tx.Exec(ctx, `
+		UPDATE conflicts c
+		SET conflict_path = $3 || substring(c.conflict_path FROM length($2) + 1)
+		FROM files f
+		WHERE f.id = c.file_id AND f.sync_root_id = $1 AND NOT c.resolved
+		  AND c.conflict_path ~>=~ $4 AND c.conflict_path ~<~ $5`,
+		syncRootID, fromPath, toPath, lo, hi,
+	); err != nil {
+		return nil, fmt.Errorf("moving conflict copies: %w", err)
+	}
 	// Shares anchored in the moved subtree travel with it.
 	if err := RewriteSharePathsTx(ctx, tx, syncRootID, fromPath, toPath); err != nil {
 		return nil, err
@@ -626,6 +637,17 @@ func (r *FileRepository) MoveFileTx(ctx context.Context, tx pgx.Tx, syncRootID u
 			return nil, ErrConflict
 		}
 		return nil, fmt.Errorf("moving file: %w", err)
+	}
+	// The moved file may itself be an open conflict's copy (a restore conflict).
+	// A copy lying next to the file stays where it is.
+	if _, err := tx.Exec(ctx, `
+		UPDATE conflicts c SET conflict_path = $3
+		FROM files f
+		WHERE f.id = c.file_id AND f.sync_root_id = $1 AND NOT c.resolved
+		  AND c.conflict_path = $2`,
+		syncRootID, fromPath, toPath,
+	); err != nil {
+		return nil, fmt.Errorf("moving conflict copy: %w", err)
 	}
 	if err := RewriteSharePathsTx(ctx, tx, syncRootID, fromPath, toPath); err != nil {
 		return nil, err
