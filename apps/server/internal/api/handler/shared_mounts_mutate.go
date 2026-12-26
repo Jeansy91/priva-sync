@@ -54,6 +54,12 @@ func (h *ShareHandler) MoveMountFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, ErrMountRootLocked, "share root cannot be modified")
 		return
 	}
+	// Nothing is moved onto the root either: it is taken, and the conflict copy
+	// for a taken destination is made next to it, outside the share.
+	if toPath == path.Clean("/"+basePath) {
+		writeError(w, http.StatusForbidden, ErrMountRootLocked, "share root cannot be modified")
+		return
+	}
 	if op != "move" {
 		writeError(w, http.StatusBadRequest, ErrUnsupportedOp, "unsupported op (only 'move' is supported)")
 		return
