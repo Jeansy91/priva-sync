@@ -427,6 +427,7 @@
     "title": "Statistiken",
     "subtitle": "Live-Überblick über System, Benutzer und Speicher.",
     "loading": "Laden…",
+    "partial": "Einige Kennzahlen konnten nicht gelesen werden und werden als „—“ angezeigt. Details stehen im Server-Log.",
     "loadFailed": "Statistiken konnten nicht geladen werden.",
     "refresh": "Aktualisieren",
     "uptimeDH": "{{d}}d {{h}}h",

@@ -427,6 +427,7 @@
     "title": "Statistics",
     "subtitle": "Live overview of system, users, and storage.",
     "loading": "Loading…",
+    "partial": "Some figures could not be read and are shown as “—”. See the server log for details.",
     "loadFailed": "Failed to load statistics.",
     "refresh": "Refresh",
     "uptimeDH": "{{d}}d {{h}}h",

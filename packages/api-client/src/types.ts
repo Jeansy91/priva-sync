@@ -272,8 +272,15 @@ export interface AuditLogListResponse {
   count:  number
 }
 
+export type AdminStatName =
+  | 'locked' | 'sync_roots' | 'files' | 'conflicts' | 'shares' | 'storage' | 'disk'
+  | 'activity_24h' | 'outbox_pending' | 'db_size' | 'quota_health'
+
 export interface AdminStats {
   version: string
+  /** Statistics the server could not read; their numbers are placeholders.
+   *  Absent on servers before this field existed. */
+  unavailable?: AdminStatName[]
   users: {
     total:  number
     active: number

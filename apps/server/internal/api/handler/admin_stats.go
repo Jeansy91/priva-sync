@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -58,10 +59,18 @@ func (h *AdminStatsHandler) GetStats(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
 		return
 	}
-	failed, err := h.users.FailedAttemptsByUser(ctx, h.auth.LoginLockoutWindow)
-	if err != nil {
-		failed = map[string]int{}
+	// A statistic that cannot be read does not fail the whole board: its name
+	// goes into "unavailable", so that the zero sent in its place is not taken
+	// for a count. The field is additive; older clients ignore it.
+	unavailable := []string{}
+	check := func(name string, err error) {
+		if err != nil {
+			slog.Warn("admin stats: statistic unavailable", "statistic", name, "error", err)
+			unavailable = append(unavailable, name)
+		}
 	}
+	failed, err := h.users.FailedAttemptsByUser(ctx, h.auth.LoginLockoutWindow)
+	check("locked", err)
 
 	var total, active, admin, totp, locked int
 	for _, u := range users {
@@ -80,21 +89,30 @@ func (h *AdminStatsHandler) GetStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// A statistic that cannot be read shows as zero instead of failing the
-	// whole board.
-	syncRoots, _ := h.stats.CountSyncRoots(ctx)
-	filesLive, filesTrash, _ := h.stats.CountFiles(ctx)
-	conflicts, _ := h.stats.CountOpenConflicts(ctx)
-	usedSum, trashSum, quotaSum, _ := h.stats.SumStorageBytes(ctx)
-	diskFree, diskTotal, _ := h.DiskUsage(h.dataDir)
-	actLogins, actFailed, _ := h.stats.CountLogins24h(ctx)
-	outboxPending, _ := h.stats.CountPendingOutbox(ctx)
-	dbSize, _ := h.stats.DatabaseSizeBytes(ctx)
-	qWarn, qCrit, _ := h.stats.CountQuotaStates(ctx)
-	sharesTotal, sharesActive, sharesPwd, _ := h.stats.CountShares(ctx)
+	syncRoots, err := h.stats.CountSyncRoots(ctx)
+	check("sync_roots", err)
+	filesLive, filesTrash, err := h.stats.CountFiles(ctx)
+	check("files", err)
+	conflicts, err := h.stats.CountOpenConflicts(ctx)
+	check("conflicts", err)
+	usedSum, trashSum, quotaSum, err := h.stats.SumStorageBytes(ctx)
+	check("storage", err)
+	diskFree, diskTotal, err := h.DiskUsage(h.dataDir)
+	check("disk", err)
+	actLogins, actFailed, err := h.stats.CountLogins24h(ctx)
+	check("activity_24h", err)
+	outboxPending, err := h.stats.CountPendingOutbox(ctx)
+	check("outbox_pending", err)
+	dbSize, err := h.stats.DatabaseSizeBytes(ctx)
+	check("db_size", err)
+	qWarn, qCrit, err := h.stats.CountQuotaStates(ctx)
+	check("quota_health", err)
+	sharesTotal, sharesActive, sharesPwd, err := h.stats.CountShares(ctx)
+	check("shares", err)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version": version.Version,
+		"version":     version.Version,
+		"unavailable": unavailable,
 		"users": map[string]any{
 			"total":  total,
 			"active": active,
