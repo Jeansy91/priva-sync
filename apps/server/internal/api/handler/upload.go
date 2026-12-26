@@ -41,6 +41,9 @@ type uploadStore interface {
 // maxOpenUploadSessions caps unfinished sessions per user.
 const maxOpenUploadSessions = 32
 
+// contentHashBytes is the length of a BLAKE3 content hash.
+const contentHashBytes = 32
+
 // uploadQueue is the assembly worker pool seen from the request side: the
 // handler hands work over and stops caring. Everything the worker needs is on
 // the session row, which is also where it writes its verdict.
@@ -135,7 +138,11 @@ func (h *UploadHandler) InitUpload(w http.ResponseWriter, r *http.Request) {
 
 	var contentHash []byte
 	if req.ContentHash != "" {
-		contentHash, _ = hex.DecodeString(req.ContentHash)
+		contentHash, err = hex.DecodeString(req.ContentHash)
+		if err != nil || len(contentHash) != contentHashBytes {
+			writeError(w, http.StatusBadRequest, ErrUploadFields, "content_hash must be 64 hex characters")
+			return
+		}
 	}
 
 	var mtime *time.Time
