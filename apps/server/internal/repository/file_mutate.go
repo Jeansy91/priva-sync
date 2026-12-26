@@ -546,8 +546,21 @@ func (r *FileRepository) CopyDirectoryTx(ctx context.Context, tx pgx.Tx, syncRoo
 // uses it so storage only duplicates bytes that are booked in the database --
 // never stray files that merely sit on disk.
 func (r *FileRepository) SubtreeEntries(ctx context.Context, syncRootID uuid.UUID, dirPath string) ([]string, error) {
+	return subtreeEntries(ctx, r.db, syncRootID, dirPath)
+}
+
+// SubtreeEntriesTx is SubtreeEntries inside the caller's transaction.
+func (r *FileRepository) SubtreeEntriesTx(ctx context.Context, tx pgx.Tx, syncRootID uuid.UUID, dirPath string) ([]string, error) {
+	return subtreeEntries(ctx, tx, syncRootID, dirPath)
+}
+
+type rowsQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func subtreeEntries(ctx context.Context, q rowsQuerier, syncRootID uuid.UUID, dirPath string) ([]string, error) {
 	self, lo, hi := subtreeRange(dirPath)
-	rows, err := r.db.Query(ctx, `
+	rows, err := q.Query(ctx, `
 		SELECT substring(path FROM length($2) + 2), is_dir
 		FROM files
 		WHERE sync_root_id = $1
