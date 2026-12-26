@@ -81,7 +81,8 @@ type DeleteSyncRootResult struct {
 }
 
 // DeleteFile soft-deletes a single file through the outbox pipeline.
-// Directory cascade is the adapter's job — this method handles one row.
+// Directory cascade is the adapter's job — this method handles one file row and
+// refuses a folder with repository.ErrPathIsDirectory.
 func (c *Impl) DeleteFile(ctx context.Context, cmd DeleteCmd) (DeleteResult, error) {
 	root, err := c.syncRoots.GetSyncRoot(ctx, cmd.SyncRootID, cmd.UserID)
 	if err != nil {
@@ -94,6 +95,9 @@ func (c *Impl) DeleteFile(ctx context.Context, cmd DeleteCmd) (DeleteResult, err
 	}
 	if existing.IsDeleted {
 		return DeleteResult{}, repository.ErrNotFound
+	}
+	if existing.IsDir {
+		return DeleteResult{}, repository.ErrPathIsDirectory
 	}
 	// Only a client that stated which version it means gets the guarantee;
 	// one that sends no If-Match keeps the historical unconditional delete.

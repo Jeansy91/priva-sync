@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"path"
 
+	"privasync/server/internal/audit"
 	"privasync/server/internal/model"
 	"privasync/server/internal/repository"
 	syncpkg "privasync/server/internal/sync"
@@ -118,21 +119,60 @@ func (h *ShareHandler) DeleteMountFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, ErrMountRootLocked, "share root cannot be modified")
 		return
 	}
+	existing, err := h.files.FindByPath(r.Context(), mc.RootID, cleanPath)
+	if errors.Is(err, repository.ErrNotFound) {
+		writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
+		return
+	}
+	if err != nil {
+		slog.Error("mount delete: lookup failed", "root_id", mc.RootID, "path", cleanPath, "error", err)
+		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+		return
+	}
 	// mc.Actor is the recipient — last_modifier_user_id records the actual
 	// writer even though the file lives in the giver's root. See ADR-0013.
-	if _, err := h.coordinator.DeleteFile(r.Context(), syncpkg.DeleteCmd{
-		UserID:      mc.Owner,
-		ActorUserID: mc.Actor,
-		SyncRootID:  mc.RootID,
-		Path:        cleanPath,
-	}); err != nil {
+	audited := map[string]any{"sync_root_id": mc.RootID, "path": cleanPath, "share_path": basePath}
+	if existing.IsDir {
+		// A folder goes like one in an own root: file by file into the trash.
+		res, err := h.coordinator.DeleteSubtree(r.Context(), syncpkg.DeleteSubtreeCmd{
+			UserID: mc.Owner, ActorUserID: mc.Actor, SyncRootID: mc.RootID, Path: cleanPath,
+		})
+		if err != nil {
+			slog.Error("mount delete dir: coordinator failed", "root_id", mc.RootID, "path", cleanPath, "error", err)
+			writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+			return
+		}
+		audited["is_dir"], audited["descendants"], audited["size"] = true, res.Count, res.Bytes
+	} else {
+		ifMatch, ok := parseIfMatch(w, r)
+		if !ok {
+			return
+		}
+		res, err := h.coordinator.DeleteFile(r.Context(), syncpkg.DeleteCmd{
+			UserID: mc.Owner, ActorUserID: mc.Actor, SyncRootID: mc.RootID, Path: cleanPath,
+			IfMatch: ifMatch,
+		})
 		if errors.Is(err, repository.ErrNotFound) {
 			writeError(w, http.StatusNotFound, ErrFileNotFound, "file not found")
 			return
 		}
-		slog.Error("mount delete: coordinator failed", "root_id", mc.RootID, "path", cleanPath, "error", err)
-		writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
-		return
+		if writeDomainError(w, err) {
+			return
+		}
+		if err != nil {
+			slog.Error("mount delete: coordinator failed", "root_id", mc.RootID, "path", cleanPath, "error", err)
+			writeError(w, http.StatusInternalServerError, ErrInternal, "internal error")
+			return
+		}
+		if res.Conflict == syncpkg.ConflictVersionMismatch {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":          "version conflict",
+				"server_version": res.File.ServerVersion,
+			})
+			return
+		}
+		audited["size"] = existing.Size
 	}
+	_ = h.audits.Log(r.Context(), audit.FromRequest(r, &mc.Actor, audit.EventFileDeleted, audited))
 	w.WriteHeader(http.StatusNoContent)
 }
