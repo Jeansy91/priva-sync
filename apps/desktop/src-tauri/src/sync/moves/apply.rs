@@ -391,16 +391,21 @@ pub(in crate::sync) fn holds_another_rows_file(
 }
 
 /// Whether nothing is at `path` because the file of the row at `rel` has moved
-/// on inside the folder, reported or not.
+/// on inside the folder, reported or not. A folder the server has and no row
+/// here yet: whether that is so for any file below it.
 pub(in crate::sync) fn moved_on(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, path: &Path, rel: &str) -> Result<bool> {
     if !fs.can_locate() || path.try_exists()? {
         return Ok(false);
     }
     let base = Path::new(&root.local_path);
-    Ok(db.get_file(&root.id, rel)?.and_then(|r| r.file_identity).is_some_and(|own| {
-        matches!(find(fs, base, &own), Location::At(found)
+    let elsewhere = |row: &LocalFile| row.file_identity.as_deref().is_some_and(|own| {
+        matches!(find(fs, base, own), Location::At(found)
             if relative_path(base, &found).is_ok() && !in_recycle_bin(&found))
-    }))
+    });
+    Ok(match db.get_file(&root.id, rel)? {
+        Some(row) => elsewhere(&row),
+        None => db.list_rows_under(&root.id, rel)?.iter().any(|r| !r.is_dir && elsewhere(r)),
+    })
 }
 
 /// Whether applying a rename from the server, of the row at `old` (at `old_abs`)

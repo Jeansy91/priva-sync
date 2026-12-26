@@ -4133,3 +4133,68 @@ fn slow_server() -> (String, Arc<std::sync::Mutex<Seen>>) {
     });
     (url, seen)
 }
+
+// ── folders the pull has not brought yet (their rows) ────────────────────────
+
+/// The files of a new folder are uploaded, the pull is behind, and the user
+/// renames the folder: the feed's entry for it must not make it here again.
+#[tokio::test]
+async fn the_pull_does_not_make_a_folder_again_whose_files_have_just_left_it() {
+    let w = World::new().await;
+    w.hydrated("/quelle/a.txt");
+    w.mv("/quelle", "/ziel");
+
+    let made = crate::sync::reconcile::before_write(&w.db, &*w.fs, &w.root, &w.abs("/quelle"), "/quelle");
+
+    assert!(made.is_err(), "the folder would be made again");
+    // Another device's new folder, also one named like a folder with files here.
+    w.hydrated("/bleibt/b.txt");
+    for rel in ["/neu", "/bleibt"] {
+        crate::sync::reconcile::before_write(&w.db, &*w.fs, &w.root, &w.abs(rel), rel).unwrap();
+    }
+}
+
+/// The same, noticed before the feed's entry came: the server's folder is left
+/// empty by the file's move and has no row here that would delete it.
+#[tokio::test]
+async fn a_folder_without_a_row_left_empty_by_a_move_is_removed_from_the_server() {
+    let mut w = World::new().await;
+    w.folder("/ziel", true);
+    w.hydrated("/quelle/a.txt");
+    w.mv("/quelle/a.txt", "/ziel/a.txt");
+    std::fs::remove_dir(w.abs("/quelle")).unwrap();
+    w.gone("/quelle/a.txt");
+    w.came("/ziel/a.txt");
+    let moved = w.move_mock("/quelle/a.txt", "/ziel/a.txt", 200).await;
+    let _list = w.server.mock("GET", FILES)
+        .match_query(Matcher::Any)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"entries": [], "next_cursor": ""}"#)
+        .create_async().await;
+    let folder = w.delete_mock("/quelle").await;
+
+    w.cycle().await;
+    w.cycle().await;
+
+    moved.assert_async().await;
+    folder.assert_async().await;
+}
+
+/// A folder that is still here keeps its place on the server, however empty.
+#[tokio::test]
+async fn a_folder_that_still_stands_is_not_removed_when_a_file_leaves_it() {
+    let mut w = World::new().await;
+    w.folder("/ziel", true);
+    w.hydrated("/quelle/a.txt");
+    w.mv("/quelle/a.txt", "/ziel/a.txt");
+    w.gone("/quelle/a.txt");
+    w.came("/ziel/a.txt");
+    let moved = w.move_mock("/quelle/a.txt", "/ziel/a.txt", 200).await;
+    let delete = w.no_delete().await;
+
+    w.cycle().await;
+    w.cycle().await;
+
+    moved.assert_async().await;
+    delete.assert_async().await;
+}

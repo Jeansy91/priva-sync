@@ -473,6 +473,28 @@ async fn merge_on_server(db: &Arc<LocalDb>, api: &AuthedApi, root: &SyncRootEntr
     Ok(())
 }
 
+/// Something was moved out of a folder that is gone here and never had a row,
+/// the pull being behind: nothing else would remove it on the server, and the
+/// pull would make it here again, empty. Journal its removal, which spares a
+/// folder with files.
+fn remove_left_folder(db: &LocalDb, root: &SyncRootEntry, from: &str) -> Result<()> {
+    let _gate = db.gate();
+    // The outermost one that is gone takes those inside it along.
+    for (end, _) in from.match_indices('/').skip(1) {
+        let dir = &from[..end];
+        // Behind a link, or not answering: it counts as standing (ADR-0105).
+        if row_abs(db, root, dir).map_or(true, |p| p.try_exists().unwrap_or(true)) {
+            continue;
+        }
+        let journaled = db.list_moves(&root.id)?.iter().any(|o| o.is_delete && o.is_dir && o.from_path == dir);
+        if db.get_file(&root.id, dir)?.is_none() && !journaled {
+            db.record_folder_removal(&root.id, dir)?;
+        }
+        break;
+    }
+    Ok(())
+}
+
 /// One journal entry. `Err` keeps it for the next cycle.
 async fn execute_one(
     db: &Arc<LocalDb>, api: &AuthedApi, fs: &Arc<dyn LocalFs>, root: &SyncRootEntry, op: &MoveOp,
@@ -527,7 +549,8 @@ async fn execute_one(
     match outcome {
         MoveOutcome::Moved => {
             info!("server move: {} → {}", op.from_path, op.to_path);
-            moved_on_server(db, &root.id, op)
+            moved_on_server(db, &root.id, op)?;
+            remove_left_folder(db, root, &op.from_path)
         }
         // Given up only while the server answers other requests: an outage
         // must not cost a move.
