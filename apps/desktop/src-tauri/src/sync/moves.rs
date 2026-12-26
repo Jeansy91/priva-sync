@@ -1671,8 +1671,9 @@ async fn list_folder(
     }
 }
 
-/// How many folder deletes, and requests of theirs, are on the way at once.
-pub(super) const FOLDER_DELETES: usize = 8;
+/// How many folder deletes, and requests of theirs, are on the way at once. Few:
+/// the server takes the deletes of one sync folder one after the other.
+pub(super) const FOLDER_DELETES: usize = 3;
 
 /// Run `delete` for each of `folders`, those outside of each other side by
 /// side. A folder waits for the one it is in, whose delete answers it.
