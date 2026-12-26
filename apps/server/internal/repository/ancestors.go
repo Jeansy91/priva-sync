@@ -98,6 +98,9 @@ func ensureAncestors(ctx context.Context, q querier, syncRootID uuid.UUID, path 
 	if err := storage.ValidateUserPath(path); err != nil {
 		return err
 	}
+	if err := checkSupersededName(ctx, q, syncRootID, path); err != nil {
+		return err
+	}
 	dirs := dirAncestors(path)
 	if len(dirs) == 0 {
 		return nil
@@ -122,4 +125,25 @@ func ensureAncestors(ctx context.Context, q querier, syncRootID uuid.UUID, path 
 		ON CONFLICT (sync_root_id, path) WHERE is_deleted = FALSE DO NOTHING
 	`, syncRootID, dirs)
 	return err
+}
+
+// checkSupersededName reserves the top-level name ".superseded", which trash
+// paths below it would share with the storage layer's own area. A root that
+// already holds such an entry keeps using it.
+func checkSupersededName(ctx context.Context, q rowScanner, syncRootID uuid.UUID, path string) error {
+	name, ok := storage.SupersededTop(path)
+	if !ok {
+		return nil
+	}
+	var known bool
+	if err := q.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM files WHERE sync_root_id = $1 AND path = $2)`,
+		syncRootID, "/"+name,
+	).Scan(&known); err != nil {
+		return fmt.Errorf("checking the reserved name: %w", err)
+	}
+	if !known {
+		return storage.ErrReservedPath
+	}
+	return nil
 }

@@ -177,6 +177,10 @@ func trashTimestamp(t time.Time) string {
 // physical move into the outbox.
 func BuildTrashPath(filePath string, t time.Time) string {
 	rel := strings.TrimPrefix(filepath.ToSlash(filePath), "/")
+	// Keeps a user folder of that name out of the area for superseded files.
+	if _, reserved := SupersededTop(rel); reserved {
+		rel = "_" + rel
+	}
 	idx := strings.LastIndex(rel, "/")
 	base := rel
 	dir := ""

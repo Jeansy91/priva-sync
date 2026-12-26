@@ -84,6 +84,12 @@ func (p *Purger) PurgeOnce(ctx context.Context) (int, error) {
 	if err != nil {
 		return purged, fmt.Errorf("list trashed: %w", err)
 	}
+	// Superseded files have no row; the same retention applies to them.
+	if n, err := p.stor.PurgeSuperseded(cutoff); err != nil {
+		slog.Warn("trash purge: superseded files", "error", err)
+	} else if n > 0 {
+		slog.Info("trash purge: superseded files removed", "removed", n)
+	}
 	if purged > 0 {
 		slog.Info("trash purge complete", "purged", purged)
 	}

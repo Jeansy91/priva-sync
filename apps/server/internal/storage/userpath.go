@@ -78,6 +78,16 @@ func IsStagingPath(p string) bool {
 	return isStagingName(path.Base(p))
 }
 
+// supersededName is the top-level name no new entry may take: trash paths of
+// what lies below it would land in the storage layer's own area (supersededDir).
+const supersededName = ".superseded"
+
+// SupersededTop returns the first segment of p when it is that reserved name.
+func SupersededTop(p string) (string, bool) {
+	first, _, _ := strings.Cut(strings.TrimLeft(p, "/"), "/")
+	return first, strings.EqualFold(first, supersededName)
+}
+
 func isTrashPath(p string) bool {
 	return strings.HasPrefix(strings.TrimLeft(p, "/"), TrashDirName+"/")
 }
