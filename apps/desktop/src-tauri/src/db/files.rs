@@ -1055,6 +1055,20 @@ impl LocalDb {
         Ok(!was_in_use)
     }
 
+    /// Make every failed upload or delete that waits for its next attempt due
+    /// now: the server is reachable again, and what failed while it was not
+    /// need not sit out its backoff. The attempt count stays, so a file that
+    /// fails on its own still works its way through the schedule; one parked
+    /// for good is left alone. Returns how many rows were waiting.
+    pub fn expire_retry_waits(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "UPDATE local_files SET next_retry_at = unixepoch()
+              WHERE sync_status = 'pending_failed' AND next_retry_at > unixepoch()",
+            [],
+        )?)
+    }
+
     /// Reset a previously-failed local file back to 'pending' so the next sync
     /// cycle picks it up. Resets retry counter as well — used by manual retry.
     pub fn reset_failed(&self, sync_root_id: &str, path: &str) -> Result<()> {
@@ -2272,5 +2286,30 @@ mod tests {
         }
         db.set_status("r1", "/d/a", SyncStatus::PendingDelete).unwrap();
         assert_eq!(db.count_pending_deletes("r1").unwrap(), 5);
+    }
+
+    #[test]
+    fn expire_retry_waits_makes_only_the_waiting_failures_due() {
+        let db = test_db();
+        let later = chrono::Utc::now().timestamp() + 600;
+        for path in ["/waiting", "/parked", "/blocked", "/open"] {
+            db.upsert_file("r1", path, 1, 1, b"h", SyncStatus::Pending, None).unwrap();
+        }
+        db.set_failed("r1", "/waiting", "504", later).unwrap();
+        db.set_failed("r1", "/parked", "504", later).unwrap();
+        db.conn.lock().unwrap()
+            .execute("UPDATE local_files SET next_retry_at = NULL WHERE path = '/parked'", [])
+            .unwrap();
+        db.set_blocked_remote_quota("r1", "/blocked", later).unwrap();
+
+        assert_eq!(db.expire_retry_waits().unwrap(), 1);
+
+        let row = |path| db.get_file("r1", path).unwrap().unwrap();
+        assert!(row("/waiting").next_retry_at.unwrap() <= chrono::Utc::now().timestamp());
+        assert_eq!(row("/waiting").attempt_count, 1);
+        assert_eq!(row("/parked").next_retry_at, None);
+        assert_eq!(row("/blocked").next_retry_at, Some(later));
+        let due: Vec<String> = db.list_pending_batch("r1", 10).unwrap().into_iter().map(|r| r.path).collect();
+        assert_eq!(due, ["/open", "/waiting"]);
     }
 }
