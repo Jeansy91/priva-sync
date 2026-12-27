@@ -211,6 +211,64 @@ describe('App', () => {
     expect(useAppStore.getState().status).toEqual({ status: 'syncing', pending_count: 2, conflict_count: 0 })
   })
 
+  function emitStatus(status: string) {
+    act(() => (statusListener as (s: unknown) => void)({ status, pending_count: 0, conflict_count: 0 }))
+  }
+
+  it('switches to the dashboard when the backend restored the session later', async () => {
+    renderWithI18n(<App />)
+    await screen.findByText('setup-page')
+
+    getConfig.mockResolvedValue(loggedInConfig)
+    emitStatus('idle')
+
+    await screen.findByText('dashboard-page')
+  })
+
+  it('recovers on a status event after the initial config fetch failed', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    getConfig.mockRejectedValueOnce(new Error('not ready'))
+    renderWithI18n(<App />)
+    await screen.findByText('setup-page')
+
+    getConfig.mockResolvedValue(loggedInConfig)
+    emitStatus('idle')
+
+    await screen.findByText('dashboard-page')
+    consoleError.mockRestore()
+  })
+
+  it('returns to SetupPage on an unauthenticated status', async () => {
+    await renderLoggedIn()
+
+    getConfig.mockResolvedValue(loggedOutConfig)
+    emitStatus('unauthenticated')
+
+    await screen.findByText('setup-page')
+  })
+
+  it('does not re-fetch the config while status and config agree', async () => {
+    await renderLoggedIn()
+    getConfig.mockClear()
+
+    emitStatus('idle')
+    emitStatus('offline')
+
+    expect(getConfig).not.toHaveBeenCalled()
+  })
+
+  it('keeps only one config re-fetch in flight', async () => {
+    renderWithI18n(<App />)
+    await screen.findByText('setup-page')
+    getConfig.mockClear()
+    getConfig.mockReturnValue(new Promise(() => {}))
+
+    emitStatus('idle')
+    emitStatus('idle')
+
+    expect(getConfig).toHaveBeenCalledTimes(1)
+  })
+
   it('refetches sync status on a sync_conflict event', async () => {
     const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     await renderLoggedIn()

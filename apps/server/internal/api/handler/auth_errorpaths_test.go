@@ -405,6 +405,28 @@ func TestAuthRefresh_LookupErrorIs500(t *testing.T) {
 	assert500(t, w)
 }
 
+func TestAuthRefresh_UserLookupError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"store failure", errBoom, http.StatusInternalServerError},
+		{"unknown user", repository.ErrNotFound, http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := fakeAuthHandler(fakeAuthUsers{errOn: map[string]error{"FindByID": tc.err}}, fakeAuthPasskeys{}, fakeAuthStorage{})
+			r := authErrReq(http.MethodPost, "/auth/refresh", "")
+			r.AddCookie(&http.Cookie{Name: "refresh_token", Value: "tok"})
+			w := httptest.NewRecorder()
+			h.Refresh(w, r)
+			if w.Code != tc.want {
+				t.Fatalf("status = %d, want %d: %s", w.Code, tc.want, w.Body.String())
+			}
+		})
+	}
+}
+
 func TestAuthRefresh_IssueTokenCreateErrorIs500(t *testing.T) {
 	users := fakeAuthUsers{errOn: map[string]error{"CreateRefreshToken": errBoom}, user: model.User{IsActive: true}}
 	h := fakeAuthHandler(users, fakeAuthPasskeys{}, fakeAuthStorage{})
