@@ -3,6 +3,7 @@ use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::sync::RwLock as AsyncLock;
 
 use crate::db::LocalDb;
@@ -656,36 +657,97 @@ where
             }
 
             // Only a token this very server issued is ever sent to it.
-            let stored_rt = db.refresh_token_for(&c.base_url);
-            let ident = crate::client_id::current(db);
-            let refresh_result = c.refresh_token(stored_rt.as_deref(), Some(&ident)).await;
-            let new_rt = match refresh_result {
-                Ok(new_rt) => new_rt,
+            // A read error returns here and keeps the session: refreshing
+            // without the token would be answered with a 401.
+            let stored_rt = db.refresh_token_for(&c.base_url)?;
+            match refresh_and_persist(&mut c, db, stored_rt.as_deref()).await {
+                Ok(()) => {}
                 // Only a rejected refresh token means the session is really
                 // gone. Any other failure — transport error, 5xx, proxy
                 // hiccup — leaves the stored credentials valid, so keep them
                 // and let the caller's retry/backoff have another go. Clearing
                 // them here would log the user out on every network blip.
                 Err(e) if !e.is::<Unauthorized>() => return Err(e),
-                Err(_) => {
+                Err(e) => {
+                    tracing::warn!("server rejected the stored refresh token, ending the session: {e:#}");
                     c.clear_token();
                     drop(c);
                     let _ = db.config_set("access_token", "");
                     on_session_expired();
                     return Err(anyhow::Error::new(SessionExpired));
                 }
-            };
-            let base_url = c.base_url.clone();
-            let new_token = c.access_token.clone().unwrap_or_default();
-            let _ = db.config_set("access_token", &new_token);
-            if let Some(rt) = new_rt {
-                let _ = db.store_refresh_token(&rt, &base_url);
             }
             drop(c);
 
             op().await
         }
         other => other,
+    }
+}
+
+/// Refresh the session and persist the access token plus the rotated refresh
+/// token. Takes the client mutably so callers keep the write lock until both
+/// are stored.
+async fn refresh_and_persist(
+    c:         &mut ApiClient,
+    db:        &LocalDb,
+    stored_rt: Option<&str>,
+) -> Result<()> {
+    let ident = crate::client_id::current(db);
+    let new_rt = c.refresh_token(stored_rt, Some(&ident)).await?;
+    let new_token = c.access_token.clone().unwrap_or_default();
+    let _ = db.config_set("access_token", &new_token);
+    if let Some(rt) = new_rt {
+        let _ = db.store_refresh_token(&rt, &c.base_url);
+    }
+    Ok(())
+}
+
+/// Refresh the stored session at startup. A transient failure is retried with a
+/// doubling delay while the client has no access token; with one,
+/// [`with_auth_retry`] takes over on the first 401. Ends without retrying when
+/// the server rejects the refresh token, and ends once the user has signed in
+/// or out in the meantime.
+pub async fn restore_session(
+    client:        &AsyncLock<ApiClient>,
+    db:            &LocalDb,
+    initial_delay: Duration,
+    max_delay:     Duration,
+) {
+    let mut delay = initial_delay;
+    let mut retrying = false;
+    loop {
+        {
+            let mut c = client.write().await;
+            if retrying && c.is_authenticated() {
+                return;
+            }
+            // Read under the lock: a token rotated meanwhile must not be replayed.
+            let attempt = match db.refresh_token_for(&c.base_url) {
+                Ok(None)      => return,
+                Ok(stored_rt) => refresh_and_persist(&mut c, db, stored_rt.as_deref()).await,
+                Err(e)        => Err(e),
+            };
+            match attempt {
+                Ok(()) => {
+                    tracing::info!("session restored");
+                    return;
+                }
+                Err(e) if e.is::<Unauthorized>() => {
+                    tracing::warn!("server rejected the stored refresh token: {e:#}");
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!("restoring the session failed: {e:#}");
+                    if c.is_authenticated() {
+                        return;
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(max_delay);
+        retrying = true;
     }
 }
 
@@ -771,6 +833,158 @@ mod tests {
     fn test_db() -> LocalDb {
         let tmp = tempfile::tempdir().unwrap();
         LocalDb::open(tmp.path().join("db.sqlite")).unwrap()
+    }
+
+    fn signed_out_client(server_url: &str, db: &LocalDb) -> AsyncLock<ApiClient> {
+        db.store_refresh_token("stored-refresh", server_url).unwrap();
+        AsyncLock::new(ApiClient::new(server_url.to_string(), Arc::new(TransferStats::default())))
+    }
+
+    async fn restore(client: &AsyncLock<ApiClient>, db: &LocalDb) {
+        let delay = std::time::Duration::from_millis(1);
+        restore_session(client, db, delay, delay).await;
+    }
+
+    async fn refresh_mock(server: &mut mockito::Server, status: usize, hits: usize) -> mockito::Mock {
+        server
+            .mock("POST", "/api/v1/auth/refresh")
+            .match_header("cookie", "refresh_token=stored-refresh")
+            .with_status(status)
+            .with_header("content-type", "application/json")
+            .with_header("set-cookie", "refresh_token=rotated-refresh; HttpOnly; Path=/")
+            .with_body(r#"{"access_token":"fresh-token"}"#)
+            .expect(hits)
+            .create_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn restore_session_persists_both_tokens() {
+        let mut server = mockito::Server::new_async().await;
+        let ok = refresh_mock(&mut server, 200, 1).await;
+        let db = test_db();
+        let client = signed_out_client(&server.url(), &db);
+
+        restore(&client, &db).await;
+
+        assert_eq!(client.read().await.access_token.as_deref(), Some("fresh-token"));
+        assert_eq!(db.config_get("access_token").unwrap().as_deref(), Some("fresh-token"));
+        assert_eq!(db.refresh_token_for(&server.url()).unwrap().as_deref(), Some("rotated-refresh"));
+        ok.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn restore_session_retries_a_transient_failure() {
+        let mut server = mockito::Server::new_async().await;
+        let failed = refresh_mock(&mut server, 502, 1).await;
+        let ok = refresh_mock(&mut server, 200, 1).await;
+        let db = test_db();
+        let client = signed_out_client(&server.url(), &db);
+
+        restore(&client, &db).await;
+
+        assert_eq!(client.read().await.access_token.as_deref(), Some("fresh-token"));
+        failed.assert_async().await;
+        ok.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn restore_session_stops_on_a_rejected_token() {
+        let mut server = mockito::Server::new_async().await;
+        let rejected = refresh_mock(&mut server, 401, 1).await;
+        let db = test_db();
+        let client = signed_out_client(&server.url(), &db);
+
+        restore(&client, &db).await;
+
+        assert_eq!(client.read().await.access_token, None);
+        assert_eq!(db.refresh_token_for(&server.url()).unwrap().as_deref(), Some("stored-refresh"));
+        rejected.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn restore_session_does_not_retry_with_an_access_token() {
+        let mut server = mockito::Server::new_async().await;
+        let failed = refresh_mock(&mut server, 502, 1).await;
+        let db = test_db();
+        let client = signed_out_client(&server.url(), &db);
+        client.write().await.set_token("old-token");
+
+        restore(&client, &db).await;
+
+        assert_eq!(client.read().await.access_token.as_deref(), Some("old-token"));
+        failed.assert_async().await;
+    }
+
+    /// Credential store whose next `failing_gets` reads fail.
+    #[derive(Default)]
+    struct FlakyStore {
+        failing_gets: std::sync::atomic::AtomicUsize,
+        map:          std::sync::Mutex<std::collections::HashMap<String, String>>,
+        deletes:      std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::secret_store::SecretStore for FlakyStore {
+        fn get(&self, key: &str) -> Result<Option<String>> {
+            let left = self.failing_gets.load(Ordering::SeqCst);
+            self.failing_gets.store(left.saturating_sub(1), Ordering::SeqCst);
+            anyhow::ensure!(left == 0, "credential store did not answer");
+            Ok(self.map.lock().unwrap().get(key).cloned())
+        }
+        fn set(&self, key: &str, value: &str) -> Result<()> {
+            self.map.lock().unwrap().insert(key.into(), value.into());
+            Ok(())
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.deletes.fetch_add(1, Ordering::SeqCst);
+            self.map.lock().unwrap().remove(key);
+            Ok(())
+        }
+    }
+
+    fn db_with_flaky_store(server_url: &str, failing_gets: usize) -> (LocalDb, Arc<FlakyStore>) {
+        let db = test_db();
+        let store = Arc::new(FlakyStore::default());
+        assert!(db.secrets.set(store.clone()).is_ok());
+        db.store_refresh_token("stored-refresh", server_url).unwrap();
+        store.failing_gets.store(failing_gets, Ordering::SeqCst);
+        (db, store)
+    }
+
+    // An unreadable refresh token is not a missing one: asking the server
+    // without it would get a 401 and end a valid session.
+    #[tokio::test]
+    async fn with_auth_retry_keeps_session_when_the_refresh_token_cannot_be_read() {
+        let mut server = mockito::Server::new_async().await;
+        let no_request = refresh_mock(&mut server, 401, 0).await;
+        let client = AsyncLock::new(test_client(server.url()));
+        let (db, store) = db_with_flaky_store(&server.url(), 1);
+        let expired = std::cell::Cell::new(false);
+
+        let result = with_auth_retry(&client, &db, || expired.set(true), || async {
+            Err::<i32, _>(anyhow::Error::new(Unauthorized("op: HTTP 401".to_string())))
+        }).await;
+
+        let err = result.unwrap_err();
+        assert!(!err.is::<SessionExpired>() && !err.is::<Unauthorized>(), "unexpected error: {err}");
+        assert!(!expired.get());
+        assert_eq!(client.read().await.access_token.as_deref(), Some("old-token"));
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 0, "no token may be cleared");
+        assert_eq!(db.refresh_token_for(&server.url()).unwrap().as_deref(), Some("stored-refresh"));
+        no_request.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn restore_session_retries_when_the_refresh_token_cannot_be_read() {
+        let mut server = mockito::Server::new_async().await;
+        let ok = refresh_mock(&mut server, 200, 1).await;
+        let client = AsyncLock::new(ApiClient::new(server.url(), Arc::new(TransferStats::default())));
+        let (db, _store) = db_with_flaky_store(&server.url(), 1);
+
+        restore(&client, &db).await;
+
+        assert_eq!(client.read().await.access_token.as_deref(), Some("fresh-token"));
+        ok.assert_async().await;
     }
 
     // A successful op must never touch the refresh endpoint — with_auth_retry

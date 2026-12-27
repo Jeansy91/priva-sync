@@ -140,10 +140,6 @@ fn main() {
             let token = db.config_get("access_token")
                 .ok().flatten().unwrap_or_default();
 
-            // Only a token issued by this very server is ever sent to it.
-            let refresh_token = db.refresh_token_for(&server_url).unwrap_or_default();
-            let refresh_issuer = server_url.clone();
-
             let stats = Arc::new(TransferStats::default());
 
             let mut client = ApiClient::new(
@@ -158,6 +154,11 @@ fn main() {
             if is_logged_in {
                 client.set_token(token);
             }
+            // The tray menu reads this; don't show the previous run's value.
+            let _ = db.config_set(
+                "tray_last_status",
+                if is_logged_in { "idle" } else { "unauthenticated" },
+            );
 
             let api = Arc::new(RwLock::new(client));
 
@@ -196,20 +197,16 @@ fn main() {
             }
 
             // On startup: silently refresh the token in the background.
-            if !refresh_token.is_empty() {
-                let api_startup   = api.clone();
-                let db_startup    = db.clone();
-                let rt_startup    = refresh_token.clone();
-                let ident_startup = crate::client_id::current(&db);
+            {
+                let api_startup = api.clone();
+                let db_startup  = db.clone();
                 tauri::async_runtime::spawn(async move {
-                    let mut client = api_startup.write().await;
-                    if let Ok(new_rt) = client.refresh_token(Some(&rt_startup), Some(&ident_startup)).await {
-                        let new_token = client.access_token.clone().unwrap_or_default();
-                        let _ = db_startup.config_set("access_token", &new_token);
-                        if let Some(rt) = new_rt {
-                            let _ = db_startup.store_refresh_token(&rt, &refresh_issuer);
-                        }
-                    }
+                    api::restore_session(
+                        &api_startup,
+                        &db_startup,
+                        std::time::Duration::from_secs(5),
+                        std::time::Duration::from_secs(60),
+                    ).await;
                 });
             }
 
