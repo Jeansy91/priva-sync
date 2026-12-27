@@ -249,11 +249,25 @@ fn is_not_there(e: &io::Error) -> bool {
 /// "nothing there" is `false`; every other failure is an error, so that it can
 /// never be mistaken for a deletion.
 fn entry_exists(path: &Path) -> io::Result<bool> {
+    #[cfg(test)]
+    count_access();
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if is_not_there(&e) => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Looks at the file system by path resolution, for the tests that bound
+    /// what a pass over every row costs.
+    pub(super) static ACCESSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_access() {
+    ACCESSES.with(|n| n.set(n.get() + 1));
 }
 
 /// A path below the sync root that is, or lies behind, a link (ADR-0105).
@@ -277,6 +291,8 @@ pub(super) fn link_below(base: &Path, path: &Path) -> io::Result<Option<PathBuf>
     let mut at = base.to_path_buf();
     for part in below.components() {
         at.push(part);
+        #[cfg(test)]
+        count_access();
         match std::fs::symlink_metadata(&at) {
             Ok(meta) if meta.file_type().is_symlink() => return Ok(Some(at)),
             Ok(_) => {}
@@ -485,6 +501,15 @@ fn ensure_stays_inside(root: &Path, candidate: &Path) -> io::Result<()> {
 pub(crate) fn resolve_row_path(
     db: &LocalDb, root_id: &str, base: &Path, rel: &str,
 ) -> io::Result<PathBuf> {
+    refuse_links(base, spell_row_path(db, root_id, base, rel)?)
+}
+
+/// [`resolve_row_path`] without the check for links, which costs a stat per
+/// level: only for looking at an entry, never for anything that reads its
+/// content or changes it (ADR-0105).
+pub(super) fn spell_row_path(
+    db: &LocalDb, root_id: &str, base: &Path, rel: &str,
+) -> io::Result<PathBuf> {
     let tracked = !rel.is_ascii()
         && db.get_file(root_id, rel).map_err(io::Error::other)?.is_some();
     let path = resolve(base, rel, tracked)?;
@@ -493,10 +518,10 @@ pub(crate) fn resolve_row_path(
         if raw.trim_start_matches('/') != rel.trim_start_matches('/')
             && db.get_file(root_id, &raw).map_err(io::Error::other)?.is_some()
         {
-            return refuse_links(base, plain_join(base, rel));
+            return Ok(plain_join(base, rel));
         }
     }
-    refuse_links(base, path)
+    Ok(path)
 }
 
 /// The DB key of an on-disk path: the NFC form, unless a row already carries
