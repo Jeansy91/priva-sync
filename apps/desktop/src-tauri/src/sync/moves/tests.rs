@@ -4334,3 +4334,78 @@ async fn events_follow_a_folder_renamed_and_replaced_by_a_link() {
         assert_followed(&w, "/hinter", "/echt");
     }
 }
+
+/// One file renamed and a file symlink left at its old name, pointing at the
+/// new one or out of the sync folder: its row follows, the server moves it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_walk_follows_a_file_renamed_and_replaced_by_a_link() {
+    for (from, to, online, outside) in [
+        ("/alt.txt", "/neu.txt", true, false),
+        ("/neu.txt", "/alt.txt", true, false),
+        ("/alt.txt", "/neu.txt", false, false),
+        ("/alt.txt", "/neu.txt", true, true),
+    ] {
+        let mut w = World::new().await;
+        if online { w.online(from); } else { w.hydrated(from); }
+        w.mv(from, to);
+        let target = w.tmp.path().join("outside.txt");
+        std::fs::write(&target, "x").unwrap();
+        std::os::unix::fs::symlink(if outside { target } else { w.abs(to) }, w.abs(from)).unwrap();
+        let case = format!("{from} -> {to}, online {online}, outside {outside}");
+
+        w.walk();
+
+        let row = w.db.get_file("root-1", to).unwrap();
+        assert!(row.is_some_and(|r| r.server_hash.is_some()), "{case}: the row is lost");
+        assert!(w.db.get_file("root-1", from).unwrap().is_none(), "{case}");
+
+        let moved = w.move_mock(from, to, 200).await;
+        let delete = w.no_delete().await;
+        w.cycle().await;
+        w.walk();
+        w.cycle().await;
+        moved.assert_async().await;
+        delete.assert_async().await;
+        assert!(w.db.get_file("root-1", to).unwrap().is_some(), "{case}");
+    }
+}
+
+/// The same while the client runs, with the link reported before or after the
+/// rename.
+#[cfg(unix)]
+#[tokio::test]
+async fn events_follow_a_file_renamed_and_replaced_by_a_link() {
+    for link_first in [false, true] {
+        let w = World::new().await;
+        w.online("/alt.txt");
+        w.mv("/alt.txt", "/neu.txt");
+        std::os::unix::fs::symlink(w.abs("/neu.txt"), w.abs("/alt.txt")).unwrap();
+        let rename = || {
+            let step = record_rename(&w.db, &*w.fs, &w.root, &w.abs("/alt.txt"), &w.abs("/neu.txt"));
+            if !matches!(step, Ok(RenameStep::Done)) {
+                if matches!(step, Ok(RenameStep::StageBoth) | Err(_)) {
+                    w.gone("/alt.txt");
+                }
+                w.came("/neu.txt");
+            }
+        };
+
+        if link_first {
+            w.came("/alt.txt");
+            rename();
+        } else {
+            rename();
+            w.came("/alt.txt");
+        }
+        moves::resolve_vacated(&w.db, &*w.fs, &w.root).unwrap();
+
+        let row = w.db.get_file("root-1", "/neu.txt").unwrap();
+        assert!(row.is_some_and(|r| r.server_hash.is_some()), "link first {link_first}: the row is lost");
+        assert!(w.db.get_file("root-1", "/alt.txt").unwrap().is_none(), "link first {link_first}");
+        let owed: Vec<_> = w.db.list_moves("root-1").unwrap().into_iter()
+            .map(|o| (o.from_path, o.to_path, o.is_delete))
+            .collect();
+        assert_eq!(owed, [("/alt.txt".to_string(), "/neu.txt".to_string(), false)]);
+    }
+}
