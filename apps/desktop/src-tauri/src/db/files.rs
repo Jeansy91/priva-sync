@@ -18,7 +18,8 @@ pub(crate) const PRIORITY_LIVE_CHANGE: i64 = 1;
 /// "is anything left?" gate disagreeing about what counts as outstanding.
 ///
 /// Binds `?2` as the current unix timestamp; every caller must pass it there.
-const DUE_PENDING: &str = "(sync_status IN ('pending', 'pending_delete')
+const DUE_PENDING: &str = "((sync_status IN ('pending', 'pending_delete')
+          AND (next_retry_at IS NULL OR next_retry_at <= ?2 OR next_retry_at > ?2 + 300))
      OR (sync_status IN ('pending_failed', 'blocked_remote_quota', 'in_use')
          AND next_retry_at IS NOT NULL
          AND next_retry_at <= ?2))";
@@ -294,7 +295,7 @@ impl LocalDb {
 
     /// Whether anything at all is still pending for a root — an `EXISTS`
     /// check against [`DUE_PENDING`] rather than materialising rows just to
-    /// look at whether any came back.
+    /// look at whether any came back. Rows waiting for the server count too.
     pub fn has_pending(&self, sync_root_id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let now = chrono::Utc::now().timestamp();
@@ -302,7 +303,8 @@ impl LocalDb {
             &format!(
                 "SELECT EXISTS(
                    SELECT 1 FROM local_files
-                   WHERE sync_root_id = ?1 AND {DUE_PENDING})"
+                   WHERE sync_root_id = ?1
+                     AND (sync_status IN ('pending', 'pending_delete') OR {DUE_PENDING}))"
             ),
             params![sync_root_id, now],
             |r| r.get(0),
@@ -1069,11 +1071,34 @@ impl LocalDb {
     /// for good is left alone. Returns how many rows were waiting.
     pub fn expire_retry_waits(&self) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
-        Ok(conn.execute(
+        let failed = conn.execute(
             "UPDATE local_files SET next_retry_at = unixepoch()
               WHERE sync_status = 'pending_failed' AND next_retry_at > unixepoch()",
             [],
-        )?)
+        )?;
+        let deferred = conn.execute(
+            "UPDATE local_files SET next_retry_at = NULL
+              WHERE sync_status IN ('pending', 'pending_delete') AND next_retry_at IS NOT NULL",
+            [],
+        )?;
+        Ok(failed + deferred)
+    }
+
+    /// Put a queued row aside while the server cannot be reached: 60 s, then
+    /// twice the last wait, at most 300 s. Status and attempts stay, so the row
+    /// is not a failure. [`DUE_PENDING`] ignores a `next_retry_at` further off
+    /// than that, which a row may still carry from before it was staged again.
+    pub fn defer_without_contact(&self, sync_root_id: &str, path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE local_files
+                SET next_retry_at = unixepoch()
+                        + MIN(300, MAX(60, 2 * COALESCE(next_retry_at - updated_at, 0))),
+                    updated_at = unixepoch()
+              WHERE sync_root_id = ?1 AND path = ?2",
+            params![sync_root_id, path],
+        )?;
+        Ok(())
     }
 
     /// Reset a previously-failed local file back to 'pending' so the next sync
@@ -2313,6 +2338,43 @@ mod tests {
         }
         db.set_status("r1", "/d/a", SyncStatus::PendingDelete).unwrap();
         assert_eq!(db.count_pending_deletes("r1").unwrap(), 5);
+    }
+
+    #[test]
+    fn a_row_without_contact_waits_longer_each_time_and_holds_nothing_else() {
+        let db = test_db();
+        for path in ["/big", "/other"] {
+            db.upsert_file("r1", path, 1, 1, b"h", SyncStatus::Pending, None).unwrap();
+        }
+        db.upsert_file("r1", "/gone", 1, 1, b"h", SyncStatus::PendingDelete, None).unwrap();
+        let batch = || -> Vec<String> {
+            db.list_pending_batch("r1", 10).unwrap().into_iter().map(|r| r.path).collect()
+        };
+        for wait in [60, 120, 240, 300, 300] {
+            db.defer_without_contact("r1", "/big").unwrap();
+            let row = db.get_file("r1", "/big").unwrap().unwrap();
+            let left = row.next_retry_at.unwrap() - chrono::Utc::now().timestamp();
+            assert!((wait - 2..=wait).contains(&left), "{left} instead of {wait}");
+            assert_eq!((row.sync_status, row.attempt_count), (SyncStatus::Pending, 0));
+            assert_eq!(batch(), ["/gone", "/other"]);
+        }
+        db.defer_without_contact("r1", "/gone").unwrap();
+        db.defer_without_contact("r1", "/other").unwrap();
+        assert!(batch().is_empty());
+        assert!(db.has_pending("r1").unwrap(), "the root is not in sync yet");
+
+        assert_eq!(db.expire_retry_waits().unwrap(), 3);
+        assert_eq!(batch(), ["/big", "/gone", "/other"]);
+    }
+
+    // Staged again after a failure, a row keeps the old time of its backoff.
+    #[test]
+    fn a_left_over_backoff_time_does_not_hold_a_pending_row() {
+        let db = test_db();
+        db.upsert_file("r1", "/a", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
+        db.set_failed("r1", "/a", "boom", chrono::Utc::now().timestamp() + 7200).unwrap();
+        db.upsert_file("r1", "/a", 2, 2, b"i", SyncStatus::Pending, None).unwrap();
+        assert_eq!(db.list_pending_batch("r1", 10).unwrap().len(), 1);
     }
 
     #[test]

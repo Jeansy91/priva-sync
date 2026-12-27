@@ -601,7 +601,7 @@ impl SyncEngine {
                                 info!("created remote directory: {}", file.path);
                             }
                             Err(e) if is_auth_failure(&e) => leave_pending_on_auth_failure(&file.path, &e),
-                            Err(e) if is_connection_error(&e) => leave_pending_without_contact(&file.path, &e),
+                            Err(e) if is_connection_error(&e) => leave_pending_without_contact(&db, &root_id, &file.path, &e),
                             Err(e) => {
                                 let next_attempt = file.attempt_count + 1;
                                 record_failure(
@@ -674,7 +674,7 @@ impl SyncEngine {
                                 })).ok();
                             }
                             Err(e) if is_auth_failure(&e) => leave_pending_on_auth_failure(&file.path, &e),
-                            Err(e) if is_connection_error(&e) => leave_pending_without_contact(&file.path, &e),
+                            Err(e) if is_connection_error(&e) => leave_pending_without_contact(&db, &root_id, &file.path, &e),
                             Err(e) => {
                                 let next_attempt = file.attempt_count + 1;
                                 record_failure(
@@ -843,7 +843,7 @@ impl SyncEngine {
             }
             Ok(_) => {}
             Err(e) if is_auth_failure(&e) => leave_pending_on_auth_failure(&folder.path, &e),
-            Err(e) if is_connection_error(&e) => leave_pending_without_contact(&folder.path, &e),
+            Err(e) if is_connection_error(&e) => leave_pending_without_contact(&self.db, &root.id, &folder.path, &e),
             Err(e) => {
                 record_failure(
                     "delete", "delete", &folder.path, &e, folder.attempt_count + 1,

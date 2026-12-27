@@ -85,7 +85,11 @@ Die Dateien warteten in der Retry-Pause, der Batch lief so lange weiter.
   Retry-Pausen sofort und ein Zyklus startet. Ein so verkürzter Versuch zählt
   in der Stufenfolge nicht mit (höchstens 10 Mal), damit eine flatternde
   Verbindung die Versuche nicht aufbraucht.
-- Ohne Kontakt (keine Verbindung, HTTP 502/503/504) wartet ein Upload oder
-  Löschen höchstens 30 s je Pause und gibt danach auf. Die Zeile bleibt fällig,
-  der Versuch zählt nicht für die Datei. Alle anderen Fehler behalten die
-  Stufen.
+- Ohne Kontakt (keine Verbindung; solange SSE nicht verbinden kann auch
+  Zeitüberschreitung und HTTP 5xx außer 507) wartet ein Upload oder Löschen
+  höchstens 30 s je Pause und gibt danach auf. Der Versuch zählt nicht für die
+  Datei. Die Zeile bleibt `pending` bzw. `pending_delete` und ruht 60 s, dann
+  doppelt so lange, höchstens 300 s, damit große Dateien nicht in jedem Zyklus
+  neu gehasht werden; beim Wiederverbinden ist sie sofort fällig.
+- Ist der Server erreichbar, betrifft ein 502/503/504 die eine Anfrage (etwa
+  eine Datei über dem Zeitlimit des Proxys): Er behält die Stufen und zählt.

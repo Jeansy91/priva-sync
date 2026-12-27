@@ -83,14 +83,23 @@ pub(crate) fn connection_restored() {
     RECONNECTS.send_modify(|n| *n += 1);
 }
 
-/// Whether the request never got through to the server: no connection, or a
-/// gateway in front of it answering in its place. Says nothing about the file,
-/// so it is not counted as one of its attempts.
+/// Whether the failure says nothing about the file, so that it is not counted
+/// as one of its attempts: no connection, or, while the server cannot be
+/// reached at all, a timeout or a 5xx. With the server reachable, a gateway
+/// error concerns the request at hand (a file over the proxy's limit).
 pub(super) fn is_connection_error(e: &anyhow::Error) -> bool {
-    let unreachable = e.chain()
-        .any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect()));
+    is_without_contact(e, super::engine_emit::server_unreachable())
+}
+
+fn is_without_contact(e: &anyhow::Error, unreachable: bool) -> bool {
+    let transport = |is: fn(&reqwest::Error) -> bool| {
+        e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(is))
+    };
+    if transport(reqwest::Error::is_connect) {
+        return true;
+    }
     let s = e.to_string();
-    unreachable || ["HTTP 502", "HTTP 503", "HTTP 504"].iter().any(|code| s.contains(code))
+    unreachable && (transport(reqwest::Error::is_timeout) || (s.contains("HTTP 5") && !is_remote_quota_error(e)))
 }
 
 /// Retry `f` up to `BACKOFF_SECS.len()` times with exponential back-off.
@@ -101,7 +110,7 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
-    retrying(&RECONNECTS, None, label, f).await
+    retrying(&RECONNECTS, is_connection_error, None, label, f).await
 }
 
 /// Same retry contract as [`with_retry`], but each attempt is additionally
@@ -122,11 +131,12 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
-    retrying(&RECONNECTS, Some(sem), label, f).await
+    retrying(&RECONNECTS, is_connection_error, Some(sem), label, f).await
 }
 
 async fn retrying<F, Fut, T>(
     reconnects: &watch::Sender<u64>,
+    without_contact: impl Fn(&anyhow::Error) -> bool,
     sem: Option<&tokio::sync::Semaphore>,
     label: &str,
     mut f: F,
@@ -162,7 +172,7 @@ where
         let at = stage.max(1);
         let Some(&delay) = BACKOFF_SECS.get(at) else { return Err(e) };
         if !is_transient_error(&e)
-            || (sem.is_some() && delay > NO_CONTACT_MAX_PAUSE_SECS && is_connection_error(&e))
+            || (sem.is_some() && delay > NO_CONTACT_MAX_PAUSE_SECS && without_contact(&e))
         {
             return Err(e);
         }
@@ -306,7 +316,7 @@ mod tests {
 
     /// An upload-like operation on a paused clock that fails with `error` for
     /// as long as `down` is set, noting the second of each attempt.
-    fn spawn_upload(error: &'static str) -> Upload {
+    fn spawn_upload(error: &'static str, unreachable: bool) -> Upload {
         use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
         let signal = Arc::new(watch::Sender::new(0));
         let down = Arc::new(AtomicBool::new(true));
@@ -315,7 +325,7 @@ mod tests {
         let task = tokio::spawn(async move {
             let sem = tokio::sync::Semaphore::new(1);
             let start = tokio::time::Instant::now();
-            retrying(&s, Some(&sem), "op", || {
+            retrying(&s, move |e| is_without_contact(e, unreachable), Some(&sem), "op", || {
                 a.lock().unwrap().push(start.elapsed().as_secs());
                 let fails = d.load(Ordering::SeqCst);
                 async move { if fails { Err(anyhow::anyhow!(error)) } else { Ok(()) } }
@@ -330,7 +340,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_reconnect_ends_the_long_pause_at_once() {
-        let Upload { task, signal, down, attempts } = spawn_upload("upload file: HTTP 500");
+        let Upload { task, signal, down, attempts } = spawn_upload("upload file: HTTP 500", false);
         run_for(400).await;
         assert_eq!(attempts.lock().unwrap().len(), 4, "in the 600 s pause");
 
@@ -342,21 +352,21 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn without_a_reconnect_the_stages_stay() {
-        let Upload { task, attempts, signal: _signal, down: _down } = spawn_upload("upload file: HTTP 500");
+        let Upload { task, attempts, signal: _signal, down: _down } = spawn_upload("upload file: HTTP 500", false);
         assert!(task.await.unwrap().is_err());
         assert_eq!(*attempts.lock().unwrap(), [0, 5, 35, 155, 755]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn without_contact_an_upload_gives_up_before_the_long_pauses() {
-        let Upload { task, attempts, signal: _signal, down: _down } = spawn_upload("upload file: HTTP 503");
+        let Upload { task, attempts, signal: _signal, down: _down } = spawn_upload("upload file: HTTP 503", true);
         assert!(task.await.unwrap().is_err());
         assert_eq!(*attempts.lock().unwrap(), [0, 5, 35]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_flapping_connection_does_not_use_up_the_attempts() {
-        let Upload { task, signal, down, attempts } = spawn_upload("upload file: HTTP 500");
+        let Upload { task, signal, down, attempts } = spawn_upload("upload file: HTTP 500", false);
         for _ in 0..FREE_RECONNECTS {
             run_for(1).await;
             signal.send_modify(|n| *n += 1);
@@ -374,7 +384,7 @@ mod tests {
         let signal = watch::Sender::new(0);
         let start = tokio::time::Instant::now();
         let mut calls = 0;
-        retrying(&signal, None, "op", || {
+        retrying(&signal, is_connection_error, None, "op", || {
             calls += 1;
             if calls == 1 {
                 signal.send_modify(|n| *n += 1);
@@ -385,15 +395,26 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn with_the_server_reachable_a_gateway_error_keeps_all_stages() {
+        let Upload { task, attempts, signal: _signal, down: _down } = spawn_upload("upload file: HTTP 504", false);
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(*attempts.lock().unwrap(), [0, 5, 35, 155, 755]);
+    }
+
     #[tokio::test]
-    async fn a_refused_connection_and_a_gateway_answer_are_connection_errors() {
+    async fn what_counts_against_the_file_depends_on_the_server_being_reachable() {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let refused = reqwest::Client::new().get(format!("http://127.0.0.1:{port}/")).send().await;
         let refused = anyhow::Error::new(refused.unwrap_err()).context("upload file");
-        assert!(is_connection_error(&refused));
-        for code in ["HTTP 502", "HTTP 503", "HTTP 504"] {
-            assert!(is_connection_error(&anyhow::anyhow!("upload file: {code}")));
+        assert!(is_without_contact(&refused, false));
+        for code in ["HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504"] {
+            let e = anyhow::anyhow!("upload file: {code}");
+            assert!(is_without_contact(&e, true), "{code}");
+            assert!(!is_without_contact(&e, false), "{code}");
         }
-        assert!(!is_connection_error(&anyhow::anyhow!("upload file: HTTP 500")));
+        for code in ["HTTP 404", "HTTP 507"] {
+            assert!(!is_without_contact(&anyhow::anyhow!("upload file: {code}"), true), "{code}");
+        }
     }
 }

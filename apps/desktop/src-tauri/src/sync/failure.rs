@@ -31,10 +31,15 @@ pub(super) fn leave_pending_on_auth_failure(path: &str, err: &anyhow::Error) {
     debug!("'{path}' left pending, session not usable: {err}");
 }
 
-/// The request never got through (see `retry::is_connection_error`): the row
-/// stays due, and the file is not charged an attempt for it.
-pub(super) fn leave_pending_without_contact(path: &str, err: &anyhow::Error) {
+/// The server could not be reached (see `retry::is_connection_error`): the row
+/// waits a little and the file is not charged an attempt.
+pub(super) fn leave_pending_without_contact(
+    db: &crate::db::LocalDb, root_id: &str, path: &str, err: &anyhow::Error,
+) {
     debug!("'{path}' left pending, no contact with the server: {err}");
+    if let Err(e) = db.defer_without_contact(root_id, path) {
+        warn!("cannot defer '{path}': {e:#}");
+    }
 }
 
 /// Record a failed sync operation: compute the retry backoff, run the

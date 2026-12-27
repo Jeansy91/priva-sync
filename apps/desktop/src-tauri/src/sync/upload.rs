@@ -425,7 +425,7 @@ pub(super) async fn upload_one(
                     .ok();
                 }
                 Err(e) if is_auth_failure(&e) => leave_pending_on_auth_failure(&file.path, &e),
-                Err(e) if is_connection_error(&e) => leave_pending_without_contact(&file.path, &e),
+                Err(e) if is_connection_error(&e) => leave_pending_without_contact(db, root_id, &file.path, &e),
                 Err(e) => {
                     let next_attempt = file.attempt_count + 1;
                     record_failure(

@@ -11,6 +11,10 @@ pub(crate) fn set_server_unreachable(unreachable: bool) {
     SERVER_UNREACHABLE.store(unreachable, Ordering::Relaxed);
 }
 
+pub(super) fn server_unreachable() -> bool {
+    SERVER_UNREACHABLE.load(Ordering::Relaxed)
+}
+
 /// Nothing is being transferred to a server that cannot be reached: what is
 /// waiting for it shows as "offline" rather than "syncing".
 fn shown_status(status: &str, unreachable: bool) -> &str {
@@ -29,7 +33,7 @@ impl SyncEngine {
                       else if pending_count  > 0 { "syncing" }
                       else                       { "idle" };
         let effective = if status.is_empty() { derived } else { status };
-        let effective = shown_status(effective, SERVER_UNREACHABLE.load(Ordering::Relaxed));
+        let effective = shown_status(effective, server_unreachable());
         self.app.emit("sync_status_changed", serde_json::json!({
             "pending_count":  pending_count,
             "conflict_count": conflict_count,
