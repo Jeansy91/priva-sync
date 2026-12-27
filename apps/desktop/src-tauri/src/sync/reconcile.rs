@@ -587,7 +587,7 @@ impl SyncEngine {
 
         // Nothing is written or removed through a link, and what rows there are
         // behind one are let go (ADR-0105). Done with, not a failure.
-        if skip_linked_rel(&self.db, &root.id, base, &entry.path)? {
+        if skip_linked_rel(&self.db, &SystemFs, &root.id, base, &entry.path)? {
             return Ok(());
         }
 

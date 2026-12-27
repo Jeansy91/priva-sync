@@ -11,7 +11,7 @@ use tracing::info;
 use crate::api::{AuthedApi, DirEntry as ServerEntry};
 use crate::db::{LocalDb, LocalFile, SyncRootEntry, SyncStatus};
 
-use super::{excluded, parent_and_name, row_abs, under};
+use super::{excluded, parent_and_name, row_exists, row_stands, under};
 use super::journal::{forget_deleted, in_flight};
 use super::server::{live, MAX_LISTED_ENTRIES};
 
@@ -99,7 +99,9 @@ pub(in crate::sync) async fn delete_folder(
     let dir = row.path.as_str();
     let sent = {
         let _gate = db.gate();
-        if row_abs(db, root, dir)?.is_dir() {
+        // Behind a link by now: nothing is sent (ADR-0105).
+        let Some(at) = row_stands(db, root, dir)? else { return Ok(FolderDelete::Waits) };
+        if at.is_dir() {
             db.set_status(&root.id, dir, SyncStatus::Synced)?;
             return Ok(FolderDelete::Waits);
         }
@@ -114,7 +116,7 @@ pub(in crate::sync) async fn delete_folder(
         for below in db.list_rows_under(&root.id, dir)? {
             let open = match below.sync_status {
                 SyncStatus::Disappeared => true,
-                _ if below.is_dir => row_abs(db, root, &below.path)?.is_dir(),
+                _ if below.is_dir => row_stands(db, root, &below.path)?.is_some_and(|at| at.is_dir()),
                 SyncStatus::Synced | SyncStatus::Conflict => false,
                 _ => true,
             };
@@ -171,7 +173,7 @@ pub(in crate::sync) async fn delete_folder(
             !r.is_dir && hex::encode(had) == hash
         });
         match known {
-            Some(r) if !row_abs(db, root, &path)?.try_exists()? => deleted_here.push(r),
+            Some(r) if row_stands(db, root, &path)?.is_some() && !row_exists(db, root, &path)? => deleted_here.push(r),
             _ => others.push(path),
         }
     }
@@ -186,7 +188,7 @@ pub(in crate::sync) async fn delete_folder(
             let _gate = db.gate();
             // The rows of the folders below are answered with it.
             for below in db.list_rows_under(&root.id, dir)? {
-                if below.is_dir && !row_abs(db, root, &below.path)?.try_exists()? {
+                if below.is_dir && !row_exists(db, root, &below.path)? {
                     db.delete_file_record(&root.id, &below.path)?;
                 }
             }

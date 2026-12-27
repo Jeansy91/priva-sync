@@ -447,7 +447,8 @@ impl LocalFs for FakeFs {
         walkdir::WalkDir::new(&self.area)
             .into_iter()
             .filter_map(|e| e.ok())
-            .find(|e| crate::identity::read(e.path()).is_ok_and(|id| id == identity))
+            // A link is not the entry it points to, as with a real id lookup.
+            .find(|e| !e.path_is_symlink() && crate::identity::read(e.path()).is_ok_and(|id| id == identity))
             .map_or(Location::Gone, |e| Location::At(e.path().to_path_buf()))
     }
     fn is_dehydrated(&self, path: &Path) -> bool {

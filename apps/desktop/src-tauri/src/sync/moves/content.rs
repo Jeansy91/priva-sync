@@ -10,7 +10,7 @@ use tracing::{info, warn};
 
 use crate::db::{LocalDb, LocalFile, SyncRootEntry, SyncStatus};
 
-use super::{row_abs, server_known};
+use super::{row_stands, server_known};
 use super::journal::{held_paths, is_held};
 use super::super::local_fs::{find, Held, LocalFs, Location, Stamp};
 use super::super::paths::row_key;
@@ -242,7 +242,7 @@ pub(in crate::sync) fn settle_shared_identities(db: &LocalDb, fs: &dyn LocalFs, 
         rows.retain(server_known);
         let mut holder = None;
         for row in &rows {
-            let abs = row_abs(db, root, &row.path)?;
+            let Some(abs) = row_stands(db, root, &row.path)? else { continue };
             if fs.identity(&abs).is_ok_and(|now| now == identity) {
                 holder = Some((row.path.clone(), abs));
             }
@@ -259,7 +259,7 @@ pub(in crate::sync) fn settle_shared_identities(db: &LocalDb, fs: &dyn LocalFs, 
             if !matches!(row.sync_status, SyncStatus::Synced | SyncStatus::Pending) || is_held(&held, &row.path) {
                 continue;
             }
-            let abs = row_abs(db, root, &row.path)?;
+            let Some(abs) = row_stands(db, root, &row.path)? else { continue };
             let Ok(current) = fs.identity(&abs) else { continue };
             if current == identity {
                 continue;

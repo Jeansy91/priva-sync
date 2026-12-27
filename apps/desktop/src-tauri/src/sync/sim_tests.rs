@@ -38,6 +38,7 @@ use std::sync::{Arc, Mutex};
 
 use super::events::{record_rename, stage_delete, stage_dir_created_with, stage_upload_with, RenameStep};
 use super::ignore::IgnoreMatcher;
+use super::paths::skip_linked_rel;
 use super::local_fs::{FakeFs, LocalFs, Race};
 use super::moves;
 use super::predicates::{detect_renames, merge_prefix_moves};
@@ -939,6 +940,7 @@ impl Case {
         moves::prepare_upload_batch(&self.db, &*self.fs, &self.root, &mut batch);
         let held = moves::held_paths(&self.db, "root-1").unwrap();
         batch.retain(|f| !moves::is_held(&held, &f.path));
+        batch.retain(|f| !skip_linked_rel(&self.db, &*self.fs, "root-1", &self.base, &f.path).unwrap());
         // Uploads and deletions run next to each other: any order.
         if self.ops.replace_folder {
             for i in (1..batch.len()).rev() {
@@ -1172,6 +1174,9 @@ impl Case {
         if moves::is_parked(&entry.path) {
             return Applied::Done;
         }
+        if skip_linked_rel(&self.db, &*self.fs, "root-1", &self.base, &entry.path).unwrap() {
+            return Applied::Done;
+        }
         self.db.unstage_incoming_delete("root-1", &entry.path, false).unwrap();
         let path = self.abs(&entry.path);
         if path.is_file() && !may_apply_over(&self.db, &*self.fs, &self.root, &path, &entry.path).unwrap() {
@@ -1394,6 +1399,72 @@ impl Case {
             if !disk.values().any(|c| c == content) && !(path.is_file() && self.fs.is_dehydrated(&path)) {
                 return Err(format!("{rel} never arrived"));
             }
+        }
+        Ok(())
+    }
+
+    /// A folder is renamed and a link left at its old name, to it or out of
+    /// the sync folder, while the client is not running or is. It ends as a
+    /// plain rename, here and on the server.
+    #[cfg(unix)]
+    async fn a_folder_renamed_behind_a_link(&mut self) -> Result<(), Failure> {
+        self.others = true;
+        for _ in 0..3 {
+            self.walk();
+            self.resolve().await;
+            self.upload().await;
+            self.pull().await;
+        }
+        let folders: Vec<&str> = FOLDERS.iter().copied()
+            .filter(|d| self.db.get_file("root-1", d).unwrap().is_some() && self.files().iter().any(|k| under(k, d)))
+            .collect();
+        let Some(from) = self.keep.pick(&folders) else { return Ok(()) };
+        // Sorting before the old name or after it.
+        let to = if self.keep.chance(50) { "/0moved" } else { "/zmoved" };
+        let inside: Vec<String> = self.files().into_iter().filter(|k| under(k, from)).collect();
+        for rel in &inside {
+            if self.keep.chance(50) {
+                let identity = self.fs.identity(&self.abs(rel)).unwrap();
+                self.fs.dehydrated.lock().unwrap().insert(identity);
+            }
+        }
+        std::fs::rename(self.abs(from), self.abs(to)).unwrap();
+        for rel in &inside {
+            let content = self.intended.remove(rel).unwrap();
+            self.intended.insert(format!("{to}{}", &rel[from.len()..]), content);
+        }
+        let outside = self.keep.chance(30);
+        let target = if outside { self.deleted.path().to_path_buf() } else { self.abs(to) };
+        std::os::unix::fs::symlink(target, self.abs(from)).unwrap();
+        let running = self.keep.chance(50);
+        self.log.push(format!("user: rename folder {from} {to}, link outside: {outside}, running: {running}"));
+        if running {
+            self.renamed(from, to);
+            self.events.insert(self.keep.below(self.events.len() + 1), Event::Came(from.into()));
+        }
+        for round in 0..10 {
+            while !self.events.is_empty() && self.keep.chance(70) {
+                self.deliver();
+            }
+            if round > 0 || !running {
+                self.walk();
+            }
+            self.resolve().await;
+            self.upload().await;
+            self.pull().await;
+        }
+        let disk = self.disk();
+        let s = self.server.lock().unwrap();
+        for (rel, content) in &self.intended {
+            if disk.get(rel) != Some(content) {
+                return Err(format!("{rel} on disk is {:?}", disk.get(rel)));
+            }
+            if !s.live(rel).is_some_and(|i| s.rows[i].content == *content) {
+                return Err(format!("the server has not got {rel}"));
+            }
+        }
+        if let Some(left) = s.rows.iter().find(|r| !r.deleted && under(&r.path, from)) {
+            return Err(format!("the server still has {}", left.path));
         }
         Ok(())
     }
@@ -1764,6 +1835,26 @@ fn a_folder_another_client_replaces_loses_nothing() {
         let mut case = Case::new(seed, db.clone(), api.clone(), server.clone(), Ops::default());
         case.start();
         if let Err(why) = runtime.block_on(case.another_client_replaces_a_folder()) {
+            failures.push((seed, format!("{why}\n  {}", case.log.join("\n  "))));
+        }
+    }
+    failures.sort_by_key(|f| f.1.lines().count());
+    assert!(failures.is_empty(), "{} failed, seed {}: {}", failures.len(), failures[0].0, failures[0].1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_renamed_behind_a_link_moves_like_any_other() {
+    let server = Shared::default();
+    let (api, _api_db) = crate::api::authed_for(serve(server.clone()), "token");
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let db = Arc::new(LocalDb::open(":memory:").unwrap());
+    let seeds = std::env::var("SIM_SEEDS").ok().and_then(|n| n.parse().ok()).unwrap_or(150);
+    let mut failures = Vec::new();
+    for seed in 0..seeds {
+        let mut case = Case::new(seed, db.clone(), api.clone(), server.clone(), Ops::default());
+        case.start();
+        if let Err(why) = runtime.block_on(case.a_folder_renamed_behind_a_link()) {
             failures.push((seed, format!("{why}\n  {}", case.log.join("\n  "))));
         }
     }

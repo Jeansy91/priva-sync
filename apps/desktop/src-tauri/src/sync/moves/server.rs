@@ -11,7 +11,7 @@ use unicode_normalization::UnicodeNormalization as _;
 use crate::api::{AuthedApi, FileStatEntry, MoveOutcome};
 use crate::db::{LocalDb, MoveOp, SyncRootEntry, SyncStatus};
 
-use super::{blocking, is_other_rows_file, parent_and_name, row_abs, under};
+use super::{blocking, is_other_rows_file, parent_and_name, row_abs, row_stands, under};
 use super::content::{is_other_file, mark_all, mark_in_place, may_mark_in_sync, warn_once};
 use super::detect::{Delete, spare_replaced};
 use super::journal::{
@@ -142,13 +142,14 @@ fn give_up(db: &LocalDb, root: &SyncRootEntry, op: &MoveOp) -> Result<()> {
     }
     // Take the rename back where nothing stands in the way: disk, rows and
     // server agree again.
-    let (here, back) = (row_abs(db, root, &current)?, row_abs(db, root, &op.from_path)?);
+    // With a link at either place nothing is renamed back.
+    let (here, back) = (row_stands(db, root, &current)?, row_stands(db, root, &op.from_path)?);
     let free = !owed.iter().any(|o| overlaps(&o.from_path, &op.from_path) || overlaps(&o.to_path, &op.from_path))
         && !overlaps(&op.from_path, &current)
         && db.get_file(&root.id, &op.from_path)?.is_none()
-        && !back.try_exists()?
-        && here.try_exists()?;
-    if free {
+        && back.as_ref().is_some_and(|b| !b.exists())
+        && here.as_ref().is_some_and(|h| h.exists());
+    if let (true, Some(here), Some(back)) = (free, here, back) {
         if let Some(parent) = back.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -250,7 +251,7 @@ pub(in crate::sync) fn retarget_finished(db: &LocalDb, fs: &dyn LocalFs, root: &
         rows.extend(db.get_file(&root.id, &target)?);
         let mut complete = true;
         for row in rows {
-            let abs = row_abs(db, root, &row.path)?;
+            let Some(abs) = row_stands(db, root, &row.path)? else { continue };
             if !abs.try_exists()? {
                 continue;
             }
@@ -682,7 +683,7 @@ fn abandon(db: &LocalDb, root: &SyncRootEntry, op: &MoveOp, current: &str) -> Re
         .map(|l| l.to_path)
         .collect();
     for row in rows {
-        let abs = row_abs(db, root, &row.path)?;
+        let Some(abs) = row_stands(db, root, &row.path)? else { continue };
         if !row.is_dir && !moving_in.contains(&row.path) && abs.is_file() && !crate::cloud_files::is_dehydrated(&abs) {
             db.reset_to_new(&root.id, &row.path)?;
         }

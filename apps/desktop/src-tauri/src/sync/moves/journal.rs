@@ -9,7 +9,7 @@ use unicode_normalization::UnicodeNormalization as _;
 
 use crate::db::{LocalDb, LocalFile, MoveOp, SyncRootEntry, SyncStatus};
 
-use super::{never_sent, row_abs, under};
+use super::{never_sent, row_abs, row_exists, row_stands, under};
 
 // ─── Requests in flight ───────────────────────────────────────────────────────
 //
@@ -139,12 +139,12 @@ fn left_behind(
     // now, one that is gone from here as well.
     let row = db.get_file(root_id, path)?;
     let own = row.as_ref().is_some_and(|r| r.file_identity.as_deref() == Some(identity));
-    if row_abs(db, &root, path)?.try_exists()? || row.as_ref().is_some_and(|r| !own && !never_sent(r)) {
+    if row_exists(db, &root, path)? || row.as_ref().is_some_and(|r| !own && !never_sent(r)) {
         return Ok(None);
     }
     let mut found = Vec::new();
     for other in db.list_rows_by_identity(root_id, identity)? {
-        let abs = row_abs(db, &root, &other.path)?;
+        let Some(abs) = row_stands(db, &root, &other.path)? else { continue };
         if other.path != path
             && never_sent(&other)
             && crate::identity::read(&abs).is_ok_and(|now| now == identity)
@@ -197,12 +197,12 @@ pub(in crate::sync) fn forget_deleted(db: &LocalDb, root: &SyncRootEntry, path: 
     // A folder's delete takes what is below it along on the server: whatever
     // turned up there while it was asked for has to be sent again.
     for row in db.list_rows_under(&root.id, path)? {
-        if row_abs(db, root, &row.path)?.try_exists()? {
+        if row_exists(db, root, &row.path)? {
             db.reset_to_new(&root.id, &row.path)?;
         }
     }
     // A file there again: what the row knows of the server's copy is void.
-    if row_abs(db, root, path)?.try_exists()? {
+    if row_exists(db, root, path)? {
         db.reset_to_new(&root.id, path)
     } else {
         db.delete_file_record(&root.id, path)
@@ -468,20 +468,22 @@ pub(super) fn take_name(db: &LocalDb, root: &SyncRootEntry, op: &MoveOp, free: &
     let (changed, local) = redirect(op, &later, free);
     let local = local.filter(|(old, new)| old != new);
     if let Some((_, new)) = &local {
-        if row_abs(db, root, new)?.try_exists()? || db.get_file(&root.id, new)?.is_some() {
+        if row_stands(db, root, new)?.is_none() || row_exists(db, root, new)? || db.get_file(&root.id, new)?.is_some() {
             return Ok(false);
         }
     }
     warn!("'{}' is taken on the server — keeping ours as '{free}'", op.to_path);
     if let Some((old, new)) = &local {
-        let (old, new) = (row_abs(db, root, old)?, row_abs(db, root, new)?);
+        let (old, new) = (row_stands(db, root, old)?, row_abs(db, root, new)?);
         // Deleted locally in the meantime, or another file has been put there
         // and not been reported yet: only the journal and rows move.
         let own = db.get_file(&root.id, local.as_ref().map_or("", |(old, _)| old.as_str()))?
             .and_then(|r| r.file_identity)
-            .is_none_or(|id| crate::identity::read(&old).is_ok_and(|at| at == id));
-        if own && old.try_exists()? {
-            std::fs::rename(&old, &new)?;
+            .is_none_or(|id| old.as_ref().is_some_and(|old| crate::identity::read(old).is_ok_and(|at| at == id)));
+        if let Some(old) = old.filter(|_| own) {
+            if old.try_exists()? {
+                std::fs::rename(&old, &new)?;
+            }
         }
     }
     db.rewrite_moves(&root.id, &changed, &[], local.as_ref().map(|(o, n)| (o.as_str(), n.as_str())))?;

@@ -9,7 +9,7 @@ use mockito::{Matcher, Mock, ServerGuard};
 
 use crate::sync::predicates::{merge_prefix_moves, RenamePlan};
 use crate::sync::reconcile::{earlier_in_page, mirror_server_rename, settle_move_echoes};
-use crate::sync::events::{record_rename, stage_delete, stage_dir_created_with, stage_upload_with};
+use crate::sync::events::{record_rename, RenameStep, stage_delete, stage_dir_created_with, stage_upload_with};
 use crate::sync::local_fs::{FakeFs, LocalFs};
 use crate::sync::moves;
 use crate::sync::resolve_disappeared::resolve_disappeared_for_root;
@@ -4232,5 +4232,105 @@ async fn a_folder_delete_coming_back_leaves_the_folder_that_took_the_name() {
         for (rel, content) in [("/ziel/a.txt", "content of /quelle/a.txt"), ("/ziel/sub/b.txt", "content of /quelle/sub/b.txt")] {
             assert_eq!(std::fs::read_to_string(w.abs(rel)).ok().as_deref(), Some(content), "noticed: {noticed}");
         }
+    }
+}
+
+// ── a link where a renamed folder was (ADR-0105) ─────────────────────────────
+
+/// `from` with a local and two online-only files, renamed to `to` while nothing
+/// is noticed, a link at `from` pointing at `target`, and a new file that sorts
+/// after all of them.
+#[cfg(unix)]
+fn renamed_and_linked(w: &World, from: &str, to: &str, outside: bool) {
+    w.folder(from, true);
+    w.folder(&format!("{from}/sub"), true);
+    w.hydrated(&format!("{from}/a.txt"));
+    w.online(&format!("{from}/online.txt"));
+    w.online(&format!("{from}/sub/b.txt"));
+    w.mv(from, to);
+    let target = if outside { w.tmp.path().join("outside") } else { w.abs(to) };
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(target, w.abs(from)).unwrap();
+    std::fs::write(w.abs("/zzz.txt"), "new").unwrap();
+}
+
+#[cfg(unix)]
+fn assert_followed(w: &World, from: &str, to: &str) {
+    for name in ["a.txt", "online.txt", "sub/b.txt"] {
+        let row = w.db.get_file("root-1", &format!("{to}/{name}")).unwrap();
+        assert!(row.is_some_and(|r| r.server_hash.is_some()), "{to}/{name} has lost its row");
+        assert!(w.abs(&format!("{to}/{name}")).is_file());
+        assert!(w.db.get_file("root-1", &format!("{from}/{name}")).unwrap().is_none());
+    }
+    let owed: Vec<_> = w.db.list_moves("root-1").unwrap().into_iter()
+        .map(|o| (o.from_path, o.to_path, o.is_delete))
+        .collect();
+    assert_eq!(owed, [(from.to_string(), to.to_string(), false)]);
+}
+
+/// The walk after a start: it neither stops at the link nor forgets the rows,
+/// whichever of the two names it comes to first.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_walk_follows_a_folder_renamed_and_replaced_by_a_link() {
+    for (from, to, outside) in
+        [("/hinter", "/echt", false), ("/alt", "/neu", false), ("/hinter", "/echt", true), ("/alt", "/neu", true)]
+    {
+        let mut w = World::new().await;
+        renamed_and_linked(&w, from, to, outside);
+
+        w.walk();
+
+        assert_followed(&w, from, to);
+        let new = w.db.get_file("root-1", "/zzz.txt").unwrap();
+        assert_eq!(new.map(|r| r.sync_status), Some(SyncStatus::Pending), "{from} → {to}");
+
+        let moved = w.move_mock(from, to, 200).await;
+        let delete = w.no_delete().await;
+        w.cycle().await;
+        w.walk();
+        w.cycle().await;
+        moved.assert_async().await;
+        delete.assert_async().await;
+        assert!(w.db.list_moves("root-1").unwrap().iter().all(|o| o.remote_done));
+        for name in ["a.txt", "online.txt", "sub/b.txt"] {
+            assert!(w.db.get_file("root-1", &format!("{to}/{name}")).unwrap().is_some());
+        }
+        if outside {
+            let through = std::fs::read_dir(w.tmp.path().join("outside")).unwrap().count();
+            assert_eq!(through, 0, "nothing was written through the link");
+        }
+    }
+}
+
+/// The same while the client runs: the rename and the link are reported, in
+/// either order.
+#[cfg(unix)]
+#[tokio::test]
+async fn events_follow_a_folder_renamed_and_replaced_by_a_link() {
+    for link_first in [false, true] {
+        let w = World::new().await;
+        renamed_and_linked(&w, "/hinter", "/echt", false);
+        let rename = || {
+            let step = record_rename(&w.db, &*w.fs, &w.root, &w.abs("/hinter"), &w.abs("/echt"));
+            if !matches!(step, Ok(RenameStep::Done)) {
+                if matches!(step, Ok(RenameStep::StageBoth) | Err(_)) {
+                    w.gone("/hinter");
+                }
+                w.came("/echt");
+            }
+        };
+
+        if link_first {
+            w.came("/hinter");
+            rename();
+        } else {
+            rename();
+            w.came("/hinter");
+        }
+        w.came("/zzz.txt");
+        moves::resolve_vacated(&w.db, &*w.fs, &w.root).unwrap();
+
+        assert_followed(&w, "/hinter", "/echt");
     }
 }

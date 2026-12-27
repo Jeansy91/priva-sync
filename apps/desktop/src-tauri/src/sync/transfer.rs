@@ -78,7 +78,7 @@ impl SyncEngine {
         // Neither uploaded nor deleted through a link (ADR-0105).
         let base = Path::new(&root.local_path);
         pending.retain(|f| {
-            !skip_linked_rel(&self.db, &root.id, base, &f.path).unwrap_or_else(|e| {
+            !skip_linked_rel(&self.db, &SystemFs, &root.id, base, &f.path).unwrap_or_else(|e| {
                 warn!("cannot check '{}' for links: {e:#}", f.path);
                 true
             })

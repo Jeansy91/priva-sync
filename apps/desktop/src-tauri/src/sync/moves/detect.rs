@@ -9,7 +9,7 @@ use unicode_normalization::UnicodeNormalization as _;
 use crate::db::{LocalDb, LocalFile, MoveOp, SyncRootEntry, SyncStatus};
 
 use super::{
-    confirms, excluded, in_other_root, in_recycle_bin, is_other_rows_file, parent_and_name, row_abs, server_known, under,
+    confirms, excluded, in_other_root, in_recycle_bin, is_other_rows_file, parent_and_name, row_abs, row_exists, row_stands, server_known, under,
 };
 use super::apply::{
     apply_move, content_arrived, holds_another_rows_file, lift, move_row, moved_with_folder, retire_arrived,
@@ -39,8 +39,10 @@ pub(in crate::sync) enum Verdict {
 /// Where the file of `row` went. Reads only.
 pub(in crate::sync) fn verdict(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFile) -> Result<Verdict> {
     let base = Path::new(&root.local_path);
-    let abs = row_abs(db, root, &row.path)?;
-    let occupied = abs.try_exists()?;
+    // Behind a link nothing of the sync folder stands.
+    let stands = row_stands(db, root, &row.path)?;
+    let occupied = row_exists(db, root, &row.path)?;
+    let abs = stands.unwrap_or_else(|| base.join(row.path.trim_start_matches('/')));
     let location = match row.file_identity.as_deref() {
         Some(id) => find(fs, base, id),
         None => Location::Unverifiable,
@@ -146,7 +148,7 @@ pub(in crate::sync) fn verdict(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEn
                         if fs.is_dehydrated(&found) {
                             return Ok(Verdict::Hold);
                         }
-                    } else if !row_abs(db, root, &child.path)?.try_exists()? || confirms(fs, child, &found) {
+                    } else if !row_exists(db, root, &child.path)? || confirms(fs, child, &found) {
                         moves.push((child.path.clone(), to));
                     }
                 }
@@ -209,8 +211,9 @@ pub(in crate::sync) fn adopt(
         if row.is_dir != is_dir || row.path == rel || under(rel, &row.path) {
             continue;
         }
-        let old = row_abs(db, root, &row.path)?;
-        if old.try_exists()? {
+        // A link at the old path, e.g. to the folder under its new name,
+        // leaves nothing there: the row's file has moved.
+        if let Some(old) = row_stands(db, root, &row.path)?.filter(|_| row_exists(db, root, &row.path).unwrap_or(true)) {
             let old_id = fs.identity(&old).ok();
             // The same entry under both names: on Windows a change of case.
             let renamed = old_id == identity
@@ -231,7 +234,7 @@ pub(in crate::sync) fn adopt(
         }
         // Found by identity and gone from its old path: the same file, even
         // if edited since.
-        let same_file = identity.is_some() && row.file_identity == identity && !old.try_exists()?;
+        let same_file = identity.is_some() && row.file_identity == identity && !row_exists(db, root, &row.path)?;
         if !is_dir && !same_file && !confirms(fs, &row, path) {
             continue;
         }
@@ -264,8 +267,11 @@ pub(in crate::sync) fn resolve_vacated(db: &LocalDb, fs: &dyn LocalFs, root: &Sy
             if !matches!(row.sync_status, SyncStatus::Disappeared | SyncStatus::PendingDelete) {
                 continue;
             }
-            // Behind a link now: forgotten, never deleted (ADR-0105).
-            if skip_linked_rel(db, &root.id, Path::new(&root.local_path), &row.path)? {
+            // Behind a link now: forgotten, never deleted (ADR-0105). Unless
+            // its file was moved away first: that is judged like any move.
+            if skip_linked_rel(db, fs, &root.id, Path::new(&root.local_path), &row.path)?
+                && db.get_file(&root.id, &row.path)?.is_none()
+            {
                 continue;
             }
             let found = match verdict(db, fs, root, &row) {
@@ -357,7 +363,7 @@ pub(in crate::sync) fn resolve_vacated(db: &LocalDb, fs: &dyn LocalFs, root: &Sy
 /// The last check before a DELETE leaves the client.
 pub(in crate::sync) fn may_delete(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFile) -> bool {
     let base = Path::new(&root.local_path);
-    if skip_linked_rel(db, &root.id, base, &row.path).unwrap_or(true) {
+    if skip_linked_rel(db, fs, &root.id, base, &row.path).unwrap_or(true) {
         return false;
     }
     if !fs.can_locate() {
@@ -461,7 +467,7 @@ fn unused_name(db: &LocalDb, root: &SyncRootEntry, path: &str) -> Result<String>
     for n in 2..1000 {
         let free = format!("{dir}/{stem} ({n}){ext}");
         if db.get_file(&root.id, &free)?.is_none()
-            && !row_abs(db, root, &free)?.try_exists()?
+            && !row_exists(db, root, &free)?
             && !ops.iter().any(|o| under(&o.from_path, &free) || under(&o.to_path, &free))
         {
             return Ok(free);

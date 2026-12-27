@@ -14,7 +14,8 @@ use anyhow::Result;
 use tracing::warn;
 use unicode_normalization::UnicodeNormalization as _;
 
-use crate::db::{LocalDb, SyncRootEntry};
+use crate::db::{LocalDb, LocalFile, SyncRootEntry};
+use super::local_fs::{find, LocalFs, Location};
 
 pub(super) fn find_root<'a>(roots: &'a [SyncRootEntry], path: &Path) -> Option<&'a SyncRootEntry> {
     roots.iter().find(|r| path.starts_with(&r.local_path))
@@ -303,32 +304,80 @@ pub(super) fn link_below(base: &Path, path: &Path) -> io::Result<Option<PathBuf>
     Ok(None)
 }
 
+/// Whether `error` says that a path is, or lies behind, a link.
+pub(super) fn is_behind_link(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<BehindLink>())
+}
+
 /// Links are not synced (ADR-0105). What rows there are at and below `link`
 /// are forgotten, so that none of them can ever be taken for a deletion: the
-/// server keeps what it has.
-fn forget_link(db: &LocalDb, root_id: &str, base: &Path, link: &Path) -> Result<()> {
+/// server keeps what it has. Not those whose file stands elsewhere in the sync
+/// folder without a row: it was moved away before the link took its place, and
+/// its row follows it.
+fn forget_link(db: &LocalDb, fs: &dyn LocalFs, root_id: &str, base: &Path, link: &Path) -> Result<()> {
     static REPORTED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
     if REPORTED.lock().is_ok_and(|mut seen| {
         seen.get_or_insert_default().insert(link.to_path_buf())
     }) {
         warn!("not synced: '{}' is a link", link.display());
     }
-    db.forget_subtree(root_id, &row_key(db, root_id, base, link)?)
+    let key = row_key(db, root_id, base, link)?;
+    let _gate = db.gate();
+    let mut rows = db.list_rows_under(root_id, &key)?;
+    rows.extend(db.get_file(root_id, &key)?);
+    // Folders before what is in them.
+    rows.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut moved_folders: Vec<String> = Vec::new();
+    let mut gone = Vec::new();
+    for row in &rows {
+        // What is in a moved folder goes with it.
+        if moved_folders.iter().any(|d| row.path.strip_prefix(d).is_some_and(|r| r.starts_with('/'))) {
+            continue;
+        }
+        if !moved_away(db, fs, root_id, base, row)? {
+            gone.push(&row.path);
+        } else if row.is_dir {
+            moved_folders.push(row.path.clone());
+        }
+    }
+    if gone.len() == rows.len() {
+        return db.forget_subtree(root_id, &key);
+    }
+    for path in gone {
+        db.delete_file_record(root_id, path)?;
+    }
+    Ok(())
 }
 
-/// Whether `path` is or lies behind a link; its rows are forgotten then.
-pub(super) fn skip_linked(db: &LocalDb, root_id: &str, base: &Path, path: &Path) -> Result<bool> {
+/// Whether the file of `row`, whose path leads through a link, is elsewhere in
+/// the sync folder and no row knows it there yet.
+fn moved_away(db: &LocalDb, fs: &dyn LocalFs, root_id: &str, base: &Path, row: &LocalFile) -> Result<bool> {
+    let Some(identity) = row.file_identity.as_deref().filter(|_| fs.can_locate()) else { return Ok(false) };
+    let Location::At(found) = find(fs, base, identity) else { return Ok(false) };
+    if !found.starts_with(base) || link_below(base, &found)?.is_some() {
+        return Ok(false);
+    }
+    Ok(db.get_file(root_id, &row_key(db, root_id, base, &found)?)?.is_none())
+}
+
+/// Whether `path` is or lies behind a link; its rows are forgotten then, see
+/// [`forget_link`].
+pub(super) fn skip_linked(
+    db: &LocalDb, fs: &dyn LocalFs, root_id: &str, base: &Path, path: &Path,
+) -> Result<bool> {
     let Some(link) = link_below(base, path)? else { return Ok(false) };
-    forget_link(db, root_id, base, &link)?;
+    forget_link(db, fs, root_id, base, &link)?;
     Ok(true)
 }
 
 /// [`skip_linked`] for a DB or server path. Other reasons for which it cannot
 /// be resolved are left to the caller.
-pub(super) fn skip_linked_rel(db: &LocalDb, root_id: &str, base: &Path, rel: &str) -> Result<bool> {
+pub(super) fn skip_linked_rel(
+    db: &LocalDb, fs: &dyn LocalFs, root_id: &str, base: &Path, rel: &str,
+) -> Result<bool> {
     let Err(e) = resolve_row_path(db, root_id, base, rel) else { return Ok(false) };
     let Some(BehindLink(link)) = e.get_ref().and_then(|e| e.downcast_ref()) else { return Ok(false) };
-    forget_link(db, root_id, base, link)?;
+    forget_link(db, fs, root_id, base, link)?;
     Ok(true)
 }
 
@@ -586,7 +635,12 @@ pub(super) fn takes_over_nfc_file(
         return Ok(false);
     }
     let own = plain_join(base, rel);
-    Ok(resolve_local_path(base, &normalised)? == own && entry_exists(&own)?)
+    match resolve_local_path(base, &normalised) {
+        Ok(found) => Ok(found == own && entry_exists(&own)?),
+        // Behind a link nothing is written anyway.
+        Err(e) if is_behind_link(&e) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// The row's file when it is still on disk under a spelling other than the one
