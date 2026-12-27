@@ -131,6 +131,7 @@ async fn run_loop(app: AppHandle, api: Arc<RwLock<ApiClient>>) {
         match connect_result {
             Ok(response) => {
                 info!("sse: verbunden mit {base_url}/api/v1/events");
+                crate::sync::set_server_unreachable(false);
                 if std::mem::take(&mut unreachable) {
                     crate::sync::connection_restored();
                     retry_waiting_now(&app, &db);
@@ -163,6 +164,7 @@ async fn run_loop(app: AppHandle, api: Arc<RwLock<ApiClient>>) {
             Err(e) => {
                 warn!("sse: connect fehlgeschlagen: {e}, retry in {:?}", backoff);
                 unreachable = true;
+                crate::sync::set_server_unreachable(true);
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(MAX_BACKOFF);
             }
