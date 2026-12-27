@@ -413,6 +413,8 @@ struct Case {
     slow:     Option<fn(&mut Case)>,
     /// The server stores the next upload, and its answer never arrives.
     unanswered: bool,
+    /// Draws for a server that is slow to store an upload.
+    lag:        Rng,
 }
 
 const FILES: [&str; 8] = ["/a", "/b", "/c", "/d/a", "/d/b", "/d/c", "/e/a", "/e/b"];
@@ -464,7 +466,7 @@ impl Case {
             others: false,
             late: Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1), keep: Rng(seed.wrapping_mul(0x9FB2_1C65_1E98_DF25) | 1),
             race: Rng(seed.wrapping_mul(0x8CB9_2BA7_2F3D_8DD7) | 1), racing: None, raced: Vec::new(), legacy: Vec::new(), struck: false,
-            slow: None, unanswered: false,
+            slow: None, unanswered: false, lag: Rng(seed.wrapping_mul(0xC6A4_A793_5BD1_E995) | 1),
             requests: Some(requests), flight: Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407) | 1),
         };
         let mut paths = FILES.to_vec();
@@ -1019,6 +1021,18 @@ impl Case {
                 }
             }
             moves::upload_starts(&self.db, "root-1", &file.path, &hash);
+            // The user goes on before the server has stored anything.
+            if self.ops.in_flight && self.lag.chance(15) {
+                self.log.push(format!("  slow upload of {}", file.path));
+                self.meddle(&file.path);
+                if self.ops.replace_folder && self.users > 0 && self.lag.chance(50) && self.replace_folder() {
+                    self.users -= 1;
+                    for _ in 0..self.lag.below(4) {
+                        self.deliver();
+                    }
+                }
+                self.in_between();
+            }
             let outcome = {
                 let mut s = self.server.lock().unwrap();
                 s.calls.push(format!("PUT {} {} If-Match {}", file.path, String::from_utf8_lossy(&content), file.server_version));
@@ -1622,8 +1636,33 @@ impl Case {
             && (self.ops.in_flight || (self.struck && self.legacy.iter().any(|p| p == path)))
     }
 
+    /// With `SIM_STRICT=1`, for one device: no conflict, and every name has
+    /// what the user last had there, here and on the server.
+    fn check_strict(&self) -> Result<(), Failure> {
+        if std::env::var_os("SIM_STRICT").is_none() || self.others {
+            return Ok(());
+        }
+        if let Some(line) = self.log.iter().find(|line| line.starts_with("CONFLICT")) {
+            return Err(format!("strict: {line}"));
+        }
+        let server: BTreeMap<String, Vec<u8>> = self.server.lock().unwrap().rows.iter()
+            .filter(|r| !r.deleted && !r.is_dir)
+            .map(|r| (r.path.clone(), r.content.clone()))
+            .collect();
+        let disk = self.disk();
+        for (side, have) in [("disk", &disk), ("server", &server)] {
+            for (path, content) in &self.intended {
+                if have.get(path).is_some_and(|c| c != content) {
+                    return Err(format!("strict: wrong content at {path} on the {side}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn check_end(&mut self) -> Result<(), Failure> {
         self.check_step()?;
+        self.check_strict()?;
         let text = |m: &BTreeMap<String, Vec<u8>>| {
             m.iter().map(|(k, v)| format!("{k}={}", String::from_utf8_lossy(v))).collect::<Vec<_>>().join(" ")
         };
@@ -1977,6 +2016,8 @@ fn edit_the_file(case: &mut Case) {
     case.events.push_back(Event::Upload("/ziel/a".into()));
 }
 
+type Act = fn(&mut Case);
+
 /// What the folder "/ziel" and its file are before the upload that is slow.
 #[derive(Debug, Clone, Copy)]
 enum Before {
@@ -1996,7 +2037,7 @@ fn an_upload_overtaken_by_the_user_leaves_no_trace() {
     let (api, _api_db) = crate::api::authed_for(serve(server.clone()), "token");
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let db = Arc::new(LocalDb::open(":memory:").unwrap());
-    let acts: [(&str, fn(&mut Case)); 7] = [
+    let acts: [(&str, Act); 7] = [
         ("folder replaced", replace_the_folder),
         ("folder replaced, two events", replace_the_folder_in_two_events),
         ("folder deleted", delete_the_folder),
