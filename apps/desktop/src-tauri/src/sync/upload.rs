@@ -12,10 +12,10 @@ use tracing::{debug, info, warn};
 use super::moves;
 use super::download::{stage_download, ExpectedContent};
 use super::failure::{
-    leave_pending_on_auth_failure, materialise_conflict, record_failure,
+    leave_pending_on_auth_failure, leave_pending_without_contact, materialise_conflict, record_failure,
     settle_upload_conflict_if_identical,
 };
-use super::retry::{with_retry_throttled, IN_USE_RETRY_SECS, REMOTE_QUOTA_RETRY_SECS};
+use super::retry::{is_connection_error, with_retry_throttled, IN_USE_RETRY_SECS, REMOTE_QUOTA_RETRY_SECS};
 use super::snapshot::{InUse, SnapshotError};
 use super::snapshot_store::SnapshotStore;
 use super::transfer_decide::{decide_upload_strategy, is_blocked_by_remote_quota};
@@ -425,6 +425,7 @@ pub(super) async fn upload_one(
                     .ok();
                 }
                 Err(e) if is_auth_failure(&e) => leave_pending_on_auth_failure(&file.path, &e),
+                Err(e) if is_connection_error(&e) => leave_pending_without_contact(&file.path, &e),
                 Err(e) => {
                     let next_attempt = file.attempt_count + 1;
                     record_failure(

@@ -15,11 +15,11 @@ use tauri::Emitter;
 use tracing::{debug, info, warn};
 
 use super::engine_placeholders::record_dirty_dirs;
-use super::failure::{leave_pending_on_auth_failure, record_failure};
+use super::failure::{leave_pending_on_auth_failure, leave_pending_without_contact, record_failure};
 use super::local_fs::SystemFs;
 use super::moves;
 use super::paths::skip_linked_rel;
-use super::retry::with_retry_throttled;
+use super::retry::{is_connection_error, with_retry_throttled};
 use super::snapshot;
 use super::transfer_decide::{
     decide_upload_action, probe_row, upload_is_settled, LocalPresence, UploadAction,
@@ -601,6 +601,7 @@ impl SyncEngine {
                                 info!("created remote directory: {}", file.path);
                             }
                             Err(e) if is_auth_failure(&e) => leave_pending_on_auth_failure(&file.path, &e),
+                            Err(e) if is_connection_error(&e) => leave_pending_without_contact(&file.path, &e),
                             Err(e) => {
                                 let next_attempt = file.attempt_count + 1;
                                 record_failure(
@@ -673,6 +674,7 @@ impl SyncEngine {
                                 })).ok();
                             }
                             Err(e) if is_auth_failure(&e) => leave_pending_on_auth_failure(&file.path, &e),
+                            Err(e) if is_connection_error(&e) => leave_pending_without_contact(&file.path, &e),
                             Err(e) => {
                                 let next_attempt = file.attempt_count + 1;
                                 record_failure(
@@ -841,6 +843,7 @@ impl SyncEngine {
             }
             Ok(_) => {}
             Err(e) if is_auth_failure(&e) => leave_pending_on_auth_failure(&folder.path, &e),
+            Err(e) if is_connection_error(&e) => leave_pending_without_contact(&folder.path, &e),
             Err(e) => {
                 record_failure(
                     "delete", "delete", &folder.path, &e, folder.attempt_count + 1,

@@ -132,6 +132,7 @@ async fn run_loop(app: AppHandle, api: Arc<RwLock<ApiClient>>) {
             Ok(response) => {
                 info!("sse: verbunden mit {base_url}/api/v1/events");
                 if std::mem::take(&mut unreachable) {
+                    crate::sync::connection_restored();
                     retry_waiting_now(&app, &db);
                 }
                 let connected_at = std::time::Instant::now();
@@ -173,14 +174,12 @@ async fn run_loop(app: AppHandle, api: Arc<RwLock<ApiClient>>) {
 /// than at the end of its backoff. The uploads run at their usual concurrency.
 fn retry_waiting_now(app: &AppHandle, db: &crate::db::LocalDb) {
     match db.expire_retry_waits() {
-        Ok(0) => {}
-        Ok(n) => {
-            info!("sse: server reachable again, retrying {n} failed file(s) now");
-            if let Some(notify) = app.try_state::<Arc<Notify>>() {
-                notify.notify_one();
-            }
-        }
+        Ok(n) => info!("sse: server reachable again, {n} failed file(s) due now"),
         Err(e) => warn!("cannot reset the retry waits: {e:#}"),
+    }
+    // Also without a failed row: an outage leaves the rows pending.
+    if let Some(notify) = app.try_state::<Arc<Notify>>() {
+        notify.notify_one();
     }
 }
 

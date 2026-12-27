@@ -75,3 +75,17 @@ vergleichen und nichts neu zu lesen.
 - Bekannter Restpunkt: Das Ende jedes 2000-Zeilen-Batches
   (`UPLOAD_BATCH_LIMIT`) bleibt eine Barriere. Eine Datei im Retry-Backoff
   verzögert weiterhin den nächsten Zyklus, aber nur einmal je Batch.
+
+## Nachtrag: Störungen der Verbindung
+
+Nach 6 Minuten Serverstörung begann der Upload erst 396 s nach der Rückkehr:
+Die Dateien warteten in der Retry-Pause, der Batch lief so lange weiter.
+
+- Meldet die SSE-Verbindung den Server nach Fehlversuchen wieder, enden alle
+  Retry-Pausen sofort und ein Zyklus startet. Ein so verkürzter Versuch zählt
+  in der Stufenfolge nicht mit (höchstens 10 Mal), damit eine flatternde
+  Verbindung die Versuche nicht aufbraucht.
+- Ohne Kontakt (keine Verbindung, HTTP 502/503/504) wartet ein Upload oder
+  Löschen höchstens 30 s je Pause und gibt danach auf. Die Zeile bleibt fällig,
+  der Versuch zählt nicht für die Datei. Alle anderen Fehler behalten die
+  Stufen.
