@@ -11,6 +11,14 @@ use rusqlite::{params, OptionalExtension};
 use super::files::{escape_like, rename_rows};
 use super::{LocalDb, LocalFile, SyncStatus, LOCAL_FILE_COLUMNS};
 
+/// See [`LocalDb::note_unclaimed`].
+pub struct Unclaimed {
+    pub path:       String,
+    pub hash:       Vec<u8>,
+    pub version:    i64,
+    pub created_at: i64,
+}
+
 /// One operation the server still has to perform, or whose placeholders still
 /// have to be re-pointed (`remote_done`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,6 +357,41 @@ impl LocalDb {
             params![root_id, path, hash, version],
         )?;
         Ok(())
+    }
+
+    /// Note an upload of the content `hash` to `path` whose result no row holds:
+    /// `version` -1 while it is unanswered.
+    pub fn note_unclaimed(&self, root_id: &str, path: &str, hash: &[u8], version: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO local_unclaimed (sync_root_id, path, hash, version) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (sync_root_id, path, hash)
+             DO UPDATE SET version = excluded.version, created_at = unixepoch()",
+            params![root_id, path, hash, version],
+        )?;
+        Ok(())
+    }
+
+    pub fn drop_unclaimed(&self, root_id: &str, path: &str, hash: &[u8]) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM local_unclaimed WHERE sync_root_id = ?1 AND path = ?2 AND hash = ?3",
+            params![root_id, path, hash],
+        )?;
+        Ok(())
+    }
+
+    /// Oldest first.
+    pub fn list_unclaimed(&self, root_id: &str) -> Result<Vec<Unclaimed>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT path, hash, version, created_at FROM local_unclaimed
+             WHERE sync_root_id = ?1 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map(params![root_id], |r| {
+            Ok(Unclaimed { path: r.get(0)?, hash: r.get(1)?, version: r.get(2)?, created_at: r.get(3)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The version a journaled delete sends.

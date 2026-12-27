@@ -64,8 +64,11 @@ pub(super) use journal::{
     InFlight,
     is_held,
     now_held,
+    own_upload,
     record_upload,
     Recorded,
+    upload_refused,
+    upload_starts,
 };
 #[cfg(windows)]
 pub(crate) use placeholders::claim_online_only_files;

@@ -88,13 +88,27 @@ pub(in crate::sync) fn record_upload(
 ) -> Result<Option<Recorded>> {
     let _gate = db.gate();
     let newer = sent.newer(db, root_id)?;
+    // Folders are sent with no content.
+    if !hash.is_empty() {
+        db.drop_unclaimed(root_id, path, hash)?;
+    }
     // Deleted while it was on its way: the delete means what has just arrived.
+    let mut deleted = false;
     for (i, op) in newer.iter().enumerate() {
         if op.is_delete && !op.is_dir && unfollow(&newer[..i], &op.from_path) == path {
             db.set_move_version(op.id, version)?;
+            deleted = true;
         }
     }
-    let Some(now) = stands_at(&newer, path) else { return Ok(None) };
+    // What arrived and no row or journal entry stands for is the server's
+    // alone: to be removed there, or replaced by what has the name now.
+    let unclaimed = || -> Result<Option<Recorded>> {
+        if !deleted && !hash.is_empty() {
+            db.note_unclaimed(root_id, path, hash, version)?;
+        }
+        Ok(None)
+    };
+    let Some(now) = stands_at(&newer, path) else { return unclaimed() };
     // A new file, renamed or deleted on its way there: no move or delete was
     // journaled for it, as the server did not have it then.
     if now == path && sent.unknown && !hash.is_empty() {
@@ -102,7 +116,7 @@ pub(in crate::sync) fn record_upload(
             return Ok(recorded);
         }
     }
-    let Some(row) = db.get_file(root_id, &now)? else { return Ok(None) };
+    let Some(row) = db.get_file(root_id, &now)? else { return unclaimed() };
     // In sync only if the file there is still the one sent, as it was staged.
     // A row the journal has taken elsewhere may be another file's than the one
     // sent: that of a file renamed away while the new one was not staged yet.
@@ -123,6 +137,37 @@ pub(in crate::sync) fn record_upload(
         db.set_server_state(root_id, &now, hash, version)?;
     }
     Ok(Some(Recorded { path: now, clean }))
+}
+
+/// The content `hash` is about to be sent to `path`. Until the server has
+/// answered, it may have it there without anything here saying so.
+pub(in crate::sync) fn upload_starts(db: &LocalDb, root_id: &str, path: &str, hash: &[u8]) {
+    if let Err(e) = db.note_unclaimed(root_id, path, hash, -1) {
+        warn!("cannot note the upload of '{path}': {e:#}");
+    }
+}
+
+/// The server has certainly not taken it.
+pub(in crate::sync) fn upload_refused(db: &LocalDb, root_id: &str, path: &str, hash: &[u8]) {
+    if let Err(e) = db.drop_unclaimed(root_id, path, hash) {
+        warn!("cannot drop the note on the upload of '{path}': {e:#}");
+    }
+}
+
+/// An upload was refused over what the server has at `path`: whether that is
+/// content this client sent itself. Then the row learns its version and the
+/// next upload replaces it; there is no conflict with oneself.
+pub(in crate::sync) fn own_upload(db: &LocalDb, root_id: &str, path: &str, server_hash: &str, version: i64) -> Result<bool> {
+    let _gate = db.gate();
+    let Some(sent) = db.list_unclaimed(root_id)?.into_iter()
+        .find(|u| u.path == path && hex::encode(&u.hash) == server_hash)
+    else { return Ok(false) };
+    if db.get_file(root_id, path)?.is_none() {
+        return Ok(false);
+    }
+    db.set_server_state(root_id, path, &sent.hash, version)?;
+    db.drop_unclaimed(root_id, path, &sent.hash)?;
+    Ok(true)
 }
 
 /// The first upload of a file has been answered and the file is not at `path`
@@ -301,6 +346,8 @@ pub(in crate::sync) fn now_held(db: &LocalDb, root_id: &str, path: &str) -> bool
 /// apply server state to rows that already stand at their new paths.
 pub(in crate::sync) fn has_remote_work(db: &LocalDb, root_id: &str) -> bool {
     db.list_moves(root_id).map_or(true, |ops| ops.iter().any(|o| !o.remote_done))
+        // A pull would bring back what an overtaken upload left there.
+        || db.list_unclaimed(root_id).map_or(true, |u| u.iter().any(|u| u.version >= 0))
 }
 
 /// The journal after `op`, as it is now.

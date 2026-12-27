@@ -408,6 +408,11 @@ struct Case {
     legacy:   Vec<String>,
     struck:   bool,
     log:      Vec<String>,
+    /// What the user does while the server is still busy with the next upload:
+    /// it takes effect there only afterwards.
+    slow:     Option<fn(&mut Case)>,
+    /// The server stores the next upload, and its answer never arrives.
+    unanswered: bool,
 }
 
 const FILES: [&str; 8] = ["/a", "/b", "/c", "/d/a", "/d/b", "/d/c", "/e/a", "/e/b"];
@@ -459,6 +464,7 @@ impl Case {
             others: false,
             late: Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1), keep: Rng(seed.wrapping_mul(0x9FB2_1C65_1E98_DF25) | 1),
             race: Rng(seed.wrapping_mul(0x8CB9_2BA7_2F3D_8DD7) | 1), racing: None, raced: Vec::new(), legacy: Vec::new(), struck: false,
+            slow: None, unanswered: false,
             requests: Some(requests), flight: Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407) | 1),
         };
         let mut paths = FILES.to_vec();
@@ -1006,11 +1012,22 @@ impl Case {
             }
             let sent = moves::in_flight(&self.db, "root-1", &file.path, self.fs.identity(&path).ok());
             let identity = self.fs.identity(&path).ok();
+            if let Some(act) = self.slow.take() {
+                act(self);
+                while !self.events.is_empty() {
+                    self.deliver();
+                }
+            }
+            moves::upload_starts(&self.db, "root-1", &file.path, &hash);
             let outcome = {
                 let mut s = self.server.lock().unwrap();
                 s.calls.push(format!("PUT {} {} If-Match {}", file.path, String::from_utf8_lossy(&content), file.server_version));
                 s.upload(&file.path, &content, file.server_version)
             };
+            if std::mem::take(&mut self.unanswered) {
+                self.log.push(format!("  no answer for {}", file.path));
+                continue;
+            }
             self.in_between();
             self.meddle(&file.path);
             if outcome.is_ok() && !(path.is_file() && self.fs.identity(&path).ok() == identity) {
@@ -1040,7 +1057,10 @@ impl Case {
                         == Some(file.path.clone());
                     if still && server_hash == hex::encode(&hash) {
                         self.db.set_synced_with_version("root-1", &file.path, &hash, version).unwrap();
+                    } else if moves::own_upload(&self.db, "root-1", &file.path, &server_hash, version).unwrap() {
+                        self.log.push(format!("  own content at {}, sending again", file.path));
                     } else {
+                        moves::upload_refused(&self.db, "root-1", &file.path, &hash);
                         self.log.push(format!("CONFLICT uploading {} (server at {version})", file.path));
                     }
                 }
@@ -1751,6 +1771,43 @@ impl Case {
             self.deliver();
             self.check_step()?;
         }
+        self.settle().await
+    }
+
+    async fn overtaken(&mut self, before: Before, act: fn(&mut Case), unanswered: bool) -> Result<(), Failure> {
+        self.seed_file("/quelle/a", b"moved");
+        match before {
+            Before::BothThere => {
+                self.seed_file("/ziel/a", b"first");
+                // With its bytes here, to be edited.
+                self.fs.dehydrated.lock().unwrap().remove(&self.fs.identity(&self.abs("/ziel/a")).unwrap());
+                self.write("/ziel/a", b"old");
+            }
+            Before::NewFolder => {
+                std::fs::create_dir(self.abs("/ziel")).unwrap();
+                self.upload_event("/ziel");
+                self.upload().await;
+                self.write("/ziel/a", b"old");
+            }
+            Before::Nothing => self.write("/ziel/a", b"old"),
+        }
+        self.intended.insert("/ziel/a".into(), b"old".to_vec());
+        self.upload_event("/ziel/a");
+        self.slow = Some(act);
+        self.unanswered = unanswered;
+        self.upload().await;
+        if self.slow.is_some() {
+            return Err("the upload never started".into());
+        }
+        self.settle().await?;
+        match self.log.iter().find(|line| line.starts_with("CONFLICT")) {
+            Some(line) => Err(format!("one device only, and {line}")),
+            None => Ok(()),
+        }
+    }
+
+    /// Run the client until nothing changes any more, then judge the result.
+    async fn settle(&mut self) -> Result<(), Failure> {
         self.log.push("settle".into());
         let mut before = self.state();
         for round in 0..14 {
@@ -1860,6 +1917,117 @@ fn a_folder_renamed_behind_a_link_moves_like_any_other() {
     }
     failures.sort_by_key(|f| f.1.lines().count());
     assert!(failures.is_empty(), "{} failed, seed {}: {}", failures.len(), failures[0].0, failures[0].1);
+}
+
+/// Delete the folder "/ziel" and give "/quelle" its name, as reported by the
+/// watcher while the upload of "/ziel/a" is still on its way.
+fn replace_the_folder(case: &mut Case) {
+    case.log.push("user: replace folder /ziel by /quelle".into());
+    case.intended.remove("/ziel/a");
+    std::fs::rename(case.abs("/ziel"), case.deleted.path().join("ziel")).unwrap();
+    let content = case.intended.remove("/quelle/a").unwrap();
+    case.intended.insert("/ziel/a".into(), content);
+    std::fs::rename(case.abs("/quelle"), case.abs("/ziel")).unwrap();
+    case.events.push_back(Event::Deleted("/ziel/a".into()));
+    case.events.push_back(Event::Deleted("/ziel".into()));
+    case.events.push_back(Event::Renamed("/quelle".into(), "/ziel".into()));
+}
+
+/// [`replace_the_folder`], the rename reported as Windows may: as two events.
+fn replace_the_folder_in_two_events(case: &mut Case) {
+    replace_the_folder(case);
+    case.events.pop_back();
+    case.events.push_back(Event::Deleted("/quelle".into()));
+    case.events.push_back(Event::Came("/ziel".into()));
+}
+
+fn delete_the_folder(case: &mut Case) {
+    case.log.push("user: delete folder /ziel".into());
+    case.intended.remove("/ziel/a");
+    std::fs::rename(case.abs("/ziel"), case.deleted.path().join("ziel")).unwrap();
+    case.events.push_back(Event::Deleted("/ziel/a".into()));
+    case.events.push_back(Event::Deleted("/ziel".into()));
+}
+
+fn delete_the_file(case: &mut Case) {
+    case.log.push("user: delete /ziel/a".into());
+    case.discard("/ziel/a");
+    case.intended.remove("/ziel/a");
+    case.events.push_back(Event::Deleted("/ziel/a".into()));
+}
+
+fn rename_the_file(case: &mut Case) {
+    case.log.push("user: rename /ziel/a /ziel/b".into());
+    case.rename("/ziel/a", "/ziel/b");
+    case.events.push_back(Event::Renamed("/ziel/a".into(), "/ziel/b".into()));
+}
+
+fn replace_the_file(case: &mut Case) {
+    delete_the_file(case);
+    case.log.push("user: create /ziel/a again".into());
+    case.write("/ziel/a", b"newest");
+    case.intended.insert("/ziel/a".into(), b"newest".to_vec());
+    case.events.push_back(Event::Upload("/ziel/a".into()));
+}
+
+fn edit_the_file(case: &mut Case) {
+    case.log.push("user: edit /ziel/a".into());
+    case.write("/ziel/a", b"newest");
+    case.intended.insert("/ziel/a".into(), b"newest".to_vec());
+    case.events.push_back(Event::Upload("/ziel/a".into()));
+}
+
+/// What the folder "/ziel" and its file are before the upload that is slow.
+#[derive(Debug, Clone, Copy)]
+enum Before {
+    /// Neither is on the server, and the folder is not staged.
+    Nothing,
+    /// The folder is made there first.
+    NewFolder,
+    /// Both are on the server, the upload is an edit.
+    BothThere,
+}
+
+/// The upload of "/ziel/a" takes effect only after the user has gone on: the
+/// server ends with what the user has, and nothing is taken for a conflict.
+#[test]
+fn an_upload_overtaken_by_the_user_leaves_no_trace() {
+    let server = Shared::default();
+    let (api, _api_db) = crate::api::authed_for(serve(server.clone()), "token");
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let db = Arc::new(LocalDb::open(":memory:").unwrap());
+    let acts: [(&str, fn(&mut Case)); 7] = [
+        ("folder replaced", replace_the_folder),
+        ("folder replaced, two events", replace_the_folder_in_two_events),
+        ("folder deleted", delete_the_folder),
+        ("file deleted", delete_the_file),
+        ("file renamed", rename_the_file),
+        ("file replaced", replace_the_file),
+        ("file edited", edit_the_file),
+    ];
+    let mut failures = Vec::new();
+    for (name, act) in acts {
+        for before in [Before::Nothing, Before::NewFolder, Before::BothThere] {
+            for unanswered in [false, true] {
+                for seed in 0..4 {
+                    let mut case = Case::new(seed, db.clone(), api.clone(), server.clone(), Ops::default());
+                    case.start();
+                    let outcome = runtime.block_on(case.overtaken(before, act, unanswered));
+                    if let Err(why) = outcome {
+                        let calls = server.lock().unwrap().calls.join("\n  ");
+                        failures.push(format!(
+                            "{name}, {before:?}, unanswered {unanswered}, seed {seed}: {why}\n  {}\n server:\n  {calls}",
+                            case.log.join("\n  "),
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let first: Vec<String> = failures.iter().map(|f| f.lines().next().unwrap_or("").to_string()).collect();
+    failures.sort_by_key(|f| f.lines().count());
+    assert!(failures.is_empty(), "{} failed\n{}\n\n{}", failures.len(), first.join("\n"), failures[0]);
 }
 
 /// Seeds that once lost a file, far beyond the range run every time.

@@ -9,13 +9,14 @@ use tracing::{info, warn};
 use unicode_normalization::UnicodeNormalization as _;
 
 use crate::api::{AuthedApi, FileStatEntry, MoveOutcome};
-use crate::db::{LocalDb, MoveOp, SyncRootEntry, SyncStatus};
+use crate::db::{LocalDb, MoveOp, SyncRootEntry, SyncStatus, Unclaimed};
 
 use super::{blocking, is_other_rows_file, parent_and_name, row_abs, row_stands, under};
 use super::content::{is_other_file, mark_all, mark_in_place, may_mark_in_sync, warn_once};
 use super::detect::{Delete, spare_replaced};
 use super::journal::{
     fate, fold_away, follow, has_remote_work, later_than, moved_entry, moved_on_server, overlaps, rebased, take_name,
+    unfollow,
 };
 use super::super::local_fs::LocalFs;
 use super::super::paths::is_safe_server_path;
@@ -196,11 +197,111 @@ async fn source_is_ours(
     }
 }
 
+/// How long an upload without an answer is looked for: a slow server may
+/// still store it.
+const UNANSWERED_SECS: i64 = 3600;
+
+/// Deal with uploads that no row holds the result of. What the server has of
+/// them is this client's own: a row at the name takes it over, so that its
+/// upload replaces it; a journaled delete sends its version; else it is deleted
+/// there. Anything changed by someone else since stays.
+async fn settle_unclaimed(db: &Arc<LocalDb>, api: &AuthedApi, root: &SyncRootEntry) -> Result<()> {
+    let entries = db.list_unclaimed(&root.id)?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let paths: Vec<String> = entries.iter().map(|u| u.path.clone()).collect();
+    let mut stats = Vec::new();
+    for chunk in paths.chunks(500) {
+        stats.extend(stat(api, root, chunk).await?);
+    }
+    let now = chrono::Utc::now().timestamp();
+    for sent in entries {
+        let ours = live(&stats, &sent.path).filter(|s| {
+            !s.is_dir
+                && s.content_hash == hex::encode(&sent.hash)
+                && (sent.version < 0 || s.server_version == sent.version)
+        });
+        let Some(there) = ours else {
+            if sent.version >= 0 || now - sent.created_at > UNANSWERED_SECS {
+                db.drop_unclaimed(&root.id, &sent.path, &sent.hash)?;
+            }
+            continue;
+        };
+        if !claim_upload(db, root, &sent, there.server_version)? {
+            info!("'{}' was overtaken while it was uploaded, removing it on the server", sent.path);
+            let version = there.server_version;
+            let path = &sent.path;
+            // Refused: changed there since, and theirs stays.
+            api.call(|snap| async move {
+                snap.delete_file(&root.server_root_id, path, version, root.is_mount()).await
+            })
+            .await?;
+            remove_unclaimed_folders(db, api, root, path).await?;
+        }
+        db.drop_unclaimed(&root.id, &sent.path, &sent.hash)?;
+    }
+    Ok(())
+}
+
+/// Let a row or a journal entry stand for what the server has of `sent`.
+fn claim_upload(db: &LocalDb, root: &SyncRootEntry, sent: &Unclaimed, version: i64) -> Result<bool> {
+    let _gate = db.gate();
+    let owed: Vec<MoveOp> = db.list_moves(&root.id)?.into_iter().filter(|o| !o.remote_done).collect();
+    let here = match fate(&owed, &sent.path) {
+        Ok(here) => here,
+        Err(_) => {
+            let delete = owed.iter().enumerate()
+                .find(|(i, o)| o.is_delete && !o.is_dir && follow(&owed[..*i], &sent.path) == o.from_path);
+            let Some((_, delete)) = delete else { return Ok(false) };
+            db.set_move_version(delete.id, version)?;
+            return Ok(true);
+        }
+    };
+    // Another entry moving onto the name: the row there is that one's.
+    if unfollow(&owed, &here) != sent.path || db.get_file(&root.id, &here)?.is_none_or(|r| r.is_dir) {
+        return Ok(false);
+    }
+    db.set_server_state(&root.id, &here, &sent.hash, version)?;
+    Ok(true)
+}
+
+/// The folders the server made for an upload that has been removed again, where
+/// nothing here is that folder: they would come back with the next pull, or
+/// stand in the way of a folder moving to the name.
+async fn remove_unclaimed_folders(
+    db: &LocalDb, api: &AuthedApi, root: &SyncRootEntry, path: &str,
+) -> Result<()> {
+    let mut dir = parent_and_name(path).0;
+    while !dir.is_empty() {
+        let claimed = {
+            let _gate = db.gate();
+            let owed: Vec<MoveOp> = db.list_moves(&root.id)?.into_iter().filter(|o| !o.remote_done).collect();
+            fate(&owed, dir).is_ok_and(|to| to != dir)
+                || (unfollow(&owed, dir) == dir
+                    && (db.get_file(&root.id, dir)?.is_some()
+                        || row_stands(db, root, dir)?.is_some_and(|p| p.is_dir())))
+        };
+        if claimed || !server_folder_is_empty(api, root, dir).await? {
+            break;
+        }
+        api.call(|snap| async move { snap.delete_file(&root.server_root_id, dir, -1, root.is_mount()).await })
+            .await?;
+        dir = parent_and_name(dir).0;
+    }
+    Ok(())
+}
+
 /// Send the owed operations in order, stopping at the first that has to be
 /// retried, then re-point the placeholders of everything that moved.
 pub(in crate::sync) async fn execute_moves(
     db: &Arc<LocalDb>, api: &AuthedApi, fs: &Arc<dyn LocalFs>, root: &SyncRootEntry,
 ) -> Result<()> {
+    // Before any move: those would find these in their way.
+    if let Err(e) = settle_unclaimed(db, api, root).await {
+        warn!("cannot settle overtaken uploads, retrying later: {e:#}");
+        return Ok(());
+    }
     loop {
         let ops = db.list_moves(&root.id)?;
         let Some(i) = ops.iter().position(|o| !o.remote_done) else { break };

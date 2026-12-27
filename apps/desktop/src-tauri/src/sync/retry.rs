@@ -83,6 +83,13 @@ pub(crate) fn connection_restored() {
     RECONNECTS.send_modify(|n| *n += 1);
 }
 
+/// Whether a failed upload may be on the server all the same: everything but
+/// a request that never left and an answer that refuses it.
+pub(super) fn may_have_arrived(e: &anyhow::Error) -> bool {
+    let unsent = e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_connect));
+    !unsent && is_transient_error(e)
+}
+
 /// Whether the failure says nothing about the file, so that it is not counted
 /// as one of its attempts: no connection, or, while the server cannot be
 /// reached at all, a timeout or a 5xx. With the server reachable, a gateway

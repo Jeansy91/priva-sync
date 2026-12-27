@@ -15,7 +15,7 @@ use super::failure::{
     leave_pending_on_auth_failure, leave_pending_without_contact, materialise_conflict, record_failure,
     settle_upload_conflict_if_identical,
 };
-use super::retry::{is_connection_error, with_retry_throttled, IN_USE_RETRY_SECS, REMOTE_QUOTA_RETRY_SECS};
+use super::retry::{is_connection_error, may_have_arrived, with_retry_throttled, IN_USE_RETRY_SECS, REMOTE_QUOTA_RETRY_SECS};
 use super::snapshot::{InUse, SnapshotError};
 use super::snapshot_store::SnapshotStore;
 use super::transfer_decide::{decide_upload_strategy, is_blocked_by_remote_quota};
@@ -174,6 +174,8 @@ pub(super) async fn upload_one(
             let _ = cloud_files::mark_syncing(local_path);
 
             let path = file.path.clone();
+            let hash_sent = snapshot.hash.clone();
+            moves::upload_starts(db, root_id, &path, &hash_sent);
             // Every read below comes from the snapshot (ADR-0077);
             // `local_path` stays the real file for the conflict path.
             let src = snapshot.path().to_path_buf();
@@ -305,6 +307,10 @@ pub(super) async fn upload_one(
                 snapshot.remove_on_drop();
             }
 
+            if outcome_result.as_ref().is_err_and(|e| !may_have_arrived(e)) {
+                moves::upload_refused(db, root_id, &path, &hash_sent);
+            }
+
             match outcome_result {
                 Ok(crate::api::UploadOutcome::Uploaded(resp)) => {
                     // The watcher went on while the upload was in flight: the
@@ -348,6 +354,7 @@ pub(super) async fn upload_one(
                     server_hash,
                 ) =>
                 {
+                    moves::upload_refused(db, root_id, &path, &hash_sent);
                     mark(db, root_id, local_path, &file.path);
                     info!(
                         "upload conflict on '{}' had identical content — \
@@ -355,11 +362,18 @@ pub(super) async fn upload_one(
                         file.path, server_version
                     );
                 }
+                Ok(crate::api::UploadOutcome::Conflict { server_version, ref server_hash, .. })
+                    if moves::own_upload(db, root_id, &path, server_hash, server_version).unwrap_or(false) =>
+                {
+                    moves::upload_refused(db, root_id, &path, &hash_sent);
+                    info!("'{path}' is version {server_version} from an upload of this client, sending again");
+                }
                 Ok(crate::api::UploadOutcome::Conflict {
                     server_version,
                     server_hash,
                     conflict_path: server_conflict_path,
                 }) => {
+                    moves::upload_refused(db, root_id, &path, &hash_sent);
                     // Server has a newer version — create a conflict copy of
                     // the local file and download the server's version.
                     warn!(
