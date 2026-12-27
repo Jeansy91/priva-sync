@@ -266,6 +266,17 @@ const MIGRATIONS: &[Migration] = &[
             ALTER TABLE local_moves ADD COLUMN mtime INTEGER NOT NULL DEFAULT 0;
         ",
     },
+    Migration {
+        version: 22,
+        description: "index that answers the sweeps over a whole root without reading its rows",
+        // Every cycle walks all paths of a root in order: for the bulk upload
+        // lane, and on eager roots for the online-only files. Without the
+        // columns those filter on, each row costs a page read of the table.
+        sql: "
+            CREATE INDEX IF NOT EXISTS idx_local_files_listing
+                ON local_files(sync_root_id, path, sync_status, is_dir, priority, next_retry_at);
+        ",
+    },
 ];
 
 /// Inspect an existing database that predates the migration system and return

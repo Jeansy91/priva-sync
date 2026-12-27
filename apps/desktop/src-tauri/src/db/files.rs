@@ -46,22 +46,37 @@ fn pending_lane(
     limit:        usize,
     priority:     i64,
 ) -> Result<Vec<LocalFile>> {
-    let sql = format!(
-        "SELECT {LOCAL_FILE_COLUMNS}
-         FROM local_files
-         WHERE sync_root_id = ?1
-           AND priority = {priority}
-           AND {DUE_PENDING}
-         ORDER BY path
-         LIMIT ?3"
-    );
-    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut stmt = conn.prepare_cached(&pending_lane_sql(priority))?;
     let rows = stmt.query_map(
         params![sync_root_id, now, limit as i64],
         LocalFile::from_row,
     )?;
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
+
+fn pending_lane_sql(priority: i64) -> String {
+    // The live lane has its partial index. For the bulk lane SQLite would pick
+    // the primary key and read every row of the root to find the due ones.
+    let index = if priority == PRIORITY_BULK { "INDEXED BY idx_local_files_listing" } else { "" };
+    format!(
+        "SELECT {LOCAL_FILE_COLUMNS}
+         FROM local_files {index}
+         WHERE sync_root_id = ?1
+           AND priority = {priority}
+           AND {DUE_PENDING}
+         ORDER BY path
+         LIMIT ?3"
+    )
+}
+
+const LIST_FILE_PATHS_AFTER: &str =
+    "SELECT path FROM local_files
+      WHERE sync_root_id = ?1
+        AND path > ?2
+        AND is_dir = 0
+        AND sync_status != 'pending_delete'
+      ORDER BY path
+      LIMIT ?3";
 
 /// Escape a path for use as a literal prefix inside a SQL `LIKE` pattern
 /// (paired with `ESCAPE '\'` at the call site).
@@ -448,15 +463,7 @@ impl LocalDb {
         limit:        usize,
     ) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT path FROM local_files
-              WHERE sync_root_id = ?1
-                AND path > ?2
-                AND is_dir = 0
-                AND sync_status != 'pending_delete'
-              ORDER BY path
-              LIMIT ?3"
-        )?;
+        let mut stmt = conn.prepare(LIST_FILE_PATHS_AFTER)?;
         let rows = stmt.query_map(
             params![sync_root_id, after, limit as i64],
             |r| r.get::<_, String>(0),
@@ -1866,6 +1873,26 @@ mod tests {
 
         db.set_synced("r1", "/docs/deep/waiting.txt", b"h").unwrap();
         assert!(!db.has_unsynced_under("r1", "/docs").unwrap());
+    }
+
+    // Both run every cycle over a whole root; going through the table instead
+    // of the index reads one page per tracked file.
+    #[test]
+    fn the_sweeps_over_a_root_go_through_the_listing_index() {
+        let db = test_db();
+        let conn = db.conn.lock().unwrap();
+        let plan = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let nothing = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
+            let steps: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(nothing), |r| r.get(3))
+                .unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            steps.join("; ")
+        };
+        let paths = plan(super::LIST_FILE_PATHS_AFTER);
+        assert!(paths.contains("COVERING INDEX idx_local_files_listing"), "{paths}");
+        let lane = plan(&super::pending_lane_sql(super::PRIORITY_BULK));
+        assert!(lane.contains("INDEX idx_local_files_listing"), "{lane}");
     }
 
     #[test]
