@@ -443,6 +443,30 @@ Hat eine Zeile ungemeldet die Identität einer neuen Datei an ihrem Pfad
 übernommen, während ihr Upload aussteht, und wird die Online-Datei, die den
 Pfad noch nennt, anderswo gefunden, gehört die Zeile wieder ihr (`claim`).
 
+## Nachtrag: ein überholter Upload bleibt nicht am Server liegen
+
+Ein Ordner wurde gelöscht, während eine große Datei daraus hochlud, und ein
+anderer bekam seinen Namen. Der Server speicherte die alte Datei erst danach,
+keine Zeile stand mehr für sie, sie blieb dort liegen. Der Ordner-Move traf auf
+sie, die alte Fassung gewann, die neue wurde zur `.conflict`-Kopie.
+
+Jeder Upload wird deshalb vor dem Senden notiert (`local_unclaimed`: Pfad,
+Hash, Version; `-1` ohne Antwort), bis eine Zeile oder ein Lösch-Auftrag für
+ihn steht. Was übrig ist, wird vor den Moves erledigt:
+
+- Liegt am Server unter dem Pfad nicht dieser Inhalt in dieser Version, hat
+  jemand anderes geschrieben: nichts tun. Ohne Antwort wird eine Stunde lang
+  nachgesehen, ein langsamer Server kann noch speichern.
+- Steht unter dem Namen eine eigene Zeile, übernimmt sie Hash und Version, ihr
+  Upload ersetzt die Fassung mit `If-Match`. Ein Lösch-Auftrag bekommt die
+  Version.
+- Sonst DELETE mit `If-Match`, danach die leeren Ordner darüber, für die hier
+  nichts steht.
+
+Trifft ein Upload auf einen Konflikt mit selbst gesendetem Inhalt, übernimmt
+die Zeile dessen Version, statt eine Konfliktkopie anzulegen. Der Pull wartet,
+solange ein beantworteter, überholter Upload offen ist.
+
 ## Bekannte Grenzen
 
 - Verschwindet ein Ordner, der keine eigene Ordnerzeile hat, bemerkt der Walk die
