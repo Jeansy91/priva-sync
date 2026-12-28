@@ -25,6 +25,12 @@ dem Server waren, gingen dabei ohne Kopie verloren.
   ebenfalls Reparse Points, tragen aber keinen solchen Tag.
 - Zeilen an und unter einer Verknüpfung werden vergessen, nicht als gelöscht
   behandelt. Der Server behält, was er hat. Gemeldet wird im Log.
+- Ausnahme: Liegt die Datei einer solchen Zeile (nach Dateiidentität) anderswo
+  im Sync-Ordner und kennt sie dort noch keine Zeile, wurde sie verschoben,
+  bevor die Verknüpfung ihren Platz einnahm. Die Zeile bleibt und zieht mit
+  ([ADR-0101](0101-verschieben-von-online-dateien-und-offene-move-auftraege.md)).
+- Für das Nachsehen, ob am Platz einer Zeile etwas steht, gilt hinter einer
+  Verknüpfung: nichts. Eine einzelne Verknüpfung bricht keinen Durchgang ab.
 - Ein Verschwinden ohne Zeile wird nicht mehr als Löschung vorgemerkt, auch
   nicht ohne Auffinden über die Dateiidentität (Linux, macOS). Sonst würde das
   Entfernen einer Verknüpfung den gleichnamigen Ordner auf dem Server löschen.

@@ -90,12 +90,29 @@ fn nothing_the_server_asks_for_goes_through_a_link() {
     assert!(apply_server_dir_entry(&s.db, &s.root, &entry).is_err());
     assert!(!s.outside.join("new").exists());
     assert!(resolve_local_path(&s.base, "/link/a.txt").is_err());
-    assert!(skip_linked_rel(&s.db, "r1", &s.base, "/link/a.txt").unwrap());
+    assert!(skip_linked_rel(&s.db, &NoLocate, "r1", &s.base, "/link/a.txt").unwrap());
 
     entry.path = "/link/a.txt".into();
     entry.is_dir = false;
     entry.content_hash = Some(blake3::hash(b"private").to_hex().to_string());
     assert_eq!(adopt_server_files(&s.db, &s.root, &[entry]).unwrap(), 0);
+}
+
+#[test]
+fn one_entry_behind_a_link_does_not_stop_the_others() {
+    let s = setup();
+    synced(&s.db, "/link/caf\u{e9}");
+    std::fs::write(s.base.join("z.txt"), b"same").unwrap();
+    let entry = |path: &str| ServerFileEntry {
+        id: path.into(), path: path.into(), size: 4, mtime: String::new(),
+        content_hash: Some(blake3::hash(b"same").to_hex().to_string()), is_deleted: false,
+        updated_at: String::new(), server_version: Some(2), is_dir: false, seq: 1,
+    };
+
+    // Spelled in NFD by the server, with a row in NFC behind the link.
+    let entries = [entry("/link/cafe\u{301}"), entry("/z.txt")];
+
+    assert_eq!(adopt_server_files(&s.db, &s.root, &entries).unwrap(), 1);
 }
 
 #[test]

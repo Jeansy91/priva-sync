@@ -46,6 +46,8 @@ mod reconcile_decide;
 mod reconcile_incoming_delete;
 mod resolve_disappeared;
 mod retry;
+pub(crate) use retry::connection_restored;
+pub(crate) use engine_emit::set_server_unreachable;
 mod retry_decide;
 mod snapshot;
 pub(crate) mod snapshot_store;

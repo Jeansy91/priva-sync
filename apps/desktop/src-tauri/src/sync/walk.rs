@@ -34,7 +34,7 @@ use crate::db::{LocalDb, SyncRootEntry};
 use super::SyncEngine;
 use super::engine_loop::root_is_skipped;
 use super::ignore;
-use super::paths::{is_row_file, relative_path, resolve_row_path, row_key, skip_linked};
+use super::paths::{is_behind_link, is_row_file, relative_path, resolve_row_path, row_key, skip_linked};
 use super::{is_server_initiated_remove, ServerRemoves};
 use super::local_fs::{LocalFs, SystemFs};
 use super::moves;
@@ -400,7 +400,7 @@ async fn walk_once_with(
 
         // Before the checkpoint: a link may have appeared since (ADR-0105).
         if entry.file_type().is_ok_and(|t| t.is_symlink()) {
-            skip_linked(db, &root.id, &base, &child_path)?;
+            skip_linked(db, &*fs, &root.id, &base, &child_path)?;
             continue;
         }
 
@@ -545,7 +545,10 @@ fn is_locally_gone(db: &LocalDb, root_id: &str, base: &Path, db_path: &str) -> b
             Err(e) => Err(e),
         });
     probed.unwrap_or_else(|e| {
-        warn!("reconcile: cannot check '{db_path}': {e}");
+        // A row left behind a link until its file is found again.
+        if !is_behind_link(&e) {
+            warn!("reconcile: cannot check '{db_path}': {e}");
+        }
         false
     })
 }
@@ -761,7 +764,7 @@ fn reconcile_directory(
     for (rel, child_path, link) in children {
         // Neither entered nor uploaded (ADR-0105).
         if link {
-            skip_linked(db, &root.id, base, &child_path)?;
+            skip_linked(db, fs, &root.id, base, &child_path)?;
             continue;
         }
 

@@ -81,6 +81,8 @@ async fn run_loop(app: AppHandle, api: Arc<RwLock<ApiClient>>) {
     // don't log "kein Token" every 5 seconds while waiting for the user to
     // re-authenticate. Reset once the token reappears.
     let mut warned_no_token = false;
+    // Set while the server does not answer.
+    let mut unreachable = false;
 
     loop {
         // Snapshot base_url + whether we have a token at all — the
@@ -129,6 +131,11 @@ async fn run_loop(app: AppHandle, api: Arc<RwLock<ApiClient>>) {
         match connect_result {
             Ok(response) => {
                 info!("sse: verbunden mit {base_url}/api/v1/events");
+                crate::sync::set_server_unreachable(false);
+                if std::mem::take(&mut unreachable) {
+                    crate::sync::connection_restored();
+                    retry_waiting_now(&app, &db);
+                }
                 let connected_at = std::time::Instant::now();
                 match consume_stream(&app, response).await {
                     Ok(()) => {
@@ -156,10 +163,25 @@ async fn run_loop(app: AppHandle, api: Arc<RwLock<ApiClient>>) {
             }
             Err(e) => {
                 warn!("sse: connect fehlgeschlagen: {e}, retry in {:?}", backoff);
+                unreachable = true;
+                crate::sync::set_server_unreachable(true);
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(MAX_BACKOFF);
             }
         }
+    }
+}
+
+/// The server answers again: what failed meanwhile is tried right away rather
+/// than at the end of its backoff. The uploads run at their usual concurrency.
+fn retry_waiting_now(app: &AppHandle, db: &crate::db::LocalDb) {
+    match db.expire_retry_waits() {
+        Ok(n) => info!("sse: server reachable again, {n} failed file(s) due now"),
+        Err(e) => warn!("cannot reset the retry waits: {e:#}"),
+    }
+    // Also without a failed row: an outage leaves the rows pending.
+    if let Some(notify) = app.try_state::<Arc<Notify>>() {
+        notify.notify_one();
     }
 }
 

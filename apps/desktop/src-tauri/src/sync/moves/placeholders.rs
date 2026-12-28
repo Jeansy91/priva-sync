@@ -14,7 +14,7 @@ use crate::db::{LocalDb, LocalFile, MoveOp, SyncRootEntry, SyncStatus};
 use super::blocking;
 use super::server_known;
 #[cfg(any(windows, test))]
-use super::{in_recycle_bin, row_abs};
+use super::{in_recycle_bin, row_stands};
 use super::content::{Read, read_to_compare, repoint_synced, server_has_bytes, stage_unnoticed_edit};
 #[cfg(any(windows, test))]
 use super::content::{lives_elsewhere, untouched};
@@ -68,7 +68,7 @@ pub(in crate::sync) fn claim_online_only(db: &LocalDb, fs: &dyn LocalFs, root: &
             // Elsewhere. A file that replaced another before stores the path
             // it came from too, but it is what the row where it stands says.
             (None, [one]) => {
-                let abs = row_abs(db, root, &one.0)?;
+                let Some(abs) = row_stands(db, root, &one.0)? else { continue };
                 let stands = db.get_file(&root.id, &one.0)?
                     .is_some_and(|r| untouched(&r, &abs) && !lives_elsewhere(fs, root, &r, &abs));
                 (!stands).then_some(one)
@@ -154,6 +154,7 @@ pub(in crate::sync) fn free_up_with(
     // freed until the books are settled.
     let unsettled = db.list_vacated(&root.id).map_or(true, |rows| !rows.is_empty());
     let mut holding: HashSet<PathBuf> = HashSet::new();
+    let mut said_unsettled = false;
     // Contents first, so that a folder knows whether anything stayed.
     for entry in walkdir::WalkDir::new(path).contents_first(true).into_iter().filter_map(|e| e.ok()) {
         let at = entry.path();
@@ -190,7 +191,11 @@ pub(in crate::sync) fn free_up_with(
                             stays = true;
                         }
                     } else {
-                        warn!("not freeing up '{}': its content is not known to be on the server", at.display());
+                        if settled {
+                            warn!("not freeing up '{}': its content is not known to be on the server", at.display());
+                        } else if !std::mem::replace(&mut said_unsettled, true) {
+                            warn!("not freeing up anything in '{}' for now: changes on disk are still being settled", root.name);
+                        }
                         kept.unsynced += 1;
                         stays = true;
                     }

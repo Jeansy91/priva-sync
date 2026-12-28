@@ -234,7 +234,7 @@ pub(super) fn stage_delete(
         return Ok(None);
     }
     let base = Path::new(&root.local_path);
-    if skip_linked(db, &root.id, base, path)? {
+    if skip_linked(db, fs, &root.id, base, path)? {
         return Ok(None);
     }
     let rel = row_key(db, &root.id, base, path)?;
@@ -344,7 +344,7 @@ pub(super) fn stage_upload_with(
     if !root_accepts_local_mutations(root) {
         return Ok(None);
     }
-    if skip_linked(db, &root.id, Path::new(&root.local_path), path)? {
+    if skip_linked(db, fs, &root.id, Path::new(&root.local_path), path)? {
         return Ok(None);
     }
     if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
@@ -503,7 +503,7 @@ pub(super) fn stage_dir_created_with(
         return Ok(None);
     }
     let base = Path::new(&root.local_path);
-    if skip_linked(db, &root.id, base, path)? {
+    if skip_linked(db, fs, &root.id, base, path)? {
         return Ok(None);
     }
     let rel = row_key(db, &root.id, base, path)?;

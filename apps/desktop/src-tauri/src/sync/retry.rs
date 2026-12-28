@@ -10,8 +10,10 @@
 //!     persistent `pending_failed` rows that are retried in later sync
 //!     cycles. Returns `None` after the last bucket, meaning manual-only.
 
+use std::sync::LazyLock;
 use std::time::Duration;
 use anyhow::Result;
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 /// Delay schedule for transient errors: immediate, 5 s, 30 s, 2 min, 10 min.
@@ -64,29 +66,58 @@ pub(super) fn is_remote_quota_error(e: &anyhow::Error) -> bool {
     e.to_string().contains("HTTP 507")
 }
 
+/// The longest pause an upload sits out while there is no contact with the
+/// server. Sleeping longer would hold the whole batch, and with it every later
+/// file of the root; the row stays due and the next cycle takes it up.
+const NO_CONTACT_MAX_PAUSE_SECS: u64 = 30;
+
+/// Pauses cut short by a reconnect that do not advance the schedule, so that a
+/// flapping connection does not use up a file's attempts.
+const FREE_RECONNECTS: u32 = 10;
+
+/// Counts the times the server became reachable again.
+static RECONNECTS: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::Sender::new(0));
+
+/// End every retry pause: the server answers again.
+pub(crate) fn connection_restored() {
+    RECONNECTS.send_modify(|n| *n += 1);
+}
+
+/// Whether a failed upload may be on the server all the same: everything but
+/// a request that never left and an answer that refuses it.
+pub(super) fn may_have_arrived(e: &anyhow::Error) -> bool {
+    let unsent = e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_connect));
+    !unsent && is_transient_error(e)
+}
+
+/// Whether the failure says nothing about the file, so that it is not counted
+/// as one of its attempts: no connection, or, while the server cannot be
+/// reached at all, a timeout or a 5xx. With the server reachable, a gateway
+/// error concerns the request at hand (a file over the proxy's limit).
+pub(super) fn is_connection_error(e: &anyhow::Error) -> bool {
+    is_without_contact(e, super::engine_emit::server_unreachable())
+}
+
+fn is_without_contact(e: &anyhow::Error, unreachable: bool) -> bool {
+    let transport = |is: fn(&reqwest::Error) -> bool| {
+        e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(is))
+    };
+    if transport(reqwest::Error::is_connect) {
+        return true;
+    }
+    let s = e.to_string();
+    unreachable && (transport(reqwest::Error::is_timeout) || (s.contains("HTTP 5") && !is_remote_quota_error(e)))
+}
+
 /// Retry `f` up to `BACKOFF_SECS.len()` times with exponential back-off.
 /// Only transient errors trigger a retry; permanent errors propagate immediately.
-pub(super) async fn with_retry<F, Fut, T>(label: &str, mut f: F) -> Result<T>
+/// A pause ends early when the server becomes reachable again.
+pub(super) async fn with_retry<F, Fut, T>(label: &str, f: F) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
-    for (attempt, &delay) in BACKOFF_SECS.iter().enumerate() {
-        if delay > 0 {
-            info!("retry {}/{} '{}' in {}s",
-                attempt, BACKOFF_SECS.len() - 1, label, delay);
-            tokio::time::sleep(Duration::from_secs(delay)).await;
-        }
-        match f().await {
-            Ok(v) => return Ok(v),
-            Err(e) if attempt + 1 < BACKOFF_SECS.len() && is_transient_error(&e) => {
-                warn!("transient error '{}' (attempt {}/{}): {e}",
-                    label, attempt + 1, BACKOFF_SECS.len());
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    unreachable!()
+    retrying(&RECONNECTS, is_connection_error, None, label, f).await
 }
 
 /// Same retry contract as [`with_retry`], but each attempt is additionally
@@ -97,33 +128,68 @@ where
 /// persistently-failing large uploads can occupy every concurrency slot for
 /// the whole ~13-minute backoff window (see [`BACKOFF_SECS`]) and starve an
 /// otherwise-healthy queue of thousands of unrelated files.
+///
+/// Without contact to the server it gives up before a pause longer than
+/// [`NO_CONTACT_MAX_PAUSE_SECS`].
 pub(super) async fn with_retry_throttled<F, Fut, T>(
-    sem: &tokio::sync::Semaphore, label: &str, mut f: F,
+    sem: &tokio::sync::Semaphore, label: &str, f: F,
 ) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
-    for (attempt, &delay) in BACKOFF_SECS.iter().enumerate() {
-        if delay > 0 {
-            info!("retry {}/{} '{}' in {}s (upload slot released while waiting)",
-                attempt, BACKOFF_SECS.len() - 1, label, delay);
-            tokio::time::sleep(Duration::from_secs(delay)).await;
-        }
+    retrying(&RECONNECTS, is_connection_error, Some(sem), label, f).await
+}
+
+async fn retrying<F, Fut, T>(
+    reconnects: &watch::Sender<u64>,
+    without_contact: impl Fn(&anyhow::Error) -> bool,
+    sem: Option<&tokio::sync::Semaphore>,
+    label: &str,
+    mut f: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut stage = 0;
+    let mut woken = false;
+    let mut free = FREE_RECONNECTS;
+    loop {
+        // Subscribed before the attempt: a reconnect while it is still failing
+        // ends the pause that follows.
+        let mut reconnected = reconnects.subscribe();
         let result = {
-            let _permit = sem.acquire().await.expect("semaphore closed");
+            let _permit = match sem {
+                Some(sem) => Some(sem.acquire().await.expect("semaphore closed")),
+                None => None,
+            };
             f().await
         };
-        match result {
+        let e = match result {
             Ok(v) => return Ok(v),
-            Err(e) if attempt + 1 < BACKOFF_SECS.len() && is_transient_error(&e) => {
-                warn!("transient error '{}' (attempt {}/{}): {e}",
-                    label, attempt + 1, BACKOFF_SECS.len());
-            }
-            Err(e) => return Err(e),
+            Err(e) => e,
+        };
+        // The attempt after a cut pause repeats its stage.
+        if woken && free > 0 {
+            free -= 1;
+        } else {
+            stage += 1;
         }
+        let at = stage.max(1);
+        let Some(&delay) = BACKOFF_SECS.get(at) else { return Err(e) };
+        if !is_transient_error(&e)
+            || (sem.is_some() && delay > NO_CONTACT_MAX_PAUSE_SECS && without_contact(&e))
+        {
+            return Err(e);
+        }
+        warn!("transient error '{label}' (attempt {at}/{}): {e}", BACKOFF_SECS.len());
+        info!("retry {at}/{} '{label}' in {delay}s", BACKOFF_SECS.len() - 1);
+        woken = tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(delay)) => false,
+            _ = reconnected.changed() => true,
+        };
     }
-    unreachable!()
 }
 
 #[cfg(test)]
@@ -244,5 +310,118 @@ mod tests {
         assert_eq!(sem.available_permits(), 1, "slot must be released while sleeping between attempts");
 
         assert_eq!(task.await.unwrap(), 42);
+    }
+
+    type Attempts = std::sync::Arc<std::sync::Mutex<Vec<u64>>>;
+
+    struct Upload {
+        task: tokio::task::JoinHandle<Result<()>>,
+        signal: std::sync::Arc<watch::Sender<u64>>,
+        down: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        attempts: Attempts,
+    }
+
+    /// An upload-like operation on a paused clock that fails with `error` for
+    /// as long as `down` is set, noting the second of each attempt.
+    fn spawn_upload(error: &'static str, unreachable: bool) -> Upload {
+        use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+        let signal = Arc::new(watch::Sender::new(0));
+        let down = Arc::new(AtomicBool::new(true));
+        let attempts = Attempts::default();
+        let (s, d, a) = (signal.clone(), down.clone(), attempts.clone());
+        let task = tokio::spawn(async move {
+            let sem = tokio::sync::Semaphore::new(1);
+            let start = tokio::time::Instant::now();
+            retrying(&s, move |e| is_without_contact(e, unreachable), Some(&sem), "op", || {
+                a.lock().unwrap().push(start.elapsed().as_secs());
+                let fails = d.load(Ordering::SeqCst);
+                async move { if fails { Err(anyhow::anyhow!(error)) } else { Ok(()) } }
+            }).await
+        });
+        Upload { task, signal, down, attempts }
+    }
+
+    async fn run_for(secs: u64) {
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_ends_the_long_pause_at_once() {
+        let Upload { task, signal, down, attempts } = spawn_upload("upload file: HTTP 500", false);
+        run_for(400).await;
+        assert_eq!(attempts.lock().unwrap().len(), 4, "in the 600 s pause");
+
+        down.store(false, std::sync::atomic::Ordering::SeqCst);
+        signal.send_modify(|n| *n += 1);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await.expect("uploaded within 2 s").unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_reconnect_the_stages_stay() {
+        let Upload { task, attempts, signal: _signal, down: _down } = spawn_upload("upload file: HTTP 500", false);
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(*attempts.lock().unwrap(), [0, 5, 35, 155, 755]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_contact_an_upload_gives_up_before_the_long_pauses() {
+        let Upload { task, attempts, signal: _signal, down: _down } = spawn_upload("upload file: HTTP 503", true);
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(*attempts.lock().unwrap(), [0, 5, 35]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flapping_connection_does_not_use_up_the_attempts() {
+        let Upload { task, signal, down, attempts } = spawn_upload("upload file: HTTP 500", false);
+        for _ in 0..FREE_RECONNECTS {
+            run_for(1).await;
+            signal.send_modify(|n| *n += 1);
+        }
+        run_for(1).await;
+        assert!(!task.is_finished());
+        down.store(false, std::sync::atomic::Ordering::SeqCst);
+        task.await.unwrap().unwrap();
+        assert_eq!(attempts.lock().unwrap().len(), FREE_RECONNECTS as usize + 2);
+    }
+
+    // The reconnect comes while the failing attempt is still running.
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_during_the_attempt_is_not_lost() {
+        let signal = watch::Sender::new(0);
+        let start = tokio::time::Instant::now();
+        let mut calls = 0;
+        retrying(&signal, is_connection_error, None, "op", || {
+            calls += 1;
+            if calls == 1 {
+                signal.send_modify(|n| *n += 1);
+            }
+            let fails = calls == 1;
+            async move { if fails { Err(anyhow::anyhow!("HTTP 500")) } else { Ok(()) } }
+        }).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_the_server_reachable_a_gateway_error_keeps_all_stages() {
+        let Upload { task, attempts, signal: _signal, down: _down } = spawn_upload("upload file: HTTP 504", false);
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(*attempts.lock().unwrap(), [0, 5, 35, 155, 755]);
+    }
+
+    #[tokio::test]
+    async fn what_counts_against_the_file_depends_on_the_server_being_reachable() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let refused = reqwest::Client::new().get(format!("http://127.0.0.1:{port}/")).send().await;
+        let refused = anyhow::Error::new(refused.unwrap_err()).context("upload file");
+        assert!(is_without_contact(&refused, false));
+        for code in ["HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504"] {
+            let e = anyhow::anyhow!("upload file: {code}");
+            assert!(is_without_contact(&e, true), "{code}");
+            assert!(!is_without_contact(&e, false), "{code}");
+        }
+        for code in ["HTTP 404", "HTTP 507"] {
+            assert!(!is_without_contact(&anyhow::anyhow!("upload file: {code}"), true), "{code}");
+        }
     }
 }

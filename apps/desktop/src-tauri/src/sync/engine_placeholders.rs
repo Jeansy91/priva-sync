@@ -3,8 +3,9 @@ use anyhow::Result;
 use tracing::{info, warn};
 
 use crate::cloud_files::{self, ConvertOutcome};
-use crate::db::SyncRootEntry;
+use crate::db::{LocalDb, SyncRootEntry};
 
+use super::paths::spell_row_path;
 use super::{resolve_local_path, resolve_row_path, SyncEngine};
 
 /// Collector behind [`SyncEngine::dirty_dirs`]: sync-root id → the relative
@@ -233,12 +234,7 @@ impl SyncEngine {
             loop {
                 let paths = db.list_file_paths_after(&root_id, &cursor, HYDRATE_PAGE_SIZE)?;
                 let Some(last) = paths.last().cloned() else { return Ok(None) };
-                let dehydrated: Vec<String> = paths.into_iter()
-                    .filter(|rel| {
-                        resolve_row_path(&db, &root_id, &base, rel)
-                            .is_ok_and(|path| cloud_files::is_dehydrated(&path))
-                    })
-                    .collect();
+                let dehydrated = dehydrated_among(&db, &root_id, &base, paths, cloud_files::is_dehydrated);
                 cursor = last;
                 // A page where nothing is dehydrated is not the end of the
                 // root — keep reading rather than handing the caller an empty
@@ -253,6 +249,21 @@ impl SyncEngine {
     }
 }
 
+/// The rows among `paths` whose files are online-only. Runs over every tracked
+/// file each cycle, so the attribute is read first and only the few it picks
+/// are checked for links (ADR-0105).
+fn dehydrated_among(
+    db: &LocalDb, root_id: &str, base: &Path, paths: Vec<String>,
+    is_dehydrated: impl Fn(&Path) -> bool,
+) -> Vec<String> {
+    paths.into_iter()
+        .filter(|rel| {
+            spell_row_path(db, root_id, base, rel).is_ok_and(|path| is_dehydrated(&path))
+                && resolve_row_path(db, root_id, base, rel).is_ok()
+        })
+        .collect()
+}
+
 /// How many tracked files one hydration page covers. Bounds both the DB read
 /// and the `is_dehydrated` stat burst that filters it; smaller than the
 /// placeholder chunk because each surviving entry turns into a full download.
@@ -260,7 +271,60 @@ const HYDRATE_PAGE_SIZE: usize = 1_000;
 
 #[cfg(test)]
 mod tests {
-    use super::dirty_dir_chain;
+    use std::cell::Cell;
+
+    use super::super::paths::ACCESSES;
+    use super::{dehydrated_among, dirty_dir_chain};
+    use crate::db::{LocalDb, SyncStatus};
+    use crate::test_support::temp_dir;
+
+    #[test]
+    fn a_pass_over_every_file_looks_at_each_once() {
+        let tmp = temp_dir();
+        let db = LocalDb::open(":memory:").unwrap();
+        let (mut paths, mut folders) = (Vec::new(), 0);
+        for folder in 0..10 {
+            let dir = format!("/a/b/c/d/{folder}");
+            std::fs::create_dir_all(tmp.path().join(&dir[1..])).unwrap();
+            folders += 1;
+            for file in 0..50 {
+                // Some names have other spellings to be looked for.
+                let name = if file % 10 == 0 { format!("caf\u{e9}{file}") } else { format!("f{file}") };
+                let rel = format!("{dir}/{name}");
+                std::fs::write(tmp.path().join(&rel[1..]), b"x").unwrap();
+                db.upsert_file("r1", &rel, 1, 1, b"h", SyncStatus::Synced, None).unwrap();
+                paths.push(rel);
+            }
+        }
+        let files = paths.len();
+        let reads = Cell::new(0);
+        ACCESSES.with(|n| n.set(0));
+
+        let found = dehydrated_among(&db, "r1", tmp.path(), paths, |_| {
+            reads.set(reads.get() + 1);
+            false
+        });
+
+        assert!(found.is_empty());
+        let accesses = ACCESSES.with(Cell::get) + reads.get();
+        assert!(accesses <= files + files / 10 + folders, "{accesses} accesses for {files} files");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_online_only_file_behind_a_link_is_not_fetched() {
+        let tmp = temp_dir();
+        let db = LocalDb::open(":memory:").unwrap();
+        let (root, outside) = (tmp.path().join("root"), tmp.path().join("outside"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("x"), b"x").unwrap();
+        std::fs::write(root.join("y"), b"y").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+
+        let paths = vec!["/link/x".to_string(), "/y".to_string()];
+        assert_eq!(dehydrated_among(&db, "r1", &root, paths, |_| true), ["/y"]);
+    }
 
     #[test]
     fn file_dirties_every_ancestor_deepest_first() {

@@ -71,7 +71,7 @@ fn join_staged(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry) -> anyhow::
     let base = std::path::Path::new(&root.local_path);
     let mut linked = HashSet::new();
     for d in &disappeared {
-        if skip_linked_rel(db, &root.id, base, &d.path)? {
+        if skip_linked_rel(db, fs, &root.id, base, &d.path)? {
             linked.insert(d.path.clone());
         }
     }

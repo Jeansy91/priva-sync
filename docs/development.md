@@ -79,7 +79,8 @@ cd apps/desktop/src-tauri && \
 - `dead_code` und `unused_imports` sind bei Clippy erlaubt, weil CI unter Linux baut und der
   Windows-Code dort ungenutzt aussieht. Clippy kommt mit `rustup component add clippy`.
 - `cargo audit` läuft getrennt für `apps/desktop/src-tauri` und `apps/desktop/shell`
-  (`sec-cargo-audit`), beide haben ein eigenes Lockfile.
+  (`sec-cargo-audit`), beide haben ein eigenes Lockfile. Ausnahmen stehen mit Begründung in
+  `.cargo/audit.toml` und fallen weg, sobald es ein Update gibt.
 
 ## Testabdeckung
 

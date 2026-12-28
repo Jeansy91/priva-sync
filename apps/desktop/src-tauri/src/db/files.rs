@@ -18,7 +18,8 @@ pub(crate) const PRIORITY_LIVE_CHANGE: i64 = 1;
 /// "is anything left?" gate disagreeing about what counts as outstanding.
 ///
 /// Binds `?2` as the current unix timestamp; every caller must pass it there.
-const DUE_PENDING: &str = "(sync_status IN ('pending', 'pending_delete')
+const DUE_PENDING: &str = "((sync_status IN ('pending', 'pending_delete')
+          AND (next_retry_at IS NULL OR next_retry_at <= ?2 OR next_retry_at > ?2 + 300))
      OR (sync_status IN ('pending_failed', 'blocked_remote_quota', 'in_use')
          AND next_retry_at IS NOT NULL
          AND next_retry_at <= ?2))";
@@ -46,22 +47,37 @@ fn pending_lane(
     limit:        usize,
     priority:     i64,
 ) -> Result<Vec<LocalFile>> {
-    let sql = format!(
-        "SELECT {LOCAL_FILE_COLUMNS}
-         FROM local_files
-         WHERE sync_root_id = ?1
-           AND priority = {priority}
-           AND {DUE_PENDING}
-         ORDER BY path
-         LIMIT ?3"
-    );
-    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut stmt = conn.prepare_cached(&pending_lane_sql(priority))?;
     let rows = stmt.query_map(
         params![sync_root_id, now, limit as i64],
         LocalFile::from_row,
     )?;
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
+
+fn pending_lane_sql(priority: i64) -> String {
+    // The live lane has its partial index. For the bulk lane SQLite would pick
+    // the primary key and read every row of the root to find the due ones.
+    let index = if priority == PRIORITY_BULK { "INDEXED BY idx_local_files_listing" } else { "" };
+    format!(
+        "SELECT {LOCAL_FILE_COLUMNS}
+         FROM local_files {index}
+         WHERE sync_root_id = ?1
+           AND priority = {priority}
+           AND {DUE_PENDING}
+         ORDER BY path
+         LIMIT ?3"
+    )
+}
+
+const LIST_FILE_PATHS_AFTER: &str =
+    "SELECT path FROM local_files
+      WHERE sync_root_id = ?1
+        AND path > ?2
+        AND is_dir = 0
+        AND sync_status != 'pending_delete'
+      ORDER BY path
+      LIMIT ?3";
 
 /// Escape a path for use as a literal prefix inside a SQL `LIKE` pattern
 /// (paired with `ESCAPE '\'` at the call site).
@@ -279,7 +295,7 @@ impl LocalDb {
 
     /// Whether anything at all is still pending for a root — an `EXISTS`
     /// check against [`DUE_PENDING`] rather than materialising rows just to
-    /// look at whether any came back.
+    /// look at whether any came back. Rows waiting for the server count too.
     pub fn has_pending(&self, sync_root_id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let now = chrono::Utc::now().timestamp();
@@ -287,7 +303,8 @@ impl LocalDb {
             &format!(
                 "SELECT EXISTS(
                    SELECT 1 FROM local_files
-                   WHERE sync_root_id = ?1 AND {DUE_PENDING})"
+                   WHERE sync_root_id = ?1
+                     AND (sync_status IN ('pending', 'pending_delete') OR {DUE_PENDING}))"
             ),
             params![sync_root_id, now],
             |r| r.get(0),
@@ -448,15 +465,7 @@ impl LocalDb {
         limit:        usize,
     ) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT path FROM local_files
-              WHERE sync_root_id = ?1
-                AND path > ?2
-                AND is_dir = 0
-                AND sync_status != 'pending_delete'
-              ORDER BY path
-              LIMIT ?3"
-        )?;
+        let mut stmt = conn.prepare(LIST_FILE_PATHS_AFTER)?;
         let rows = stmt.query_map(
             params![sync_root_id, after, limit as i64],
             |r| r.get::<_, String>(0),
@@ -1053,6 +1062,43 @@ impl LocalDb {
             params![sync_root_id, path, message, next_retry_at],
         )?;
         Ok(!was_in_use)
+    }
+
+    /// Make every failed upload or delete that waits for its next attempt due
+    /// now: the server is reachable again, and what failed while it was not
+    /// need not sit out its backoff. The attempt count stays, so a file that
+    /// fails on its own still works its way through the schedule; one parked
+    /// for good is left alone. Returns how many rows were waiting.
+    pub fn expire_retry_waits(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let failed = conn.execute(
+            "UPDATE local_files SET next_retry_at = unixepoch()
+              WHERE sync_status = 'pending_failed' AND next_retry_at > unixepoch()",
+            [],
+        )?;
+        let deferred = conn.execute(
+            "UPDATE local_files SET next_retry_at = NULL
+              WHERE sync_status IN ('pending', 'pending_delete') AND next_retry_at IS NOT NULL",
+            [],
+        )?;
+        Ok(failed + deferred)
+    }
+
+    /// Put a queued row aside while the server cannot be reached: 60 s, then
+    /// twice the last wait, at most 300 s. Status and attempts stay, so the row
+    /// is not a failure. [`DUE_PENDING`] ignores a `next_retry_at` further off
+    /// than that, which a row may still carry from before it was staged again.
+    pub fn defer_without_contact(&self, sync_root_id: &str, path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE local_files
+                SET next_retry_at = unixepoch()
+                        + MIN(300, MAX(60, 2 * COALESCE(next_retry_at - updated_at, 0))),
+                    updated_at = unixepoch()
+              WHERE sync_root_id = ?1 AND path = ?2",
+            params![sync_root_id, path],
+        )?;
+        Ok(())
     }
 
     /// Reset a previously-failed local file back to 'pending' so the next sync
@@ -1739,6 +1785,24 @@ mod tests {
         assert_eq!(db.count_pending_deletes("r1").unwrap(), 5);
     }
 
+    /// Queued folders and files below a queued folder are part of what that
+    /// folder counts, not on top of it.
+    #[test]
+    fn count_pending_deletes_counts_each_row_of_a_deleted_tree_once() {
+        let db = test_db();
+        db.upsert_dir("r1", "/t", SyncStatus::PendingDelete).unwrap();
+        for d in 0..3 {
+            db.upsert_dir("r1", &format!("/t/{d}"), SyncStatus::PendingDelete).unwrap();
+            for f in 0..4 {
+                let path = format!("/t/{d}/{f}.txt");
+                db.upsert_file("r1", &path, 1, 1, b"h", SyncStatus::PendingDelete, None).unwrap();
+            }
+        }
+        db.upsert_file("r1", "/alone.txt", 1, 1, b"h", SyncStatus::PendingDelete, None).unwrap();
+
+        assert_eq!(db.count_pending_deletes("r1").unwrap(), 1 + 3 + 12 + 1);
+    }
+
     /// A `LIKE '<path>%'` scan without a separator would also match
     /// `/docsomething.txt` as a "descendant" of `/docs` — a false hit that
     /// inflates the count for a folder whose name happens to prefix a sibling.
@@ -1834,6 +1898,26 @@ mod tests {
 
         db.set_synced("r1", "/docs/deep/waiting.txt", b"h").unwrap();
         assert!(!db.has_unsynced_under("r1", "/docs").unwrap());
+    }
+
+    // Both run every cycle over a whole root; going through the table instead
+    // of the index reads one page per tracked file.
+    #[test]
+    fn the_sweeps_over_a_root_go_through_the_listing_index() {
+        let db = test_db();
+        let conn = db.conn.lock().unwrap();
+        let plan = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let nothing = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
+            let steps: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(nothing), |r| r.get(3))
+                .unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            steps.join("; ")
+        };
+        let paths = plan(super::LIST_FILE_PATHS_AFTER);
+        assert!(paths.contains("COVERING INDEX idx_local_files_listing"), "{paths}");
+        let lane = plan(&super::pending_lane_sql(super::PRIORITY_BULK));
+        assert!(lane.contains("INDEX idx_local_files_listing"), "{lane}");
     }
 
     #[test]
@@ -2254,5 +2338,67 @@ mod tests {
         }
         db.set_status("r1", "/d/a", SyncStatus::PendingDelete).unwrap();
         assert_eq!(db.count_pending_deletes("r1").unwrap(), 5);
+    }
+
+    #[test]
+    fn a_row_without_contact_waits_longer_each_time_and_holds_nothing_else() {
+        let db = test_db();
+        for path in ["/big", "/other"] {
+            db.upsert_file("r1", path, 1, 1, b"h", SyncStatus::Pending, None).unwrap();
+        }
+        db.upsert_file("r1", "/gone", 1, 1, b"h", SyncStatus::PendingDelete, None).unwrap();
+        let batch = || -> Vec<String> {
+            db.list_pending_batch("r1", 10).unwrap().into_iter().map(|r| r.path).collect()
+        };
+        for wait in [60, 120, 240, 300, 300] {
+            db.defer_without_contact("r1", "/big").unwrap();
+            let row = db.get_file("r1", "/big").unwrap().unwrap();
+            let left = row.next_retry_at.unwrap() - chrono::Utc::now().timestamp();
+            assert!((wait - 2..=wait).contains(&left), "{left} instead of {wait}");
+            assert_eq!((row.sync_status, row.attempt_count), (SyncStatus::Pending, 0));
+            assert_eq!(batch(), ["/gone", "/other"]);
+        }
+        db.defer_without_contact("r1", "/gone").unwrap();
+        db.defer_without_contact("r1", "/other").unwrap();
+        assert!(batch().is_empty());
+        assert!(db.has_pending("r1").unwrap(), "the root is not in sync yet");
+
+        assert_eq!(db.expire_retry_waits().unwrap(), 3);
+        assert_eq!(batch(), ["/big", "/gone", "/other"]);
+    }
+
+    // Staged again after a failure, a row keeps the old time of its backoff.
+    #[test]
+    fn a_left_over_backoff_time_does_not_hold_a_pending_row() {
+        let db = test_db();
+        db.upsert_file("r1", "/a", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
+        db.set_failed("r1", "/a", "boom", chrono::Utc::now().timestamp() + 7200).unwrap();
+        db.upsert_file("r1", "/a", 2, 2, b"i", SyncStatus::Pending, None).unwrap();
+        assert_eq!(db.list_pending_batch("r1", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn expire_retry_waits_makes_only_the_waiting_failures_due() {
+        let db = test_db();
+        let later = chrono::Utc::now().timestamp() + 600;
+        for path in ["/waiting", "/parked", "/blocked", "/open"] {
+            db.upsert_file("r1", path, 1, 1, b"h", SyncStatus::Pending, None).unwrap();
+        }
+        db.set_failed("r1", "/waiting", "504", later).unwrap();
+        db.set_failed("r1", "/parked", "504", later).unwrap();
+        db.conn.lock().unwrap()
+            .execute("UPDATE local_files SET next_retry_at = NULL WHERE path = '/parked'", [])
+            .unwrap();
+        db.set_blocked_remote_quota("r1", "/blocked", later).unwrap();
+
+        assert_eq!(db.expire_retry_waits().unwrap(), 1);
+
+        let row = |path| db.get_file("r1", path).unwrap().unwrap();
+        assert!(row("/waiting").next_retry_at.unwrap() <= chrono::Utc::now().timestamp());
+        assert_eq!(row("/waiting").attempt_count, 1);
+        assert_eq!(row("/parked").next_retry_at, None);
+        assert_eq!(row("/blocked").next_retry_at, Some(later));
+        let due: Vec<String> = db.list_pending_batch("r1", 10).unwrap().into_iter().map(|r| r.path).collect();
+        assert_eq!(due, ["/open", "/waiting"]);
     }
 }

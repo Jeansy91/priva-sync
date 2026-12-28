@@ -10,7 +10,7 @@ pub(crate) use chunked_uploads::ChunkedSessionMetadata;
 mod failed_changes;
 mod files;
 mod moves;
-pub use moves::MoveOp;
+pub use moves::{MoveOp, Unclaimed};
 mod sync_roots;
 mod sync_status;
 pub use sync_status::SyncStatus;
@@ -264,6 +264,32 @@ const MIGRATIONS: &[Migration] = &[
             ALTER TABLE local_moves ADD COLUMN server_file_id TEXT;
             ALTER TABLE local_moves ADD COLUMN size INTEGER NOT NULL DEFAULT 0;
             ALTER TABLE local_moves ADD COLUMN mtime INTEGER NOT NULL DEFAULT 0;
+        ",
+    },
+    Migration {
+        version: 22,
+        description: "index that answers the sweeps over a whole root without reading its rows",
+        // Every cycle walks all paths of a root in order: for the bulk upload
+        // lane, and on eager roots for the online-only files. Without the
+        // columns those filter on, each row costs a page read of the table.
+        sql: "
+            CREATE INDEX IF NOT EXISTS idx_local_files_listing
+                ON local_files(sync_root_id, path, sync_status, is_dir, priority, next_retry_at);
+        ",
+    },
+    Migration {
+        version: 23,
+        description: "uploads whose result no row holds yet: still unanswered, or overtaken (ADR-0101)",
+        // version -1: no answer came, the server may or may not have it.
+        sql: "
+            CREATE TABLE IF NOT EXISTS local_unclaimed (
+                sync_root_id TEXT    NOT NULL,
+                path         TEXT    NOT NULL,
+                hash         BLOB    NOT NULL,
+                version      INTEGER NOT NULL DEFAULT -1,
+                created_at   INTEGER NOT NULL DEFAULT (unixepoch()),
+                PRIMARY KEY (sync_root_id, path, hash)
+            );
         ",
     },
 ];

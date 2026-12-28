@@ -199,7 +199,7 @@ fn flush_incoming_deletes(
         }
         // Nothing is removed through a link, and its rows are let go
         // (ADR-0105).
-        if skip_linked_rel(db, root_id, local_path, &row.path)? {
+        if skip_linked_rel(db, fs, root_id, local_path, &row.path)? {
             continue;
         }
         // An unresolvable path leaves the row staged for the next pull.
@@ -242,7 +242,7 @@ fn flush_incoming_deletes(
             let rescued = changed_under(db, fs, &matcher, root_id, local_path, &abs, &reads)
                 .and_then(|changed| match changed {
                     Some(changed) => {
-                        rescue_descendants(db, root_id, local_path, &row.path, &abs, changed).map(Some)
+                        rescue_descendants(db, fs, root_id, local_path, &row.path, &abs, changed).map(Some)
                     }
                     None => Ok(None),
                 });
@@ -376,19 +376,30 @@ fn changed_under(
         let path = entry.path();
         let rel = row_key(db, root_id, local_path, path)?;
         let row = db.get_file(root_id, &rel)?;
-        if row.is_none() {
-            // Stays where it is, or is junk: nothing to rescue.
-            if path.extension().is_some_and(|e| e == "tmp")
+        // Stays where it is, or is junk: nothing to rescue.
+        if row.is_none()
+            && (path.extension().is_some_and(|e| e == "tmp")
                 || matcher.is_ignored_db_path(&rel, false)
-                || is_system_junk(&rel)
-            {
-                continue;
-            }
-            for other in db.list_rows_by_identity(root_id, &fs.identity(path)?)? {
-                if skip_linked_rel(db, root_id, local_path, &other.path)? {
+                || is_system_junk(&rel))
+        {
+            continue;
+        }
+        // Not the file of the row at its path: it may be another row's, moved
+        // here under a name the deleted folder had.
+        let identity = match &row {
+            Some(r) if r.file_identity.is_none() => None,
+            _ => Some(fs.identity(path)?),
+        };
+        if let Some(identity) = identity.filter(|id| row.as_ref().and_then(|r| r.file_identity.as_ref()) != Some(id)) {
+            for other in db.list_rows_by_identity(root_id, &identity)? {
+                // A row left behind a link waits for its file as well.
+                if other.path == rel
+                    || skip_linked_rel(db, fs, root_id, local_path, &other.path)?
+                        && db.get_file(root_id, &other.path)?.is_none()
+                {
                     continue;
                 }
-                if !resolve_row_path(db, root_id, local_path, &other.path)?.exists() {
+                if !resolve_row_path(db, root_id, local_path, &other.path).is_ok_and(|p| p.exists()) {
                     return Ok(None);
                 }
             }
@@ -406,12 +417,12 @@ fn changed_under(
 /// of the way before the directory is removed: a `.conflict.<ts>` sibling of
 /// it, keeping the layout inside. A copy that fails keeps the directory.
 fn rescue_descendants(
-    db: &LocalDb, root_id: &str, root_local_path: &Path, dir_path: &str, dir_abs: &Path,
+    db: &LocalDb, fs: &dyn LocalFs, root_id: &str, root_local_path: &Path, dir_path: &str, dir_abs: &Path,
     mut changed: Vec<(String, PathBuf)>,
 ) -> Result<Vec<(String, PathBuf)>> {
     let known: HashSet<PathBuf> = changed.iter().map(|(_, path)| path.clone()).collect();
     for rel in db.list_unsynced_under(root_id, dir_path)? {
-        if skip_linked_rel(db, root_id, root_local_path, &rel)? {
+        if skip_linked_rel(db, fs, root_id, root_local_path, &rel)? {
             continue;
         }
         // Propagated: the directory must not be removed around a file that

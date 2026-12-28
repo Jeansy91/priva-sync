@@ -1,0 +1,9 @@
+# Read by `cargo audit` in this folder. Every entry says why, and when it goes.
+[advisories]
+ignore = [
+    # zbus: another program of the same user can cut the Linux client off from
+    # D-Bus (notifications, single instance); no data is at risk. Fixed in
+    # 6.9.0, but tauri-plugin-notification and tauri-plugin-single-instance
+    # still require zbus 5. Remove once they take 6.9 or later.
+    "RUSTSEC-2026-0724",
+]

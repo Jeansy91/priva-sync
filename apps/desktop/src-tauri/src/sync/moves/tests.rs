@@ -9,7 +9,7 @@ use mockito::{Matcher, Mock, ServerGuard};
 
 use crate::sync::predicates::{merge_prefix_moves, RenamePlan};
 use crate::sync::reconcile::{earlier_in_page, mirror_server_rename, settle_move_echoes};
-use crate::sync::events::{record_rename, stage_delete, stage_dir_created_with, stage_upload_with};
+use crate::sync::events::{record_rename, RenameStep, stage_delete, stage_dir_created_with, stage_upload_with};
 use crate::sync::local_fs::{FakeFs, LocalFs};
 use crate::sync::moves;
 use crate::sync::resolve_disappeared::resolve_disappeared_for_root;
@@ -3845,4 +3845,567 @@ async fn a_walk_leaves_a_staged_server_delete_staged() {
     w.server_deletes("/a.bin").await;
 
     assert!(!w.abs("/a.bin").exists());
+}
+
+// ── a folder deleted and another one renamed onto its name ───────────────────
+
+impl World {
+    /// `rmtree(ziel); rename(quelle, ziel)` with the same names inside, as the
+    /// watcher reports the removal under load.
+    fn replace_a_folder(&self) {
+        self.replace_a_folder_quietly();
+        for rel in ["/ziel/a.txt", "/ziel/sub/b.txt", "/ziel/sub", "/ziel"] {
+            self.gone(rel);
+        }
+    }
+
+    /// The same with no event at all yet.
+    fn replace_a_folder_quietly(&self) {
+        for dir in ["/ziel", "/quelle"] {
+            self.folder(dir, true);
+            self.folder(&format!("{dir}/sub"), true);
+            self.hydrated(&format!("{dir}/a.txt"));
+            self.hydrated(&format!("{dir}/sub/b.txt"));
+        }
+        std::fs::rename(self.abs("/ziel"), self.tmp.path().join("deleted")).unwrap();
+        self.mv("/quelle", "/ziel");
+    }
+}
+
+#[tokio::test]
+async fn a_folder_that_stands_again_at_the_name_of_a_deleted_one_is_not_deleted() {
+    let w = World::new().await;
+    w.replace_a_folder();
+
+    for _ in 0..3 {
+        moves::resolve_vacated(&w.db, &*w.fs, &w.root).unwrap();
+    }
+
+    let batch = w.db.list_pending_batch("root-1", 100).unwrap();
+    let folders: Vec<_> = batch.iter()
+        .filter(|r| r.is_dir && r.sync_status == SyncStatus::PendingDelete && r.path.starts_with("/ziel"))
+        .filter(|r| moves::may_delete(&w.db, &*w.fs, &w.root, r))
+        .map(|r| r.path.clone())
+        .collect();
+    assert_eq!(folders, Vec::<String>::new(), "a DELETE of a folder takes all it holds by then");
+}
+
+#[tokio::test]
+async fn a_folder_delete_goes_as_one_when_the_server_has_only_what_was_deleted() {
+    let mut w = World::new().await;
+    w.folder("/ziel", true);
+    w.hydrated("/ziel/a.txt");
+    std::fs::remove_dir_all(w.abs("/ziel")).unwrap();
+    w.db.set_status("root-1", "/ziel", SyncStatus::PendingDelete).unwrap();
+    let _stat = w.stat_mock(&["/ziel"], &[]).await;
+    let _list = w.lists("/ziel/a.txt", "content of /ziel/a.txt").await;
+    let folder = w.delete_mock("/ziel").await;
+
+    let row = w.db.get_file("root-1", "/ziel").unwrap().unwrap();
+    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row, &tokio::sync::Semaphore::new(8)).await.unwrap();
+
+    assert_eq!(done, moves::FolderDelete::Deleted);
+    folder.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_folder_delete_takes_no_file_along_that_was_not_deleted_here() {
+    let mut w = World::new().await;
+    w.folder("/ziel", true);
+    w.hydrated("/ziel/a.txt");
+    std::fs::remove_dir_all(w.abs("/ziel")).unwrap();
+    w.db.set_status("root-1", "/ziel", SyncStatus::PendingDelete).unwrap();
+    let _stat = w.stat_mock(&["/ziel"], &[]).await;
+    // Another device has written to the file since.
+    let _list = w.lists("/ziel/a.txt", "newer").await;
+    let delete = w.no_delete().await;
+
+    let row = w.db.get_file("root-1", "/ziel").unwrap().unwrap();
+    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row, &tokio::sync::Semaphore::new(8)).await.unwrap();
+
+    assert_eq!(done, moves::FolderDelete::Kept);
+    delete.assert_async().await;
+    assert!(w.db.get_file("root-1", "/ziel").unwrap().is_none());
+    let again: Vec<String> = w.db.list_due_failed_server_changes(i64::MAX).unwrap().into_iter().map(|c| c.server_path).collect();
+    assert!(again.contains(&"/ziel/a.txt".to_string()) && again.contains(&"/ziel".to_string()), "{again:?}");
+}
+
+#[tokio::test]
+async fn a_folder_delete_waits_for_what_is_queued_below_it() {
+    let mut w = World::new().await;
+    w.folder("/ziel", true);
+    w.hydrated("/ziel/a.txt");
+    std::fs::remove_dir_all(w.abs("/ziel")).unwrap();
+    w.db.set_status("root-1", "/ziel", SyncStatus::PendingDelete).unwrap();
+    w.db.set_status("root-1", "/ziel/a.txt", SyncStatus::PendingDelete).unwrap();
+    let delete = w.no_delete().await;
+
+    let row = w.db.get_file("root-1", "/ziel").unwrap().unwrap();
+    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row, &tokio::sync::Semaphore::new(8)).await.unwrap();
+
+    assert_eq!(done, moves::FolderDelete::Waits);
+    delete.assert_async().await;
+}
+
+/// One DELETE for a whole tree, a listing per folder, and the queued folders
+/// below are answered with it. Until then the rows stay queued.
+#[tokio::test]
+async fn a_folder_delete_answers_the_folders_below_it() {
+    let mut w = World::new().await;
+    for dir in ["/ziel", "/ziel/sub"] {
+        w.folder(dir, true);
+    }
+    std::fs::remove_dir_all(w.abs("/ziel")).unwrap();
+    for dir in ["/ziel", "/ziel/sub"] {
+        w.db.set_status("root-1", dir, SyncStatus::PendingDelete).unwrap();
+    }
+    let _stat = w.stat_mock(&["/ziel"], &[]).await;
+    let row = w.db.get_file("root-1", "/ziel").unwrap().unwrap();
+
+    // An abort or an error half-way: nothing is forgotten.
+    assert!(moves::delete_folder(&w.db, &w.api, &w.root, &row, &tokio::sync::Semaphore::new(8)).await.is_err());
+    assert_eq!(w.db.list_pending_batch("root-1", 10).unwrap().len(), 2);
+
+    let list = w.server.mock("GET", FILES)
+        .match_query(Matcher::Any)
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::json!({"entries": [], "next_cursor": ""}).to_string())
+        .expect(1)
+        .create_async().await;
+    let folder = w.delete_mock("/ziel").await;
+    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row, &tokio::sync::Semaphore::new(8)).await.unwrap();
+
+    assert_eq!(done, moves::FolderDelete::Deleted);
+    list.assert_async().await;
+    folder.assert_async().await;
+    assert!(w.db.list_pending_batch("root-1", 10).unwrap().is_empty());
+}
+
+/// Excluded files have no row here: they do not keep a deleted folder alive.
+#[tokio::test]
+async fn a_folder_delete_takes_along_excluded_files_the_server_has() {
+    let mut w = World::new().await;
+    w.db.set_ignore_patterns("*.log\nbuild/\n").unwrap();
+    w.folder("/ziel", true);
+    // An open conflict below holds nothing up either.
+    w.hydrated("/ziel/c.txt");
+    w.db.set_status("root-1", "/ziel/c.txt", SyncStatus::Conflict).unwrap();
+    std::fs::remove_dir_all(w.abs("/ziel")).unwrap();
+    w.db.set_status("root-1", "/ziel", SyncStatus::PendingDelete).unwrap();
+    let _stat = w.stat_mock(&["/ziel"], &[]).await;
+    let entries: Vec<_> = ["/ziel/trace.log", "/ziel/build/out.bin", "/ziel/~x.tmp"]
+        .iter()
+        .map(|p| serde_json::json!({"path": p, "id": "other", "content_hash": "00"}))
+        .collect();
+    let _list = w.server.mock("GET", FILES)
+        .match_query(Matcher::Any)
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::json!({"entries": entries, "next_cursor": ""}).to_string())
+        .create_async().await;
+    let folder = w.delete_mock("/ziel").await;
+
+    let row = w.db.get_file("root-1", "/ziel").unwrap().unwrap();
+    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row, &tokio::sync::Semaphore::new(8)).await.unwrap();
+
+    assert_eq!(done, moves::FolderDelete::Deleted);
+    folder.assert_async().await;
+}
+
+/// The user moves an online-only file and puts another one at its path, the
+/// row takes the new file's identity (a walk the move ran into), and only then
+/// is the online file reported: it gets its row back, or the upload would go
+/// over the only copy of its content.
+#[tokio::test]
+async fn an_online_file_gets_its_row_back_from_the_new_file_at_its_path_before_the_upload() {
+    let w = World::new().await;
+    w.online("/a");
+    w.mv("/a", "/elsewhere");
+    std::fs::write(w.abs("/a"), "something else").unwrap();
+    w.db.set_status("root-1", "/a", SyncStatus::Pending).unwrap();
+    w.db.set_file_identity("root-1", "/a", &w.fs.identity(&w.abs("/a")).unwrap()).unwrap();
+
+    w.came("/elsewhere");
+    let mut batch = w.db.list_pending_batch("root-1", 10).unwrap();
+    moves::prepare_upload_batch(&w.db, &*w.fs, &w.root, &mut batch);
+
+    assert!(batch.iter().all(|r| r.path != "/a"), "{batch:?}");
+}
+
+/// Folders that are not inside one another are deleted side by side, at most
+/// [`moves::FOLDER_DELETES`] requests at a time, and so are the listings below
+/// one of them; a folder inside another is answered by that one's delete.
+#[tokio::test]
+async fn independent_folder_deletes_run_side_by_side() {
+    let w = World::new().await;
+    let tops: Vec<String> = (0..12).map(|i| format!("/t{i:02}")).collect();
+    for dir in tops.iter().cloned().chain(tops.iter().map(|t| format!("{t}/sub"))) {
+        w.folder(&dir, true);
+        w.db.set_status("root-1", &dir, SyncStatus::PendingDelete).unwrap();
+    }
+    for top in &tops {
+        std::fs::remove_dir_all(w.abs(top)).unwrap();
+    }
+    let (url, seen) = slow_server();
+    let (api, _api_db) = crate::api::authed_for(url, "token");
+    let slots = tokio::sync::Semaphore::new(moves::FOLDER_DELETES);
+    let rows = w.db.list_pending_batch("root-1", 100).unwrap();
+    assert_eq!(rows.len(), 24);
+
+    moves::delete_outermost_first(rows, || false, |row| {
+        let (w, api, slots) = (&w, &api, &slots);
+        async move {
+            if w.db.get_file("root-1", &row.path).unwrap().is_some() {
+                let done = moves::delete_folder(&w.db, api, &w.root, &row, slots).await.unwrap();
+                assert_eq!(done, moves::FolderDelete::Deleted);
+            }
+        }
+    })
+    .await;
+
+    let seen = seen.lock().unwrap();
+    let count = |start: &str| seen.requests.iter().filter(|r| r.starts_with(start)).count();
+    assert_eq!((count("POST"), count("GET"), count("DELETE")), (12, 24, 12), "{:?}", seen.requests);
+    assert!(seen.most > 1 && seen.most <= moves::FOLDER_DELETES, "{} at once", seen.most);
+    assert!(w.db.list_pending_batch("root-1", 100).unwrap().is_empty());
+}
+
+#[derive(Default)]
+struct Seen {
+    requests: Vec<String>,
+    now:      usize,
+    most:     usize,
+}
+
+/// Answers each request after a moment: a folder named `t..` has one folder
+/// `sub`, which is empty.
+fn slow_server() -> (String, Arc<std::sync::Mutex<Seen>>) {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(Seen::default()));
+    let shared = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let seen = shared.clone();
+            std::thread::spawn(move || -> Option<()> {
+                let mut reader = BufReader::new(stream.try_clone().ok()?);
+                let mut out = stream;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).ok()? == 0 {
+                        return Some(());
+                    }
+                    let mut length = 0;
+                    loop {
+                        let mut header = String::new();
+                        reader.read_line(&mut header).ok()?;
+                        let Some((name, value)) = header.trim_end().split_once(':') else { break };
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().ok()?;
+                        }
+                    }
+                    reader.read_exact(&mut vec![0; length]).ok()?;
+                    {
+                        let mut seen = seen.lock().unwrap();
+                        seen.requests.push(line.trim().to_string());
+                        seen.now += 1;
+                        seen.most = seen.most.max(seen.now);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    seen.lock().unwrap().now -= 1;
+                    let (status, reply) = if line.starts_with("DELETE") {
+                        (204, String::new())
+                    } else if line.starts_with("POST") {
+                        (200, r#"{"results":[]}"#.to_string())
+                    } else {
+                        let asked = line.split("path=").nth(1)?.split(['&', ' ']).next()?;
+                        let dir = urlencoding::decode(asked).ok()?;
+                        let entries = if dir.ends_with("/sub") {
+                            serde_json::json!([])
+                        } else {
+                            serde_json::json!([{"path": format!("{dir}/sub"), "is_dir": true}])
+                        };
+                        (200, serde_json::json!({"entries": entries, "next_cursor": ""}).to_string())
+                    };
+                    let text = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    out.write_all(text.as_bytes()).ok()?;
+                }
+            });
+        }
+    });
+    (url, seen)
+}
+
+// ── folders the pull has not brought yet (their rows) ────────────────────────
+
+/// The files of a new folder are uploaded, the pull is behind, and the user
+/// renames the folder: the feed's entry for it must not make it here again.
+#[tokio::test]
+async fn the_pull_does_not_make_a_folder_again_whose_files_have_just_left_it() {
+    let w = World::new().await;
+    w.hydrated("/quelle/a.txt");
+    w.mv("/quelle", "/ziel");
+
+    let made = crate::sync::reconcile::before_write(&w.db, &*w.fs, &w.root, &w.abs("/quelle"), "/quelle");
+
+    assert!(made.is_err(), "the folder would be made again");
+    // Another device's new folder, also one named like a folder with files here.
+    w.hydrated("/bleibt/b.txt");
+    for rel in ["/neu", "/bleibt"] {
+        crate::sync::reconcile::before_write(&w.db, &*w.fs, &w.root, &w.abs(rel), rel).unwrap();
+    }
+}
+
+/// The same, noticed before the feed's entry came: the server's folder is left
+/// empty by the file's move and has no row here that would delete it.
+#[tokio::test]
+async fn a_folder_without_a_row_left_empty_by_a_move_is_removed_from_the_server() {
+    let mut w = World::new().await;
+    w.folder("/ziel", true);
+    w.hydrated("/quelle/a.txt");
+    w.mv("/quelle/a.txt", "/ziel/a.txt");
+    std::fs::remove_dir(w.abs("/quelle")).unwrap();
+    w.gone("/quelle/a.txt");
+    w.came("/ziel/a.txt");
+    let moved = w.move_mock("/quelle/a.txt", "/ziel/a.txt", 200).await;
+    let _list = w.server.mock("GET", FILES)
+        .match_query(Matcher::Any)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"entries": [], "next_cursor": ""}"#)
+        .create_async().await;
+    let folder = w.delete_mock("/quelle").await;
+
+    w.cycle().await;
+    w.cycle().await;
+
+    moved.assert_async().await;
+    folder.assert_async().await;
+}
+
+/// A folder that is still here keeps its place on the server, however empty.
+#[tokio::test]
+async fn a_folder_that_still_stands_is_not_removed_when_a_file_leaves_it() {
+    let mut w = World::new().await;
+    w.folder("/ziel", true);
+    w.hydrated("/quelle/a.txt");
+    w.mv("/quelle/a.txt", "/ziel/a.txt");
+    w.gone("/quelle/a.txt");
+    w.came("/ziel/a.txt");
+    let moved = w.move_mock("/quelle/a.txt", "/ziel/a.txt", 200).await;
+    let delete = w.no_delete().await;
+
+    w.cycle().await;
+    w.cycle().await;
+
+    moved.assert_async().await;
+    delete.assert_async().await;
+}
+
+/// The tombstones of a deleted folder come in while another one, with the same
+/// names in it, stands at its place: what the server has there stays.
+#[tokio::test]
+async fn a_folder_delete_coming_back_leaves_the_folder_that_took_the_name() {
+    for noticed in [false, true] {
+        let mut w = World::new().await;
+        w.replace_a_folder_quietly();
+        for rel in ["/ziel", "/ziel/a.txt", "/ziel/sub", "/ziel/sub/b.txt"] {
+            w.db.set_status("root-1", rel, SyncStatus::PendingIncomingDelete).unwrap();
+        }
+        if noticed {
+            for rel in ["/ziel/a.txt", "/ziel/sub/b.txt", "/ziel/sub", "/ziel"] {
+                w.gone(rel);
+            }
+            w.walk();
+        }
+        let _stat = w.server.mock("POST", "/api/v1/sync-roots/srv-1/files/stat")
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"results": []}"#)
+            .create_async().await;
+
+        crate::sync::reconcile_incoming_delete::settle_incoming_deletes(&w.db, &*w.fs, &w.api, &w.removes, &w.root)
+            .await
+            .unwrap();
+
+        for (rel, content) in [("/ziel/a.txt", "content of /quelle/a.txt"), ("/ziel/sub/b.txt", "content of /quelle/sub/b.txt")] {
+            assert_eq!(std::fs::read_to_string(w.abs(rel)).ok().as_deref(), Some(content), "noticed: {noticed}");
+        }
+    }
+}
+
+// ── a link where a renamed folder was (ADR-0105) ─────────────────────────────
+
+/// `from` with a local and two online-only files, renamed to `to` while nothing
+/// is noticed, a link at `from` pointing at `target`, and a new file that sorts
+/// after all of them.
+#[cfg(unix)]
+fn renamed_and_linked(w: &World, from: &str, to: &str, outside: bool) {
+    w.folder(from, true);
+    w.folder(&format!("{from}/sub"), true);
+    w.hydrated(&format!("{from}/a.txt"));
+    w.online(&format!("{from}/online.txt"));
+    w.online(&format!("{from}/sub/b.txt"));
+    w.mv(from, to);
+    let target = if outside { w.tmp.path().join("outside") } else { w.abs(to) };
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(target, w.abs(from)).unwrap();
+    std::fs::write(w.abs("/zzz.txt"), "new").unwrap();
+}
+
+#[cfg(unix)]
+fn assert_followed(w: &World, from: &str, to: &str) {
+    for name in ["a.txt", "online.txt", "sub/b.txt"] {
+        let row = w.db.get_file("root-1", &format!("{to}/{name}")).unwrap();
+        assert!(row.is_some_and(|r| r.server_hash.is_some()), "{to}/{name} has lost its row");
+        assert!(w.abs(&format!("{to}/{name}")).is_file());
+        assert!(w.db.get_file("root-1", &format!("{from}/{name}")).unwrap().is_none());
+    }
+    let owed: Vec<_> = w.db.list_moves("root-1").unwrap().into_iter()
+        .map(|o| (o.from_path, o.to_path, o.is_delete))
+        .collect();
+    assert_eq!(owed, [(from.to_string(), to.to_string(), false)]);
+}
+
+/// The walk after a start: it neither stops at the link nor forgets the rows,
+/// whichever of the two names it comes to first.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_walk_follows_a_folder_renamed_and_replaced_by_a_link() {
+    for (from, to, outside) in
+        [("/hinter", "/echt", false), ("/alt", "/neu", false), ("/hinter", "/echt", true), ("/alt", "/neu", true)]
+    {
+        let mut w = World::new().await;
+        renamed_and_linked(&w, from, to, outside);
+
+        w.walk();
+
+        assert_followed(&w, from, to);
+        let new = w.db.get_file("root-1", "/zzz.txt").unwrap();
+        assert_eq!(new.map(|r| r.sync_status), Some(SyncStatus::Pending), "{from} → {to}");
+
+        let moved = w.move_mock(from, to, 200).await;
+        let delete = w.no_delete().await;
+        w.cycle().await;
+        w.walk();
+        w.cycle().await;
+        moved.assert_async().await;
+        delete.assert_async().await;
+        assert!(w.db.list_moves("root-1").unwrap().iter().all(|o| o.remote_done));
+        for name in ["a.txt", "online.txt", "sub/b.txt"] {
+            assert!(w.db.get_file("root-1", &format!("{to}/{name}")).unwrap().is_some());
+        }
+        if outside {
+            let through = std::fs::read_dir(w.tmp.path().join("outside")).unwrap().count();
+            assert_eq!(through, 0, "nothing was written through the link");
+        }
+    }
+}
+
+/// The same while the client runs: the rename and the link are reported, in
+/// either order.
+#[cfg(unix)]
+#[tokio::test]
+async fn events_follow_a_folder_renamed_and_replaced_by_a_link() {
+    for link_first in [false, true] {
+        let w = World::new().await;
+        renamed_and_linked(&w, "/hinter", "/echt", false);
+        let rename = || {
+            let step = record_rename(&w.db, &*w.fs, &w.root, &w.abs("/hinter"), &w.abs("/echt"));
+            if !matches!(step, Ok(RenameStep::Done)) {
+                if matches!(step, Ok(RenameStep::StageBoth) | Err(_)) {
+                    w.gone("/hinter");
+                }
+                w.came("/echt");
+            }
+        };
+
+        if link_first {
+            w.came("/hinter");
+            rename();
+        } else {
+            rename();
+            w.came("/hinter");
+        }
+        w.came("/zzz.txt");
+        moves::resolve_vacated(&w.db, &*w.fs, &w.root).unwrap();
+
+        assert_followed(&w, "/hinter", "/echt");
+    }
+}
+
+/// One file renamed and a file symlink left at its old name, pointing at the
+/// new one or out of the sync folder: its row follows, the server moves it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_walk_follows_a_file_renamed_and_replaced_by_a_link() {
+    for (from, to, online, outside) in [
+        ("/alt.txt", "/neu.txt", true, false),
+        ("/neu.txt", "/alt.txt", true, false),
+        ("/alt.txt", "/neu.txt", false, false),
+        ("/alt.txt", "/neu.txt", true, true),
+    ] {
+        let mut w = World::new().await;
+        if online { w.online(from); } else { w.hydrated(from); }
+        w.mv(from, to);
+        let target = w.tmp.path().join("outside.txt");
+        std::fs::write(&target, "x").unwrap();
+        std::os::unix::fs::symlink(if outside { target } else { w.abs(to) }, w.abs(from)).unwrap();
+        let case = format!("{from} -> {to}, online {online}, outside {outside}");
+
+        w.walk();
+
+        let row = w.db.get_file("root-1", to).unwrap();
+        assert!(row.is_some_and(|r| r.server_hash.is_some()), "{case}: the row is lost");
+        assert!(w.db.get_file("root-1", from).unwrap().is_none(), "{case}");
+
+        let moved = w.move_mock(from, to, 200).await;
+        let delete = w.no_delete().await;
+        w.cycle().await;
+        w.walk();
+        w.cycle().await;
+        moved.assert_async().await;
+        delete.assert_async().await;
+        assert!(w.db.get_file("root-1", to).unwrap().is_some(), "{case}");
+    }
+}
+
+/// The same while the client runs, with the link reported before or after the
+/// rename.
+#[cfg(unix)]
+#[tokio::test]
+async fn events_follow_a_file_renamed_and_replaced_by_a_link() {
+    for link_first in [false, true] {
+        let w = World::new().await;
+        w.online("/alt.txt");
+        w.mv("/alt.txt", "/neu.txt");
+        std::os::unix::fs::symlink(w.abs("/neu.txt"), w.abs("/alt.txt")).unwrap();
+        let rename = || {
+            let step = record_rename(&w.db, &*w.fs, &w.root, &w.abs("/alt.txt"), &w.abs("/neu.txt"));
+            if !matches!(step, Ok(RenameStep::Done)) {
+                if matches!(step, Ok(RenameStep::StageBoth) | Err(_)) {
+                    w.gone("/alt.txt");
+                }
+                w.came("/neu.txt");
+            }
+        };
+
+        if link_first {
+            w.came("/alt.txt");
+            rename();
+        } else {
+            rename();
+            w.came("/alt.txt");
+        }
+        moves::resolve_vacated(&w.db, &*w.fs, &w.root).unwrap();
+
+        let row = w.db.get_file("root-1", "/neu.txt").unwrap();
+        assert!(row.is_some_and(|r| r.server_hash.is_some()), "link first {link_first}: the row is lost");
+        assert!(w.db.get_file("root-1", "/alt.txt").unwrap().is_none(), "link first {link_first}");
+        let owed: Vec<_> = w.db.list_moves("root-1").unwrap().into_iter()
+            .map(|o| (o.from_path, o.to_path, o.is_delete))
+            .collect();
+        assert_eq!(owed, [("/alt.txt".to_string(), "/neu.txt".to_string(), false)]);
+    }
 }

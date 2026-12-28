@@ -1,6 +1,25 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use tauri::Emitter;
 
 use super::SyncEngine;
+
+/// Set while the server connection cannot be established.
+static SERVER_UNREACHABLE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_server_unreachable(unreachable: bool) {
+    SERVER_UNREACHABLE.store(unreachable, Ordering::Relaxed);
+}
+
+pub(super) fn server_unreachable() -> bool {
+    SERVER_UNREACHABLE.load(Ordering::Relaxed)
+}
+
+/// Nothing is being transferred to a server that cannot be reached: what is
+/// waiting for it shows as "offline" rather than "syncing".
+fn shown_status(status: &str, unreachable: bool) -> &str {
+    if unreachable && status == "syncing" { "offline" } else { status }
+}
 
 impl SyncEngine {
     /// Emit sync_status_changed with the full status object (pending_count
@@ -14,6 +33,7 @@ impl SyncEngine {
                       else if pending_count  > 0 { "syncing" }
                       else                       { "idle" };
         let effective = if status.is_empty() { derived } else { status };
+        let effective = shown_status(effective, server_unreachable());
         self.app.emit("sync_status_changed", serde_json::json!({
             "pending_count":  pending_count,
             "conflict_count": conflict_count,
@@ -67,7 +87,16 @@ fn status_for(summary: Option<(bool, bool)>, walking: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::status_for;
+    use super::{shown_status, status_for};
+
+    #[test]
+    fn waiting_for_an_unreachable_server_shows_as_offline() {
+        assert_eq!(shown_status("syncing", true), "offline");
+        assert_eq!(shown_status("syncing", false), "syncing");
+        for status in ["idle", "conflict", "unauthenticated"] {
+            assert_eq!(shown_status(status, true), status);
+        }
+    }
 
     #[test]
     fn status_matrix() {

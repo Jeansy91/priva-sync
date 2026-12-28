@@ -18,6 +18,7 @@
 mod apply;
 mod content;
 mod detect;
+mod folders;
 mod journal;
 mod placeholders;
 mod server;
@@ -53,6 +54,7 @@ pub(super) use content::{
 #[cfg(test)]
 pub(super) use content::repoint_synced;
 pub(super) use detect::{adopt, may_delete, resolve_vacated};
+pub(super) use folders::{delete_folder, delete_outermost_first, FolderDelete, FOLDER_DELETES};
 pub(super) use journal::{
     arrived_at,
     forget_deleted,
@@ -62,8 +64,11 @@ pub(super) use journal::{
     InFlight,
     is_held,
     now_held,
+    own_upload,
     record_upload,
     Recorded,
+    upload_refused,
+    upload_starts,
 };
 #[cfg(windows)]
 pub(crate) use placeholders::claim_online_only_files;
@@ -83,7 +88,7 @@ use crate::db::{LocalDb, LocalFile, SyncRootEntry, SyncStatus};
 
 use super::ignore::IgnoreMatcher;
 use super::local_fs::LocalFs;
-use super::paths::resolve_row_path;
+use super::paths::{is_behind_link, resolve_row_path};
 
 // The submodules name the sync module's items as `super::…`, as the code did
 // while it was one file.
@@ -124,8 +129,33 @@ fn excluded(db: &LocalDb, rel: &str, is_dir: bool) -> bool {
             .is_ignored_db_path(rel, is_dir)
 }
 
+/// Where to reach the entry of the row `rel`. An error when a link is in the
+/// way: nothing is changed through one. For a mere look use [`row_stands`], so
+/// that one link does not stop a whole pass (ADR-0105).
 fn row_abs(db: &LocalDb, root: &SyncRootEntry, rel: &str) -> Result<PathBuf> {
     Ok(resolve_row_path(db, &root.id, Path::new(&root.local_path), rel)?)
+}
+
+/// [`row_abs`], `None` behind a link: nothing of the sync folder stands there.
+fn row_stands(db: &LocalDb, root: &SyncRootEntry, rel: &str) -> Result<Option<PathBuf>> {
+    match resolve_row_path(db, &root.id, Path::new(&root.local_path), rel) {
+        Ok(path) => Ok(Some(path)),
+        Err(e) if is_behind_link(&e) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether an entry of the sync folder is at the path of the row `rel`.
+fn row_exists(db: &LocalDb, root: &SyncRootEntry, rel: &str) -> Result<bool> {
+    Ok(match row_stands(db, root, rel)? {
+        Some(path) => path.try_exists()?,
+        None => false,
+    })
+}
+
+/// The identity of the entry of the sync folder at the path of the row `rel`.
+fn row_identity(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, rel: &str) -> Result<Option<Vec<u8>>> {
+    Ok(row_stands(db, root, rel)?.and_then(|path| fs.identity(&path).ok()))
 }
 
 fn in_other_root(db: &LocalDb, root: &SyncRootEntry, path: &Path) -> bool {

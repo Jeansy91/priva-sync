@@ -9,7 +9,7 @@ use unicode_normalization::UnicodeNormalization as _;
 use crate::db::{LocalDb, LocalFile, SyncRootEntry, SyncStatus};
 
 use super::{
-    excluded, in_other_root, in_recycle_bin, is_other_rows_file, never_sent, parent_and_name, PARKED, row_abs, server_has, server_known, under,
+    excluded, in_other_root, in_recycle_bin, is_other_rows_file, never_sent, parent_and_name, PARKED, row_abs, row_exists, row_identity, row_stands, server_has, server_known, under,
 };
 use super::content::{lives_elsewhere, repoint, still_there, take_identity, untouched};
 use super::journal::follow;
@@ -48,7 +48,7 @@ pub(super) fn lift(db: &LocalDb, root: &SyncRootEntry, from: &str, to: &str) -> 
             || to_dir.is_empty()
             || under(from_dir, to_dir)
             || under(to_dir, from_dir)
-            || row_abs(db, root, from_dir)?.try_exists()?
+            || row_exists(db, root, from_dir)?
             || server_has(db, &root.id, to_dir)?
         {
             return Ok((from, to));
@@ -73,7 +73,7 @@ fn stands_for(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, from: &str, 
     let Some(own) = db.get_file(&root.id, from)?.filter(|r| !r.is_dir).and_then(|r| r.file_identity) else {
         return Ok(true);
     };
-    if fs.identity(&row_abs(db, root, to)?).is_ok_and(|current| current == own) {
+    if row_identity(db, fs, root, to)?.is_some_and(|current| current == own) {
         return Ok(true);
     }
     let base = Path::new(&root.local_path);
@@ -128,7 +128,8 @@ pub(in crate::sync) fn apply_move(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRoo
     }
     info!("moved: {from} → {to}");
     let Some(row) = db.get_file(&root.id, to)? else { return Ok(true) };
-    let abs = row_abs(db, root, to)?;
+    // A link there by now: the row has followed, the rest is judged later.
+    let Some(abs) = row_stands(db, root, to)? else { return Ok(true) };
     // The event may be old news: something else can be at `to` by now. The row
     // keeps its own file then and is judged.
     // Without an identity the row cannot tell, but another row's online-only
@@ -197,16 +198,23 @@ pub(in crate::sync) fn claim(
     let _gate = db.gate();
     let Some(blob) = fs.placeholder_path(path).filter(|b| b != rel) else { return Ok(()) };
     let Some(source) = db.get_file(&root.id, &blob)? else { return Ok(()) };
-    let old = row_abs(db, root, &source.path)?;
+    // Behind a link: nothing stands there any more.
+    let old = row_stands(db, root, &source.path)?;
     // Not one that only took over the name since, nor when the file is already
     // the file of the row it stands at.
     let accounted = db.get_file(&root.id, rel)?
         .is_some_and(|r| r.file_identity.is_some() && r.file_identity == fs.identity(path).ok());
+    // The row may have taken the identity of a new, plain file put at its path
+    // unheard, whose upload is still owed. The online file naming that path is
+    // the row's own then, and the upload would go over its only content.
+    let replaced = source.sync_status == SyncStatus::Pending
+        && fs.is_dehydrated(path)
+        && old.as_deref().is_some_and(|old| old.is_file() && fs.placeholder_path(old).is_none());
     if source.is_dir
         || !server_known(&source)
         || accounted
-        || (old.try_exists()? && fs.placeholder_path(&old).as_ref() == Some(&blob))
-        || lives_elsewhere(fs, root, &source, path)
+        || (row_exists(db, root, &source.path)? && fs.placeholder_path(old.as_deref().unwrap_or(path)).as_ref() == Some(&blob))
+        || (!replaced && lives_elsewhere(fs, root, &source, path))
     {
         return Ok(());
     }
@@ -215,6 +223,10 @@ pub(in crate::sync) fn claim(
         // still stores.
         if db.list_rows_by_identity(&root.id, &identity)?.iter().all(|r| r.path == source.path) {
             db.set_file_identity(&root.id, &source.path, &identity)?;
+            if replaced {
+                // It follows its file, and the new one is uploaded as new.
+                db.mark_disappeared(&root.id, &source.path)?;
+            }
         }
     }
     Ok(())
@@ -223,7 +235,7 @@ pub(in crate::sync) fn claim(
 /// Whether `row` below a moved folder is no part of it: its file is at the
 /// row's own path, in a new folder under the old name.
 fn is_newcomer(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFile) -> Result<bool> {
-    Ok(row.file_identity.is_some() && fs.identity(&row_abs(db, root, &row.path)?).ok() == row.file_identity)
+    Ok(row.file_identity.is_some() && row_identity(db, fs, root, &row.path)? == row.file_identity)
 }
 
 /// A row without an identity is about to take one from the file at `path`,
@@ -350,7 +362,7 @@ pub(in crate::sync) fn holds_another_rows_file(
             if other.path != rel
                 && other.is_dir == is_dir
                 && server_known(&other)
-                && fs.identity(&row_abs(db, root, &other.path)?).ok() != identity
+                && row_identity(db, fs, root, &other.path)? != identity
             {
                 return Ok(true);
             }
@@ -371,8 +383,8 @@ pub(in crate::sync) fn holds_another_rows_file(
         if other.file_identity.is_some() && other.file_identity != identity {
             continue;
         }
-        let old = row_abs(db, root, &other.path)?;
-        if !old.try_exists()? || fs.placeholder_path(&old).as_ref() != Some(&blob) {
+        let old = row_stands(db, root, &other.path)?;
+        if !row_exists(db, root, &other.path)? || old.and_then(|old| fs.placeholder_path(&old)).as_ref() != Some(&blob) {
             return Ok(true);
         }
     }
@@ -380,16 +392,21 @@ pub(in crate::sync) fn holds_another_rows_file(
 }
 
 /// Whether nothing is at `path` because the file of the row at `rel` has moved
-/// on inside the folder, reported or not.
+/// on inside the folder, reported or not. A folder the server has and no row
+/// here yet: whether that is so for any file below it.
 pub(in crate::sync) fn moved_on(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, path: &Path, rel: &str) -> Result<bool> {
     if !fs.can_locate() || path.try_exists()? {
         return Ok(false);
     }
     let base = Path::new(&root.local_path);
-    Ok(db.get_file(&root.id, rel)?.and_then(|r| r.file_identity).is_some_and(|own| {
-        matches!(find(fs, base, &own), Location::At(found)
+    let elsewhere = |row: &LocalFile| row.file_identity.as_deref().is_some_and(|own| {
+        matches!(find(fs, base, own), Location::At(found)
             if relative_path(base, &found).is_ok() && !in_recycle_bin(&found))
-    }))
+    });
+    Ok(match db.get_file(&root.id, rel)? {
+        Some(row) => elsewhere(&row),
+        None => db.list_rows_under(&root.id, rel)?.iter().any(|r| !r.is_dir && elsewhere(r)),
+    })
 }
 
 /// Whether applying a rename from the server, of the row at `old` (at `old_abs`)
@@ -475,7 +492,7 @@ pub(in crate::sync) fn move_row(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootE
 fn judge_if_missing(db: &LocalDb, root: &SyncRootEntry, row: &LocalFile) -> Result<bool> {
     let open = matches!(row.sync_status, SyncStatus::Synced | SyncStatus::Pending)
         && server_known(row)
-        && !row_abs(db, root, &row.path)?.try_exists()?;
+        && !row_exists(db, root, &row.path)?;
     if open {
         db.mark_disappeared(&root.id, &row.path)?;
     }
@@ -502,10 +519,12 @@ fn merge_folder(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, from: &str
         if row.is_dir && !db.list_rows_under(&root.id, &row.path)?.is_empty() {
             continue;
         }
-        let target_abs = row_abs(db, root, &target)?;
+        let target_abs = row_stands(db, root, &target)?;
         // The name alone says nothing: what stands there may be another file
         // while this one is somewhere else.
-        if !target_abs.try_exists()? || (!row.is_dir && lives_elsewhere(fs, root, &row, &target_abs)) {
+        if !row_exists(db, root, &target)?
+            || (!row.is_dir && target_abs.is_some_and(|at| lives_elsewhere(fs, root, &row, &at)))
+        {
             // Moved elsewhere or deleted: judged like any other missing file.
             judge_if_missing(db, root, &row)?;
         } else if !row.is_dir {
@@ -528,7 +547,7 @@ fn merge_folder(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, from: &str
                 return Ok(false);
             }
         }
-        let Ok(identity) = fs.identity(&row_abs(db, root, from)?) else { return Ok(false) };
+        let Some(identity) = row_identity(db, fs, root, from)? else { return Ok(false) };
         db.set_file_identity(&root.id, from, &identity)?;
         db.set_status(&root.id, from, SyncStatus::Synced)?;
         return Ok(true);
@@ -544,12 +563,12 @@ fn join_staged(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, staged: &Lo
     if !never_sent(staged) || !db.get_file(&root.id, &staged.path)?.as_ref().is_some_and(never_sent) {
         return Ok(false);
     }
-    let Ok(identity) = fs.identity(&row_abs(db, root, &staged.path)?) else { return Ok(false) };
+    let Some(identity) = row_identity(db, fs, root, &staged.path)? else { return Ok(false) };
     for old in db.list_rows_by_identity(&root.id, &identity)? {
         if old.path != staged.path
             && !old.is_dir
             && server_known(&old)
-            && !row_abs(db, root, &old.path)?.try_exists()?
+            && !row_exists(db, root, &old.path)?
         {
             return apply_move(db, fs, root, &old.path, &staged.path);
         }
@@ -611,7 +630,7 @@ pub(super) fn content_arrived(
     if sent == row.content_hash.as_slice() {
         return Ok(true);
     }
-    let abs = row_abs(db, root, to)?;
+    let Some(abs) = row_stands(db, root, to)? else { return Ok(false) };
     // Its very file, online-only: what it holds is what the server has for the
     // row, and that is at `to` as well.
     if row.server_hash.as_deref() == Some(sent)
@@ -637,7 +656,7 @@ pub(super) fn content_arrived(
 pub(super) fn retire_arrived(db: &LocalDb, fs: &dyn LocalFs, root: &SyncRootEntry, row: &LocalFile, to: &str) -> Result<()> {
     db.set_status(&root.id, &row.path, SyncStatus::PendingDelete)?;
     if let Some(own) = row.file_identity.as_deref() {
-        if still_there(fs, &row_abs(db, root, to)?, own) {
+        if row_stands(db, root, to)?.is_some_and(|at| still_there(fs, &at, own)) {
             db.set_file_identity(&root.id, to, own)?;
         }
     }

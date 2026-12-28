@@ -408,6 +408,65 @@ zurück kommt der alte.
 - Bewusst verworfen wird nur die Änderung in einer schreibgeschützten Freigabe
   (ADR-0011).
 
+## Nachtrag: einen Ordner löschen, während unter dem Namen wieder einer steht
+
+Der Server löscht mit einem Ordner alles darunter, ohne `If-Match`. Wurde ein
+Ordner gelöscht und sofort ein anderer auf seinen Namen gelegt, urteilte der
+Client nach der Identität der alten Ordnerzeile („weg“) und schickte diese
+Löschung neben den Uploads ab. Sie nahm die neuen Dateien am Server mit, der
+Pull entfernte sie dann lokal.
+
+- Steht am Pfad wieder ein Ordner, ist die Ordnerzeile nicht gelöscht
+  (`Verdict::Present`). Die alten Dateien werden einzeln gelöscht, mit Version.
+- Ordner-Löschungen laufen nach allem anderen eines Schubs, die äußersten
+  zuerst. Ordner, die nicht ineinander liegen, laufen nebeneinander (bis zu 3),
+  ebenso die Listen einer Ebene; höchstens 3 Anfragen sind gleichzeitig
+  unterwegs. Währenddessen wird nichts hochgeladen. Eine Löschung
+  beantwortet die vorgemerkten Ordner darunter mit: eine `DELETE`-Anfrage je
+  Baum, eine Liste je Ordner darin, ein `stat`.
+- Wird der Schub unterbrochen oder schlägt eine Anfrage fehl, bleibt die Zeile
+  vorgemerkt.
+- Ein Ordner wird am Server nur gelöscht, wenn keine Zeile darunter offen ist
+  und jede Datei, die der Server dort hat, zu einer Zeile mit diesem Inhalt
+  gehört, deren Datei lokal fehlt. Sonst gehen nur diese Dateien, einzeln mit
+  Version; der Ordner bleibt und der Pull holt den Rest.
+- Eine ausgeschlossene Datei (Ignore-Muster, `.tmp`, `.conflict.`) ohne Zeile
+  hält den Ordner nicht fest, sie wird wie bisher mitgelöscht.
+- Was nach der Antwort unter dem Pfad liegt, wird neu hochgeladen.
+
+Grenze: Zwischen der Liste und der Löschung kann ein anderes Gerät etwas in den
+Ordner legen; es landet im Papierkorb des Servers. Schließen lässt sich das nur
+am Server, etwa mit einer Löschung nur für Ordner ohne Dateien. Dateien, deren
+Name hier nicht angelegt werden kann, halten den Ordner am Server fest.
+
+Hat eine Zeile ungemeldet die Identität einer neuen Datei an ihrem Pfad
+übernommen, während ihr Upload aussteht, und wird die Online-Datei, die den
+Pfad noch nennt, anderswo gefunden, gehört die Zeile wieder ihr (`claim`).
+
+## Nachtrag: ein überholter Upload bleibt nicht am Server liegen
+
+Ein Ordner wurde gelöscht, während eine große Datei daraus hochlud, und ein
+anderer bekam seinen Namen. Der Server speicherte die alte Datei erst danach,
+keine Zeile stand mehr für sie, sie blieb dort liegen. Der Ordner-Move traf auf
+sie, die alte Fassung gewann, die neue wurde zur `.conflict`-Kopie.
+
+Jeder Upload wird deshalb vor dem Senden notiert (`local_unclaimed`: Pfad,
+Hash, Version; `-1` ohne Antwort), bis eine Zeile oder ein Lösch-Auftrag für
+ihn steht. Was übrig ist, wird vor den Moves erledigt:
+
+- Liegt am Server unter dem Pfad nicht dieser Inhalt in dieser Version, hat
+  jemand anderes geschrieben: nichts tun. Ohne Antwort wird eine Stunde lang
+  nachgesehen, ein langsamer Server kann noch speichern.
+- Steht unter dem Namen eine eigene Zeile, übernimmt sie Hash und Version, ihr
+  Upload ersetzt die Fassung mit `If-Match`. Ein Lösch-Auftrag bekommt die
+  Version.
+- Sonst DELETE mit `If-Match`, danach die leeren Ordner darüber, für die hier
+  nichts steht.
+
+Trifft ein Upload auf einen Konflikt mit selbst gesendetem Inhalt, übernimmt
+die Zeile dessen Version, statt eine Konfliktkopie anzulegen. Der Pull wartet,
+solange ein beantworteter, überholter Upload offen ist.
+
 ## Bekannte Grenzen
 
 - Verschwindet ein Ordner, der keine eigene Ordnerzeile hat, bemerkt der Walk die
@@ -419,6 +478,9 @@ zurück kommt der alte.
 - Zwischen dem letzten Blick und dem Schreiben oder Löschen bleibt ein sehr
   kurzes Fenster. Ein Programm, das auch `ChangeTime` zurücksetzt, wird nicht
   bemerkt.
+- Wird eine Online-Datei ohne Ereignis während eines Walks verschoben und an
+  ihren Pfad eine neue gelegt, kann deren Upload den Inhalt am Server
+  überschreiben, wenn er läuft, bevor die verschobene Datei gesehen wurde.
 
 ## Referenzen
 
