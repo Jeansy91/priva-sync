@@ -133,7 +133,8 @@ verifiziert, bevor es installiert wird.
 Der Server bietet Clients nur die Client-Version an, die seiner eigenen Version entspricht
 (ADR-0088, löst ADR-0035, ADR-0068 und ADR-0086 ab). `GET /updates/{target}/{version}`
 antwortet im Tauri-Updater-Format mit einer URL direkt auf das GitHub-Release
-`https://github.com/priva-sync/priva-sync/releases/download/v<Server-Version>/<Asset>`. Asset-Name
+`https://github.com/Jeansy91/priva-sync/releases/download/v<Server-Version>/<Asset>`. Das ist die
+Adresse vor dem Umzug, GitHub leitet sie weiter (ADR-0095). Asset-Name
 und Signatur je Plattform stammen aus `apps/server/internal/clientrelease/manifest.json`, das die
 CI vor dem Image-Build schreibt und das per `go:embed` ins Binary wandert. Im Repository liegt
 eine leere Variante; ein lokal gebauter Server bietet dadurch keine Updates an.
