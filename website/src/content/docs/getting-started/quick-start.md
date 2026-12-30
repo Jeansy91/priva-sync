@@ -9,13 +9,13 @@ You need a Linux host (or any machine) with Docker and the Docker Compose plugin
 
 ## 1. Get the files
 
-Get [`docker-compose.yml`](https://github.com/Jeansy91/priva-sync/blob/main/docker-compose.yml) and [`.env.example`](https://github.com/Jeansy91/priva-sync/blob/main/.env.example) from the repository. In `docker-compose.yml`, replace the `build:` block of the `server` service with the published image:
+Get [`docker-compose.yml`](https://github.com/priva-sync/priva-sync/blob/main/docker-compose.yml) and [`.env.example`](https://github.com/priva-sync/priva-sync/blob/main/.env.example) from the repository. In `docker-compose.yml`, replace the `build:` block of the `server` service with the published image:
 
 ```yaml
-image: ghcr.io/jeansy91/privasync-server:latest
+image: ghcr.io/priva-sync/privasync-server:latest
 ```
 
-Instead of `latest` you can pin a version. All versions are listed under [Releases](https://github.com/Jeansy91/priva-sync/releases).
+Instead of `latest` you can pin a version. All versions are listed under [Releases](https://github.com/priva-sync/priva-sync/releases).
 
 ## 2. Create the `.env` file
 
@@ -49,7 +49,7 @@ curl http://localhost:8080/healthz
 
 ## 4. Install the desktop client
 
-Download the client for your system from the [Releases](https://github.com/Jeansy91/priva-sync/releases/latest) page:
+Download the client for your system from the [Releases](https://github.com/priva-sync/priva-sync/releases/latest) page:
 
 - **Windows (x86_64):** `privasync-windows-x86_64-setup.exe`
 - **Linux (x86_64):** `privasync-linux-x86_64.AppImage` (make it executable and run it)
@@ -60,7 +60,7 @@ Start the client, enter the URL of your server and sign in. The builds are not s
 ## Before you go public
 
 :::caution[Important]
-- **Run exactly one server instance.** `--scale server=2` is not supported ([ADR-0039](https://github.com/Jeansy91/priva-sync/blob/main/docs/adr/0039-single-server-instance.md)).
+- **Run exactly one server instance.** `--scale server=2` is not supported ([ADR-0039](https://github.com/priva-sync/priva-sync/blob/main/docs/adr/0039-single-server-instance.md)).
 - **Use HTTPS** through a reverse proxy, and set `BASE_URL` and `CORS_ORIGINS` to your public URL, for example `https://sync.example.com`.
 - **Behind a reverse proxy, set `TRUSTED_PROXIES`**, otherwise rate limit, login lockout and audit log lose their meaning.
 :::

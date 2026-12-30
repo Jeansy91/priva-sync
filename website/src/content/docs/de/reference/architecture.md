@@ -5,7 +5,7 @@ sidebar:
   order: 1
 ---
 
-PrivaSync ist ein selbst gehosteter Datei-Sync mit zentralem Server, Desktop-Client, Web-Client und eigener Sync-Engine. Korrektheit bei parallelen Schreibzugriffen ist eine harte Anforderung, Geschwindigkeit kommt danach. Die vollständige Spezifikation steht in [SPEC.md](https://github.com/Jeansy91/priva-sync/blob/main/SPEC.md); diese Seite ist die Kurzfassung.
+PrivaSync ist ein selbst gehosteter Datei-Sync mit zentralem Server, Desktop-Client, Web-Client und eigener Sync-Engine. Korrektheit bei parallelen Schreibzugriffen ist eine harte Anforderung, Geschwindigkeit kommt danach. Die vollständige Spezifikation steht in [SPEC.md](https://github.com/priva-sync/priva-sync/blob/main/SPEC.md); diese Seite ist die Kurzfassung.
 
 ## Komponenten
 

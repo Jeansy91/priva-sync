@@ -7,7 +7,7 @@ sidebar:
 
 import { Steps, Aside, FileTree } from '@astrojs/starlight/components';
 
-Diese Anleitung installiert PrivaSync und PostgreSQL mit Docker Compose und dem veröffentlichten Image `ghcr.io/jeansy91/privasync-server`. Prüfe zuerst die [Voraussetzungen](/priva-sync/de/admin/requirements/).
+Diese Anleitung installiert PrivaSync und PostgreSQL mit Docker Compose und dem veröffentlichten Image `ghcr.io/priva-sync/privasync-server`. Prüfe zuerst die [Voraussetzungen](/priva-sync/de/admin/requirements/).
 
 <Steps>
 
@@ -16,7 +16,7 @@ Diese Anleitung installiert PrivaSync und PostgreSQL mit Docker Compose und dem 
    Klone das Repository (oder kopiere `docker-compose.yml` und `.env.example` daraus) in ein Verzeichnis auf deinem Server.
 
    ```bash
-   git clone https://github.com/Jeansy91/priva-sync.git
+   git clone https://github.com/priva-sync/priva-sync.git
    cd priva-sync
    cp .env.example .env
    ```
@@ -28,7 +28,7 @@ Diese Anleitung installiert PrivaSync und PostgreSQL mit Docker Compose und dem 
    ```yaml
    services:
      server:
-       image: ghcr.io/jeansy91/privasync-server:latest
+       image: ghcr.io/priva-sync/privasync-server:latest
    ```
 
    Wie du statt `latest` eine feste Version verwendest, steht weiter unten unter [Versionen festlegen](#versionen-festlegen).
@@ -114,10 +114,10 @@ Die PostgreSQL-Daten liegen im benannten Docker-Volume `pgdata`. Was du sichern 
 `latest` folgt immer dem neuesten Release. Für planbare Updates legst du eine exakte Version fest:
 
 ```yaml
-image: ghcr.io/jeansy91/privasync-server:<version>
+image: ghcr.io/priva-sync/privasync-server:<version>
 ```
 
-Alle Versionen findest du auf der [Releases-Seite](https://github.com/Jeansy91/priva-sync/releases). Der Server bietet den Desktop-Clients nur die Client-Version an, die zu seiner eigenen Version passt. Halte das Server-Image deshalb aktuell, siehe [Aktualisieren](/priva-sync/de/admin/updating/).
+Alle Versionen findest du auf der [Releases-Seite](https://github.com/priva-sync/priva-sync/releases). Der Server bietet den Desktop-Clients nur die Client-Version an, die zu seiner eigenen Version passt. Halte das Server-Image deshalb aktuell, siehe [Aktualisieren](/priva-sync/de/admin/updating/).
 
 ## Installation prüfen
 

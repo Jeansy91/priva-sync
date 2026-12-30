@@ -43,6 +43,6 @@ Beide Ports sprechen unverschlüsseltes HTTP. Stelle einen Reverse-Proxy mit TLS
 
 ## Clients
 
-Die Desktop-Clients (Windows, macOS, Linux) werden als Assets der [GitHub-Releases](https://github.com/Jeansy91/priva-sync/releases) veröffentlicht. Für automatische Client-Updates muss jeder Client GitHub erreichen können. Der Server selbst braucht keinen Zugriff auf GitHub.
+Die Desktop-Clients (Windows, macOS, Linux) werden als Assets der [GitHub-Releases](https://github.com/priva-sync/priva-sync/releases) veröffentlicht. Für automatische Client-Updates muss jeder Client GitHub erreichen können. Der Server selbst braucht keinen Zugriff auf GitHub.
 
 Nächster Schritt: [Installation](/priva-sync/de/admin/installation/).

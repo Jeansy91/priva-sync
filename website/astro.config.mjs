@@ -1,11 +1,11 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 
-const GITHUB = 'https://github.com/Jeansy91/priva-sync';
+const GITHUB = 'https://github.com/priva-sync/priva-sync';
 
 // Published to GitHub Pages as a project site (ADR-0092).
 export default defineConfig({
-  site: 'https://jeansy91.github.io',
+  site: 'https://priva-sync.github.io',
   base: '/priva-sync',
   trailingSlash: 'always',
   integrations: [

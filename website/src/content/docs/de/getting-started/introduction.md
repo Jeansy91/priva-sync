@@ -14,7 +14,7 @@ Die Prioritäten sind in dieser Reihenfolge: erst Korrektheit, dann Geschwindigk
 - **Klartext-Dateien.** Der Server legt deine Dateien als ganz normale Dateien auf der Platte ab. Das Datenverzeichnis kannst du auf dem Host durchsuchen, sichern oder per `rsync` kopieren, auch ohne dass PrivaSync läuft.
 - **Die Datenbank ist ein Index.** PostgreSQL hält nur Index und Metadaten und lässt sich aus dem Datenverzeichnis neu aufbauen.
 - **Konflikte behalten beide Seiten.** Ändern zwei Clients dieselbe Datei, bleibt die unterlegene Fassung als Kopie neben dem Original erhalten und lässt sich in der Web-Oberfläche auflösen.
-- **Ein Server, ein Container.** Das veröffentlichte Image `ghcr.io/jeansy91/privasync-server` enthält Server und Web-Oberfläche. Zusammen mit PostgreSQL ist das ein Docker-Compose-Stack aus zwei Diensten.
+- **Ein Server, ein Container.** Das veröffentlichte Image `ghcr.io/priva-sync/privasync-server` enthält Server und Web-Oberfläche. Zusammen mit PostgreSQL ist das ein Docker-Compose-Stack aus zwei Diensten.
 
 ## Was du bekommst
 
@@ -35,7 +35,7 @@ Für Einzelpersonen und kleine Teams, die Sync im Stil von Dropbox wollen, ohne 
 
 ## Vorab gut zu wissen
 
-- PrivaSync läuft als **genau eine Serverinstanz**. Horizontale Skalierung ist nicht vorgesehen ([ADR-0039](https://github.com/Jeansy91/priva-sync/blob/main/docs/adr/0039-single-server-instance.md)).
+- PrivaSync läuft als **genau eine Serverinstanz**. Horizontale Skalierung ist nicht vorgesehen ([ADR-0039](https://github.com/priva-sync/priva-sync/blob/main/docs/adr/0039-single-server-instance.md)).
 - Betreibe es hinter einem **Reverse-Proxy mit TLS**, sobald es aus dem Internet erreichbar ist.
 - Die Selbst-Aktualisierung der Desktop-Clients lädt von GitHub Releases. Damit Updates funktionieren, muss das GitHub-Repository öffentlich bleiben.
 
