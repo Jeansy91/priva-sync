@@ -66,7 +66,7 @@ If the database is lost but `./data` is intact, the database can be reconstructe
 Existing rows are left untouched and migrations run first. The tool is **not part of the published server image**. Run it from a checkout of the repository with a Go toolchain, against a reachable database:
 
 ```bash
-git clone https://github.com/Jeansy91/priva-sync.git
+git clone https://github.com/priva-sync/priva-sync.git
 cd priva-sync/apps/server
 DATABASE_URL='postgres://privasync:<DB_PASSWORD>@<db-host>:5432/privasync' \
   go run ./cmd/recover -data /path/to/data

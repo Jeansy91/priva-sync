@@ -40,3 +40,10 @@ Repository-Adresse. Den Umzug als offene Folge nennt bereits
   der bis dahin weder 0.18.5 noch eine neuere Version installiert hat, muss
   dann von Hand aktualisiert werden.
 - Die Updater-Signatur bleibt die zweite Schranke.
+
+## Nachtrag (0.18.9)
+
+Der Umzug kommt mit 0.18.9. Der Server kündigt weiter die alte Adresse an, weil
+sie für alle Clients funktioniert, solange GitHub sie weiterleitet. Nicht
+weitergeleitet werden das Server-Image (neu `ghcr.io/priva-sync/privasync-server`)
+und die Website (neu `priva-sync.github.io`).

@@ -115,4 +115,4 @@ For an existing username it replaces the password and role and ends all of that 
 
 ## Asking for help
 
-Open an issue at <https://github.com/Jeansy91/priva-sync/issues> with your server version, what you tried and the relevant log lines (remove secrets, addresses and file names you do not want to share). Do not report security problems publicly, see [Security hardening](/priva-sync/admin/security/).
+Open an issue at <https://github.com/priva-sync/priva-sync/issues> with your server version, what you tried and the relevant log lines (remove secrets, addresses and file names you do not want to share). Do not report security problems publicly, see [Security hardening](/priva-sync/admin/security/).

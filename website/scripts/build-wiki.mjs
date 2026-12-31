@@ -7,8 +7,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const SITE = 'https://jeansy91.github.io/priva-sync/';
-const REPO = 'https://github.com/Jeansy91/priva-sync';
+const SITE = 'https://priva-sync.github.io/priva-sync/';
+const REPO = 'https://github.com/priva-sync/priva-sync';
 const BASE = '/priva-sync/';
 
 const here = path.dirname(fileURLToPath(import.meta.url));

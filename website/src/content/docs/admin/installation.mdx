@@ -7,7 +7,7 @@ sidebar:
 
 import { Steps, Aside, FileTree } from '@astrojs/starlight/components';
 
-This guide installs PrivaSync and PostgreSQL with Docker Compose using the published image `ghcr.io/jeansy91/privasync-server`. Check the [requirements](/priva-sync/admin/requirements/) first.
+This guide installs PrivaSync and PostgreSQL with Docker Compose using the published image `ghcr.io/priva-sync/privasync-server`. Check the [requirements](/priva-sync/admin/requirements/) first.
 
 <Steps>
 
@@ -16,7 +16,7 @@ This guide installs PrivaSync and PostgreSQL with Docker Compose using the publi
    Clone the repository (or copy `docker-compose.yml` and `.env.example` from it) into a directory on your server.
 
    ```bash
-   git clone https://github.com/Jeansy91/priva-sync.git
+   git clone https://github.com/priva-sync/priva-sync.git
    cd priva-sync
    cp .env.example .env
    ```
@@ -28,7 +28,7 @@ This guide installs PrivaSync and PostgreSQL with Docker Compose using the publi
    ```yaml
    services:
      server:
-       image: ghcr.io/jeansy91/privasync-server:latest
+       image: ghcr.io/priva-sync/privasync-server:latest
    ```
 
    To pin a version instead of `latest`, see [Pinning versions](#pinning-versions) below.
@@ -114,10 +114,10 @@ PostgreSQL data lives in the named Docker volume `pgdata`. Details on what to ba
 `latest` follows the newest release. For predictable updates, pin an exact version:
 
 ```yaml
-image: ghcr.io/jeansy91/privasync-server:<version>
+image: ghcr.io/priva-sync/privasync-server:<version>
 ```
 
-All versions are listed on the [releases page](https://github.com/Jeansy91/priva-sync/releases). The server only offers desktop clients the client version that matches its own version, so keep the server image current, see [Updating](/priva-sync/admin/updating/).
+All versions are listed on the [releases page](https://github.com/priva-sync/priva-sync/releases). The server only offers desktop clients the client version that matches its own version, so keep the server image current, see [Updating](/priva-sync/admin/updating/).
 
 ## Verify the installation
 

@@ -5,7 +5,7 @@ sidebar:
   order: 3
 ---
 
-Das projekteigene Glossar ([docs/glossary.md](https://github.com/Jeansy91/priva-sync/blob/main/docs/glossary.md)) ist ausführlicher und entwicklerorientiert. Hier stehen die Begriffe, denen Administratoren begegnen.
+Das projekteigene Glossar ([docs/glossary.md](https://github.com/priva-sync/priva-sync/blob/main/docs/glossary.md)) ist ausführlicher und entwicklerorientiert. Hier stehen die Begriffe, denen Administratoren begegnen.
 
 ## Server
 
