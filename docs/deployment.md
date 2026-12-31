@@ -11,11 +11,11 @@ Betrieb mit dem veröffentlichten Image ersetzt du den `build:`-Block des Dienst
 durch
 
 ```yaml
-image: ghcr.io/jeansy91/privasync-server:latest
+image: ghcr.io/priva-sync/privasync-server:latest
 ```
 
-Statt `latest` lässt sich eine Version pinnen (`ghcr.io/jeansy91/privasync-server:<version>`).
-Alle Versionen stehen unter [Releases](https://github.com/Jeansy91/priva-sync/releases).
+Statt `latest` lässt sich eine Version pinnen (`ghcr.io/priva-sync/privasync-server:<version>`).
+Alle Versionen stehen unter [Releases](https://github.com/priva-sync/priva-sync/releases).
 
 Beim ersten Start auf einem frischen Verzeichnis gehören `./data` und `./config` dem
 Container-Nutzer (fest UID/GID 10001, ADR-0034):

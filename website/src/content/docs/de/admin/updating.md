@@ -7,7 +7,7 @@ sidebar:
 
 ## Server aktualisieren
 
-Lies zuerst die [Release Notes](https://github.com/Jeansy91/priva-sync/releases), dann:
+Lies zuerst die [Release Notes](https://github.com/priva-sync/priva-sync/releases), dann:
 
 ```bash
 # take a backup first, see "Backup and restore"
@@ -23,7 +23,7 @@ docker compose logs -f server
 
 Prüfe das Ergebnis mit `curl -fsS http://localhost:8080/healthz` und sieh dir die Version auf der Seite **Statistiken** im Admin-Bereich an.
 
-Wenn du eine Version festgelegt hast, ändere vor dem Pull den Tag in der `docker-compose.yml` (`ghcr.io/jeansy91/privasync-server:<version>`). Für den Produktivbetrieb empfehlen wir, Versionen festzulegen, damit Updates dann passieren, wenn du es entscheidest.
+Wenn du eine Version festgelegt hast, ändere vor dem Pull den Tag in der `docker-compose.yml` (`ghcr.io/priva-sync/privasync-server:<version>`). Für den Produktivbetrieb empfehlen wir, Versionen festzulegen, damit Updates dann passieren, wenn du es entscheidest.
 
 :::caution[Sichere vor dem Update]
 Migrationen ändern das Datenbankschema, und ein Rollback auf ein älteres Server-Image funktioniert nach einer Migration nicht garantiert. Bewahre einen Datenbank-Dump von vor dem Update auf, siehe [Backup und Wiederherstellung](/priva-sync/de/admin/backup-and-restore/).
@@ -53,6 +53,6 @@ Was das für dich bedeutet:
 
 ## Clients erstmalig installieren
 
-Verweise deine Nutzer auf die Release-Assets auf der [Releases-Seite](https://github.com/Jeansy91/priva-sync/releases) (Windows-Installer, Linux-AppImage, macOS-Disk-Images). PrivaSync verwendet keine kostenpflichtigen Code-Signing-Zertifikate. Deshalb zeigen Windows SmartScreen oder macOS Gatekeeper beim ersten Start unter Umständen eine Warnung. Unter Windows wählst du **Weitere Informationen** und dann **Trotzdem ausführen**. Unter macOS klickst du mit der rechten Maustaste auf die App und wählst **Öffnen**. Die automatischen Updates werden separat über die Update-Signatur geprüft.
+Verweise deine Nutzer auf die Release-Assets auf der [Releases-Seite](https://github.com/priva-sync/priva-sync/releases) (Windows-Installer, Linux-AppImage, macOS-Disk-Images). PrivaSync verwendet keine kostenpflichtigen Code-Signing-Zertifikate. Deshalb zeigen Windows SmartScreen oder macOS Gatekeeper beim ersten Start unter Umständen eine Warnung. Unter Windows wählst du **Weitere Informationen** und dann **Trotzdem ausführen**. Unter macOS klickst du mit der rechten Maustaste auf die App und wählst **Öffnen**. Die automatischen Updates werden separat über die Update-Signatur geprüft.
 
 Die Schritte für Nutzer stehen im [Schnellstart](/priva-sync/de/getting-started/quick-start/).

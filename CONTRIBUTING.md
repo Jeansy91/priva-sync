@@ -4,7 +4,7 @@ Thanks for your interest in PrivaSync! Bug reports, ideas and pull requests are 
 
 ## Reporting bugs and suggesting features
 
-- Search the [existing issues](https://github.com/Jeansy91/priva-sync/issues) first.
+- Search the [existing issues](https://github.com/priva-sync/priva-sync/issues) first.
 - Use the issue templates for bug reports and feature requests.
 - **Security problems** must not be reported in a public issue. Follow [SECURITY.md](SECURITY.md) instead.
 
