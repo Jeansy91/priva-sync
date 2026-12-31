@@ -5,7 +5,7 @@ sidebar:
   order: 1
 ---
 
-PrivaSync is a self-hosted file sync with a central server, a desktop client, a web client and its own sync engine. Correctness under concurrent writes is a hard requirement; speed comes after. The full specification is [SPEC.md](https://github.com/Jeansy91/priva-sync/blob/main/SPEC.md); this page is the short version. The project's technical documentation is written in German.
+PrivaSync is a self-hosted file sync with a central server, a desktop client, a web client and its own sync engine. Correctness under concurrent writes is a hard requirement; speed comes after. The full specification is [SPEC.md](https://github.com/priva-sync/priva-sync/blob/main/SPEC.md); this page is the short version. The project's technical documentation is written in German.
 
 ## Components
 

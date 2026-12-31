@@ -115,4 +115,4 @@ Bei einem bestehenden Benutzernamen ersetzt es Passwort und Rolle und beendet al
 
 ## Hilfe bekommen
 
-Eröffne ein Issue unter <https://github.com/Jeansy91/priva-sync/issues> mit deiner Server-Version, dem, was du versucht hast, und den relevanten Logzeilen (entferne Geheimnisse, Adressen und Dateinamen, die du nicht teilen möchtest). Melde Sicherheitsprobleme nicht öffentlich, siehe [Sicherheit und Härtung](/priva-sync/de/admin/security/).
+Eröffne ein Issue unter <https://github.com/priva-sync/priva-sync/issues> mit deiner Server-Version, dem, was du versucht hast, und den relevanten Logzeilen (entferne Geheimnisse, Adressen und Dateinamen, die du nicht teilen möchtest). Melde Sicherheitsprobleme nicht öffentlich, siehe [Sicherheit und Härtung](/priva-sync/de/admin/security/).

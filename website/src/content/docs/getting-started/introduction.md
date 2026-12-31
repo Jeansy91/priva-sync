@@ -14,7 +14,7 @@ Its priorities are, in this order: correctness, then speed. **No data loss, not 
 - **Plain files.** The server stores your files as ordinary files on disk. You can browse, back up or `rsync` the data directory on the host without PrivaSync running.
 - **The database is an index.** PostgreSQL only holds the index and metadata. It can be rebuilt from the data directory.
 - **Conflicts keep both sides.** When two clients change the same file, the losing version is kept as a copy next to the original and can be resolved in the web UI.
-- **One server, one container.** The published image `ghcr.io/jeansy91/privasync-server` contains the server and the web UI. Together with PostgreSQL it is a two-service Docker Compose stack.
+- **One server, one container.** The published image `ghcr.io/priva-sync/privasync-server` contains the server and the web UI. Together with PostgreSQL it is a two-service Docker Compose stack.
 
 ## What you get
 
@@ -35,7 +35,7 @@ Individuals and small teams who want Dropbox-style sync without giving their dat
 
 ## Good to know before you start
 
-- PrivaSync runs as **exactly one server instance**. It is not designed for horizontal scaling ([ADR-0039](https://github.com/Jeansy91/priva-sync/blob/main/docs/adr/0039-single-server-instance.md)).
+- PrivaSync runs as **exactly one server instance**. It is not designed for horizontal scaling ([ADR-0039](https://github.com/priva-sync/priva-sync/blob/main/docs/adr/0039-single-server-instance.md)).
 - Run it behind a **TLS-terminating reverse proxy** when it is reachable from the internet.
 - The desktop client's self-update downloads from GitHub Releases, so the GitHub repository has to stay public for updates to work.
 

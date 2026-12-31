@@ -69,4 +69,4 @@ Updates für den Desktop-Client tragen eine Ed25519-Signatur, die der Client vor
 
 ## Sicherheitslücken melden
 
-Eröffne bei Sicherheitsproblemen bitte keine öffentlichen Issues. Nutze das private Meldeformular auf GitHub: [Sicherheitslücke melden](https://github.com/Jeansy91/priva-sync/security/advisories/new). Weitere Details stehen in der [SECURITY.md](https://github.com/Jeansy91/priva-sync/blob/main/SECURITY.md).
+Eröffne bei Sicherheitsproblemen bitte keine öffentlichen Issues. Nutze das private Meldeformular auf GitHub: [Sicherheitslücke melden](https://github.com/priva-sync/priva-sync/security/advisories/new). Weitere Details stehen in der [SECURITY.md](https://github.com/priva-sync/priva-sync/blob/main/SECURITY.md).
