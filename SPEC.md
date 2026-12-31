@@ -2,7 +2,7 @@
 
 Design-Spec: stabile Architektur-Beschreibung. Implementierungs-Stand,
 Roadmap und offene Defekte leben im
-[GitHub-Tracker](https://github.com/Jeansy91/priva-sync/issues) (Issues +
+[GitHub-Tracker](https://github.com/priva-sync/priva-sync/issues) (Issues +
 Milestones). Begründungen für
 einzelne Design-Entscheidungen liegen als ADRs unter [`docs/adr/`](docs/adr/).
 
@@ -353,7 +353,7 @@ admin:
 ## 13. Planung & Tracker
 
 - **Issues + Milestones** —
-  [github.com/Jeansy91/priva-sync](https://github.com/Jeansy91/priva-sync).
+  [github.com/priva-sync/priva-sync](https://github.com/priva-sync/priva-sync).
 - **Architektur-Entscheidungen** — [`docs/adr/`](docs/adr/) (system-weit),
   `apps/<context>/docs/adr/` (context-spezifisch). Index:
   [`docs/adr/README.md`](docs/adr/README.md).

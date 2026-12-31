@@ -69,4 +69,4 @@ Desktop client updates carry an Ed25519 signature that the client verifies befor
 
 ## Reporting vulnerabilities
 
-Please do not open public issues for security problems. Use the private reporting form on GitHub: [Report a vulnerability](https://github.com/Jeansy91/priva-sync/security/advisories/new). More details are in [SECURITY.md](https://github.com/Jeansy91/priva-sync/blob/main/SECURITY.md).
+Please do not open public issues for security problems. Use the private reporting form on GitHub: [Report a vulnerability](https://github.com/priva-sync/priva-sync/security/advisories/new). More details are in [SECURITY.md](https://github.com/priva-sync/priva-sync/blob/main/SECURITY.md).

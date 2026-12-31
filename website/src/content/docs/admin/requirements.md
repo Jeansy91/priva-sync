@@ -43,6 +43,6 @@ Both ports speak plain HTTP. Put a reverse proxy with TLS in front of them, see 
 
 ## Clients
 
-Desktop clients (Windows, macOS, Linux) are published as assets of the [GitHub releases](https://github.com/Jeansy91/priva-sync/releases). Automatic client updates need each client to reach GitHub. The server itself does not need access to GitHub.
+Desktop clients (Windows, macOS, Linux) are published as assets of the [GitHub releases](https://github.com/priva-sync/priva-sync/releases). Automatic client updates need each client to reach GitHub. The server itself does not need access to GitHub.
 
 Next step: [Installation](/priva-sync/admin/installation/).

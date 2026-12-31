@@ -7,7 +7,7 @@ sidebar:
 
 ## Update the server
 
-Check the [release notes](https://github.com/Jeansy91/priva-sync/releases) first, then:
+Check the [release notes](https://github.com/priva-sync/priva-sync/releases) first, then:
 
 ```bash
 # take a backup first, see "Backup and restore"
@@ -23,7 +23,7 @@ docker compose logs -f server
 
 Verify with `curl -fsS http://localhost:8080/healthz` and check the version on the **Statistics** page of the admin area.
 
-If you pinned a version, change the tag in `docker-compose.yml` (`ghcr.io/jeansy91/privasync-server:<version>`) before pulling. Pinning is recommended for production so that updates happen when you decide.
+If you pinned a version, change the tag in `docker-compose.yml` (`ghcr.io/priva-sync/privasync-server:<version>`) before pulling. Pinning is recommended for production so that updates happen when you decide.
 
 :::caution[Back up before updating]
 Migrations change the database schema, and a rollback to an older server image after a migration is not guaranteed to work. Keep a database dump from before the update, see [Backup and restore](/priva-sync/admin/backup-and-restore/).
@@ -53,6 +53,6 @@ Consequences for you:
 
 ## Installing clients the first time
 
-Point users to the release assets on the [releases page](https://github.com/Jeansy91/priva-sync/releases) (Windows installer, Linux AppImage, macOS disk images). PrivaSync does not use paid code-signing certificates, so Windows SmartScreen or macOS Gatekeeper may show a warning on first launch. On Windows choose **More info**, then **Run anyway**. On macOS right-click the app and choose **Open**. The automatic updates are verified separately by the update signature.
+Point users to the release assets on the [releases page](https://github.com/priva-sync/priva-sync/releases) (Windows installer, Linux AppImage, macOS disk images). PrivaSync does not use paid code-signing certificates, so Windows SmartScreen or macOS Gatekeeper may show a warning on first launch. On Windows choose **More info**, then **Run anyway**. On macOS right-click the app and choose **Open**. The automatic updates are verified separately by the update signature.
 
 User-facing steps are in the [Quick start](/priva-sync/getting-started/quick-start/).

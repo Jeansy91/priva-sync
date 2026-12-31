@@ -66,7 +66,7 @@ Ist die Datenbank verloren, aber `./data` intakt, lässt sich die Datenbank reko
 Bestehende Zeilen bleiben unangetastet, und die Migrationen laufen zuerst. Das Werkzeug ist **nicht Teil des veröffentlichten Server-Images**. Führe es aus einem Checkout des Repositorys mit einer Go-Toolchain gegen eine erreichbare Datenbank aus:
 
 ```bash
-git clone https://github.com/Jeansy91/priva-sync.git
+git clone https://github.com/priva-sync/priva-sync.git
 cd priva-sync/apps/server
 DATABASE_URL='postgres://privasync:<DB_PASSWORD>@<db-host>:5432/privasync' \
   go run ./cmd/recover -data /path/to/data

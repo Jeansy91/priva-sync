@@ -9,13 +9,13 @@ Du brauchst einen Linux-Host (oder einen beliebigen Rechner) mit Docker und dem 
 
 ## 1. Dateien holen
 
-Hole dir [`docker-compose.yml`](https://github.com/Jeansy91/priva-sync/blob/main/docker-compose.yml) und [`.env.example`](https://github.com/Jeansy91/priva-sync/blob/main/.env.example) aus dem Repository. Ersetze in der `docker-compose.yml` den `build:`-Block des Dienstes `server` durch das veröffentlichte Image:
+Hole dir [`docker-compose.yml`](https://github.com/priva-sync/priva-sync/blob/main/docker-compose.yml) und [`.env.example`](https://github.com/priva-sync/priva-sync/blob/main/.env.example) aus dem Repository. Ersetze in der `docker-compose.yml` den `build:`-Block des Dienstes `server` durch das veröffentlichte Image:
 
 ```yaml
-image: ghcr.io/jeansy91/privasync-server:latest
+image: ghcr.io/priva-sync/privasync-server:latest
 ```
 
-Statt `latest` kannst du eine Version festschreiben. Alle Versionen stehen unter [Releases](https://github.com/Jeansy91/priva-sync/releases).
+Statt `latest` kannst du eine Version festschreiben. Alle Versionen stehen unter [Releases](https://github.com/priva-sync/priva-sync/releases).
 
 ## 2. `.env`-Datei anlegen
 
@@ -49,7 +49,7 @@ curl http://localhost:8080/healthz
 
 ## 4. Desktop-Client installieren
 
-Lade den Client für dein System von der Seite [Releases](https://github.com/Jeansy91/priva-sync/releases/latest):
+Lade den Client für dein System von der Seite [Releases](https://github.com/priva-sync/priva-sync/releases/latest):
 
 - **Windows (x86_64):** `privasync-windows-x86_64-setup.exe`
 - **Linux (x86_64):** `privasync-linux-x86_64.AppImage` (ausführbar machen und starten)
@@ -60,7 +60,7 @@ Starte den Client, gib die URL deines Servers ein und melde dich an. Die Builds 
 ## Bevor du ihn öffentlich machst
 
 :::caution[Wichtig]
-- **Betreibe genau eine Serverinstanz.** `--scale server=2` wird nicht unterstützt ([ADR-0039](https://github.com/Jeansy91/priva-sync/blob/main/docs/adr/0039-single-server-instance.md)).
+- **Betreibe genau eine Serverinstanz.** `--scale server=2` wird nicht unterstützt ([ADR-0039](https://github.com/priva-sync/priva-sync/blob/main/docs/adr/0039-single-server-instance.md)).
 - **Nutze HTTPS** über einen Reverse-Proxy und setze `BASE_URL` und `CORS_ORIGINS` auf deine öffentliche URL, zum Beispiel `https://sync.example.com`.
 - **Hinter einem Reverse-Proxy `TRUSTED_PROXIES` setzen**, sonst verlieren Rate-Limit, Login-Sperre und Audit-Log ihre Aussagekraft.
 :::

@@ -8,7 +8,7 @@ Only the latest release (and the `latest` image on ghcr.io) receives security fi
 
 Please **do not** open a public issue for security problems.
 
-- Use **Report a vulnerability** in the repository's **Security** tab to send a private report: <https://github.com/Jeansy91/priva-sync/security/advisories/new>
+- Use **Report a vulnerability** in the repository's **Security** tab to send a private report: <https://github.com/priva-sync/priva-sync/security/advisories/new>
 - If that is not available, contact the maintainer [@Jeansy91](https://github.com/Jeansy91) directly on GitHub.
 
 Please include what is affected, how to reproduce it, and the impact you expect. You will get an answer within 7 days.

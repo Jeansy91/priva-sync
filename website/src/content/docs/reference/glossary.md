@@ -5,7 +5,7 @@ sidebar:
   order: 3
 ---
 
-The project's own glossary ([docs/glossary.md](https://github.com/Jeansy91/priva-sync/blob/main/docs/glossary.md), in German) is more detailed and developer oriented. These are the terms an administrator meets.
+The project's own glossary ([docs/glossary.md](https://github.com/priva-sync/priva-sync/blob/main/docs/glossary.md), in German) is more detailed and developer oriented. These are the terms an administrator meets.
 
 ## Server
 

@@ -12,7 +12,7 @@ hero:
       link: /priva-sync/de/getting-started/quick-start/
       icon: right-arrow
     - text: Auf GitHub ansehen
-      link: https://github.com/Jeansy91/priva-sync
+      link: https://github.com/priva-sync/priva-sync
       icon: github
       variant: minimal
 ---
@@ -76,7 +76,7 @@ import Section from '../../../components/Section.astro';
 <Section eyebrow="Selbst hosten" title="In Minuten selbst gehostet" lead="Ein Docker-Compose-Stack: der Server (samt Web-Oberfläche) und PostgreSQL.">
 
 ```bash
-# docker-compose.yml: Image ghcr.io/jeansy91/privasync-server:latest verwenden
+# docker-compose.yml: Image ghcr.io/priva-sync/privasync-server:latest verwenden
 echo "DB_PASSWORD=$(openssl rand -hex 16)" >  .env
 echo "JWT_SECRET=$(openssl rand -hex 32)"   >> .env
 mkdir -p ./data ./config && chown -R 10001:10001 ./data ./config
