@@ -114,6 +114,10 @@ Reports lokal: `make check-coverage-server`, `pnpm --filter <paket> exec vitest 
 - **Generierter Code**: `packages/api-client/src/events.gen.ts` wird aus den Go-Structs
   erzeugt. Nach Änderungen an SSE-Events `make gen-events` ausführen und den Diff
   einchecken; die CI-Prüfung `gen-events-check` schlägt bei Drift fehl.
+- **Vertrag der mobilen App**: [`apps/server/api/openapi.yaml`](../apps/server/api/openapi.yaml)
+  beschreibt die Endpunkte, die die App nutzt (ADR-0094). Eine Änderung an einem
+  beschriebenen Endpunkt muss abwärtskompatibel bleiben oder die Mindest-Serverversion
+  der App anheben, und die Datei wird im selben Zug angepasst.
 - **ADRs**: Neue Entscheidung heißt neue ADR unter `docs/adr/`. Überholte ADRs werden mit
   `Status: Superseded by ADR-XXXX` markiert, nicht umgeschrieben. Eine ADR beschreibt die
   gültige Entscheidung, nicht den Weg dorthin.
