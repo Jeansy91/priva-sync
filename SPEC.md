@@ -81,8 +81,10 @@ Architekturüberblick in [`docs/architecture.md`](docs/architecture.md).
 ### 5.1 REST-API (Port 8080)
 
 Endpunkt-Übersicht. Die TypeScript-Bindings in `packages/api-client/` sind von
-Hand gepflegt; eine OpenAPI-Beschreibung für die Endpunkte der mobilen App ist
-geplant ([ADR-0094](docs/adr/0094-android-app-mit-flutter-im-eigenen-repo.md)):
+Hand gepflegt. Die Endpunkte der mobilen App beschreibt
+[`apps/server/api/openapi.yaml`](apps/server/api/openapi.yaml), ebenfalls von
+Hand gepflegt
+([ADR-0094](docs/adr/0094-android-app-mit-flutter-im-eigenen-repo.md)).
 
 **Auth** — `POST /auth/login`, `POST /auth/logout`, `POST /auth/2fa`
 

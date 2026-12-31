@@ -14,6 +14,7 @@ require (
 	github.com/pressly/goose/v3 v3.30.2
 	github.com/spf13/viper v1.21.0
 	github.com/wneessen/go-mail v0.8.2
+	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/crypto v0.62.0
 	golang.org/x/image v0.49.0
 	golang.org/x/net v0.65.0
@@ -46,6 +47,5 @@ require (
 	github.com/tinylib/msgp v1.6.5 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
-	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 )

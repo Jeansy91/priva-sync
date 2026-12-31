@@ -23,6 +23,8 @@ ein Cargo-Workspace für den Desktop-Client.
 
 - Desktop und Web sprechen mit dem Server über REST (`/api/v1/...`) und SSE
   (`/sse/events`) und nutzen dafür denselben API-Client.
+- Die mobile App baut gegen die OpenAPI-Beschreibung in `apps/server/api/openapi.yaml`
+  (ADR-0094).
 - WebDAV (eigener Port, App-Passwörter, ADR-0040) ist ein zusätzlicher Zugang für Rclone,
   Explorer und Finder. Er läuft wie alles andere über den Sync Coordinator (ADR-0018).
 - Der Server ist die einzige Wahrheit für Dateizustand, Quota, Papierkorb, Freigaben und

@@ -1,0 +1,2025 @@
+openapi: 3.0.3
+info:
+  title: PrivaSync API for the mobile app
+  version: 1.0.0
+  description: |
+    Hand maintained description of the endpoints the mobile app uses. It does
+    not cover the whole server API. A change to a documented endpoint must stay
+    backward compatible, or the app's minimum server version has to be raised.
+
+    Conventions:
+    - Timestamps are RFC 3339 strings.
+    - Paths of files and folders are absolute within their sync root or mount,
+      use "/" as separator and "/" for the root itself.
+    - Clients must ignore unknown response fields.
+    - Errors written by handlers are JSON `{"error": "...", "code": "..."}`.
+      `code` is stable, `error` is an English fallback. Errors written by
+      middleware (authentication, rate limit, body size) carry only `error`
+      and are labelled `text/plain` although the body is JSON. Parse the body
+      regardless of the content type.
+    - Request bodies are limited to 64 KiB on auth and unlock routes and to
+      1 MiB elsewhere (413). Upload chunks have their own limit.
+servers:
+  - url: https://cloud.example.com
+security:
+  - bearerAuth: []
+tags:
+  - name: auth
+  - name: client
+  - name: files
+  - name: uploads
+  - name: mounts
+  - name: public
+  - name: media
+
+paths:
+  /api/v1/auth/login:
+    post:
+      tags: [auth]
+      operationId: login
+      summary: Sign in with username and password
+      description: >
+        Returns tokens, or a session token when the account has 2FA enabled.
+        Rate limited to 5 requests per minute and address (shared with 2FA).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: >
+            Either LoginTokens (also sets the refresh_token cookie) or
+            TwoFactorRequired (no cookie). Check requires_2fa.
+          headers:
+            Set-Cookie:
+              $ref: '#/components/headers/SessionCookies'
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/LoginTokens'
+                  - $ref: '#/components/schemas/TwoFactorRequired'
+        '400':
+          description: INVALID_REQUEST_BODY or MISSING_CREDENTIALS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: INVALID_CREDENTIALS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCOUNT_DISABLED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/auth/2fa:
+    post:
+      tags: [auth]
+      operationId: verifyTwoFactor
+      summary: Complete a sign-in with a TOTP or backup code
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TwoFactorRequest'
+      responses:
+        '200':
+          description: Signed in. Sets the refresh_token cookie.
+          headers:
+            Set-Cookie:
+              $ref: '#/components/headers/SessionCookies'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginTokens'
+        '400':
+          description: INVALID_REQUEST_BODY, TOTP_NOT_ENABLED or TOTP_OR_BACKUP_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: >
+            INVALID_SESSION_TOKEN (sign in again), INVALID_TOTP_CODE or
+            INVALID_BACKUP_CODE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCOUNT_DISABLED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/auth/refresh:
+    post:
+      tags: [auth]
+      operationId: refreshSession
+      summary: Get a new access token using the refresh cookie
+      description: >
+        Each use rotates the refresh token and returns a new cookie, which the
+        client must store. A token that was just rotated stays valid for a
+        grace window (default 30 s, ADR-0046). A call inside the window returns
+        an access token without a new refresh cookie, so keep the newest cookie.
+        Using a rotated token after the window deletes all refresh tokens of
+        the user (every session ends once its access token runs out). Share one
+        locked refresh between all parts of the app. Only 401 means the session
+        is over; retry on other errors.
+      security:
+        - refreshCookie: []
+      parameters:
+        - name: X-Client-Device
+          in: header
+          required: false
+          description: >
+            Device id. Updates "last seen" of that device when the body has no
+            valid client object.
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshRequest'
+      responses:
+        '200':
+          description: New access token
+          headers:
+            Set-Cookie:
+              $ref: '#/components/headers/SessionCookies'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginTokens'
+        '401':
+          description: NO_REFRESH_TOKEN, INVALID_REFRESH_TOKEN or REFRESH_TOKEN_EXPIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/auth/logout:
+    post:
+      tags: [auth]
+      operationId: logout
+      summary: End the session of the refresh cookie
+      description: Always succeeds, with or without a cookie.
+      security:
+        - refreshCookie: []
+        - {}
+      responses:
+        '204':
+          description: Signed out. Clears the cookies.
+          headers:
+            Set-Cookie:
+              $ref: '#/components/headers/SessionCookies'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/auth/me:
+    get:
+      tags: [auth]
+      operationId: getCurrentUser
+      summary: Profile and quota of the signed-in user
+      responses:
+        '200':
+          description: Current user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CurrentUser'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/client/downloads:
+    get:
+      tags: [client]
+      operationId: getClientDownloads
+      summary: Server version and desktop installers
+      description: >
+        Public. The app reads version to check that the server is new enough.
+        version is an empty string when the server has no desktop installers for
+        its own version, for example in a development build. Treat that as
+        unknown.
+      security: []
+      responses:
+        '200':
+          description: Listing
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClientDownloads'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/sync-roots:
+    get:
+      tags: [files]
+      operationId: listSyncRoots
+      summary: Sync roots of the user
+      responses:
+        '200':
+          description: Sync roots
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SyncRoot'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/sync-roots/{rootID}/files:
+    get:
+      tags: [files]
+      operationId: listFiles
+      summary: Direct children of a folder
+      description: >
+        Sorted by path, folders and files mixed. A folder that does not exist
+        gives an empty list.
+      parameters:
+        - $ref: '#/components/parameters/RootID'
+        - $ref: '#/components/parameters/FolderPath'
+        - name: limit
+          in: query
+          required: false
+          description: Page size. Invalid values use the default.
+          schema:
+            type: integer
+            default: 500
+            maximum: 1000
+        - name: cursor
+          in: query
+          required: false
+          description: next_cursor of the previous page (an entry name).
+          schema:
+            type: string
+      responses:
+        '200':
+          description: One page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileListPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/sync-roots/{rootID}/files/download:
+    get:
+      tags: [files]
+      operationId: downloadFile
+      summary: Content of a file
+      description: >
+        Supports Range and the conditional headers of HTTP (If-Modified-Since,
+        If-Range). There is no ETag. Folders answer 404.
+      parameters:
+        - $ref: '#/components/parameters/RootID'
+        - $ref: '#/components/parameters/FilePath'
+        - $ref: '#/components/parameters/Range'
+      responses:
+        '200':
+          $ref: '#/components/responses/FileContent'
+        '206':
+          $ref: '#/components/responses/PartialContent'
+        '304':
+          description: Not modified (If-Modified-Since)
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '416':
+          description: Range not satisfiable (plain text body)
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/sync-roots/{rootID}/files/thumbnail:
+    get:
+      tags: [files]
+      operationId: getThumbnail
+      summary: Thumbnail of a file
+      description: JPEG, or PNG when the image has transparency. SVG files are returned unchanged.
+      parameters:
+        - $ref: '#/components/parameters/RootID'
+        - $ref: '#/components/parameters/FilePath'
+        - $ref: '#/components/parameters/ThumbSize'
+        - $ref: '#/components/parameters/ThumbFit'
+        - $ref: '#/components/parameters/IfNoneMatch'
+      responses:
+        '200':
+          $ref: '#/components/responses/Thumbnail'
+        '304':
+          description: The ETag sent in If-None-Match is current.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '415':
+          $ref: '#/components/responses/NoThumbnail'
+        '503':
+          $ref: '#/components/responses/RendererBusy'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/sync-roots/{rootID}/files/media-token:
+    post:
+      tags: [media]
+      operationId: createMediaToken
+      summary: Token for playing a file without an Authorization header
+      parameters:
+        - $ref: '#/components/parameters/RootID'
+        - $ref: '#/components/parameters/FilePath'
+      responses:
+        '200':
+          description: Token for GET /media/{token}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MediaToken'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/sync-roots/{rootID}/files/stat:
+    post:
+      tags: [files]
+      operationId: statFiles
+      summary: Current state of up to 500 paths
+      description: >
+        Returns one result per requested path, in request order. Paths are
+        compared literally, so send them exactly as the server reports them.
+        found=false means the server has no record; found=true with
+        is_deleted=true means the file was deleted.
+      parameters:
+        - $ref: '#/components/parameters/RootID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StatRequest'
+      responses:
+        '200':
+          description: Results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatResponse'
+        '400':
+          description: INVALID_REQUEST_BODY, TOO_MANY_PATHS or INVALID_ROOT_ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/sync-roots/{rootID}/files/search:
+    get:
+      tags: [files]
+      operationId: searchFiles
+      summary: Search by path inside one sync root
+      parameters:
+        - $ref: '#/components/parameters/RootID'
+        - $ref: '#/components/parameters/SearchQuery'
+        - $ref: '#/components/parameters/FolderPath'
+        - $ref: '#/components/parameters/SearchLimit'
+        - name: cursor
+          in: query
+          required: false
+          description: next_cursor of the previous page (a full path).
+          schema:
+            type: string
+      responses:
+        '200':
+          description: One page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/files/search:
+    get:
+      tags: [files]
+      operationId: searchAllFiles
+      summary: Search all own sync roots and shared mounts
+      description: >
+        One group per root or mount with hits. In mount groups the file paths
+        are relative to the mount. next_cursor of an own root group continues
+        with searchFiles. Mount groups cannot be paged, and their next_cursor
+        must not be used.
+      parameters:
+        - $ref: '#/components/parameters/SearchQuery'
+        - $ref: '#/components/parameters/SearchLimit'
+      responses:
+        '200':
+          description: Grouped hits
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GlobalSearchResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/sync-roots/{rootID}/directories:
+    post:
+      tags: [files]
+      operationId: createDirectory
+      summary: Create a folder
+      description: >
+        Creates missing parent folders. Succeeds with 201 when the folder
+        already exists.
+      parameters:
+        - $ref: '#/components/parameters/RootID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateDirectoryRequest'
+      responses:
+        '201':
+          description: The folder
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Directory'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: DESTINATION_PATH_OCCUPIED, a file has this path
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '422':
+          description: PARENT_NOT_DIRECTORY
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/sync-roots/{rootID}/uploads:
+    post:
+      tags: [uploads]
+      operationId: initUpload
+      summary: Start a chunked upload
+      description: >
+        Empty files (total_size 0) cannot be uploaded this way. A user can have
+        32 unfinished sessions. Flow: init, put chunks, complete, then poll
+        status until completed or failed.
+      parameters:
+        - $ref: '#/components/parameters/RootID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InitUploadRequest'
+      responses:
+        '201':
+          description: Session created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadSession'
+        '400':
+          description: UPLOAD_FIELDS_REQUIRED, INVALID_PATH or INVALID_ROOT_ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '429':
+          description: TOO_MANY_UPLOAD_SESSIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '507':
+          description: QUOTA_EXCEEDED or DISK_FULL
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/sync-roots/{rootID}/uploads/{uploadID}/chunks/{offset}:
+    put:
+      tags: [uploads]
+      operationId: uploadChunk
+      summary: Upload one chunk
+      description: >
+        The body is the raw bytes starting at offset. The client picks the size
+        of each chunk (at most 256 MiB, ADR-0066). Sending a range again is
+        allowed. Content-Length is mandatory, so do not use chunked transfer
+        encoding.
+      parameters:
+        - $ref: '#/components/parameters/RootID'
+        - $ref: '#/components/parameters/UploadID'
+        - name: offset
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: Content-Length
+          in: header
+          required: true
+          description: Length of this chunk in bytes. Usually set by the HTTP library.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+            maximum: 268435456
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: Stored (empty body)
+        '400':
+          description: >
+            INVALID_UPLOAD_ID, INVALID_CHUNK_OFFSET, CHUNK_LENGTH_REQUIRED,
+            CHUNK_TOO_LARGE, CHUNK_RANGE_OUT_OF_BOUNDS or CHUNK_LENGTH_MISMATCH
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: UPLOAD_SESSION_NOT_FOUND_OR_EXPIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: UPLOAD_SESSION_CLOSED, complete was already accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: UPLOAD_SESSION_EXPIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/sync-roots/{rootID}/uploads/{uploadID}/status:
+    get:
+      tags: [uploads]
+      operationId: getUploadStatus
+      summary: Missing ranges and result of an upload
+      parameters:
+        - $ref: '#/components/parameters/RootID'
+        - $ref: '#/components/parameters/UploadID'
+        - name: wait
+          in: query
+          required: false
+          description: >
+            Long poll while the session is queued or running, as a Go duration
+            such as 30s. At most 60s. Invalid values are ignored.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Session state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadStatus'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: UPLOAD_SESSION_NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/sync-roots/{rootID}/uploads/{uploadID}/complete:
+    post:
+      tags: [uploads]
+      operationId: completeUpload
+      summary: Assemble the uploaded chunks
+      description: >
+        No request body. Answers 202 while assembly is pending. Calling it again
+        is safe and returns the stored result.
+
+
+        Version rule: with If-Match (or if_match at init) the file is only
+        overwritten when its server_version matches. Without it, an existing
+        file with identical content is accepted, and one with different content
+        produces a conflict copy.
+      parameters:
+        - $ref: '#/components/parameters/RootID'
+        - $ref: '#/components/parameters/UploadID'
+        - name: If-Match
+          in: header
+          required: false
+          description: >
+            Bare server_version number without quotes, or *. Replaces if_match
+            from init.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Already completed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadedFile'
+        '202':
+          description: Accepted. Poll the status endpoint.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadAccepted'
+        '400':
+          description: >
+            INVALID_ROOT_ID, INVALID_UPLOAD_ID, SESSION_WRONG_ROOT, invalid
+            If-Match, or a stored INVALID_PATH failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: SYNC_ROOT_NOT_FOUND or UPLOAD_SESSION_NOT_FOUND_OR_EXPIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: >
+            CHUNKS_MISSING (has code), or a stored version conflict (no code,
+            has server_version and server_hash)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompleteConflict'
+        '422':
+          description: >
+            Stored failure CONTENT_HASH_MISMATCH, ASSEMBLED_SIZE_MISMATCH,
+            PARENT_NOT_DIRECTORY or PATH_IS_DIRECTORY
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '507':
+          description: Stored failure QUOTA_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/shared-mounts:
+    get:
+      tags: [mounts]
+      operationId: listSharedMounts
+      summary: Folders and files shared with the user
+      responses:
+        '200':
+          description: Mounts, newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SharedMount'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/shared-mounts/{shareID}/files:
+    get:
+      tags: [mounts]
+      operationId: listMountFiles
+      summary: Direct children of a folder in a mount
+      description: >
+        Not paginated, at most 1000 entries. A file mount (is_file) gives an
+        empty list; download it without path.
+      parameters:
+        - $ref: '#/components/parameters/ShareID'
+        - $ref: '#/components/parameters/FolderPath'
+      responses:
+        '200':
+          description: Entries
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MountFileList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/PathEscape'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/ShareExpired'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/shared-mounts/{shareID}/files/download:
+    get:
+      tags: [mounts]
+      operationId: downloadMountFile
+      summary: Content of a file in a mount
+      parameters:
+        - $ref: '#/components/parameters/ShareID'
+        - $ref: '#/components/parameters/MountFilePath'
+        - $ref: '#/components/parameters/Range'
+      responses:
+        '200':
+          $ref: '#/components/responses/FileContent'
+        '206':
+          $ref: '#/components/responses/PartialContent'
+        '304':
+          description: Not modified (If-Modified-Since)
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/PathEscape'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/ShareExpired'
+        '416':
+          description: Range not satisfiable (plain text body)
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/shared-mounts/{shareID}/thumbnail:
+    get:
+      tags: [mounts]
+      operationId: getMountThumbnail
+      summary: Thumbnail of a file in a mount
+      parameters:
+        - $ref: '#/components/parameters/ShareID'
+        - $ref: '#/components/parameters/MountFilePath'
+        - $ref: '#/components/parameters/ThumbSize'
+        - $ref: '#/components/parameters/ThumbFit'
+        - $ref: '#/components/parameters/IfNoneMatch'
+      responses:
+        '200':
+          $ref: '#/components/responses/Thumbnail'
+        '304':
+          description: The ETag sent in If-None-Match is current.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/PathEscape'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/ShareExpired'
+        '415':
+          $ref: '#/components/responses/NoThumbnail'
+        '503':
+          $ref: '#/components/responses/RendererBusy'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/shared-mounts/{shareID}/files/media-token:
+    post:
+      tags: [media]
+      operationId: createMountMediaToken
+      summary: Media token for a file in a mount
+      parameters:
+        - $ref: '#/components/parameters/ShareID'
+        - $ref: '#/components/parameters/MountFilePath'
+      responses:
+        '200':
+          description: Token for GET /media/{token}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MediaToken'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/PathEscape'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/ShareExpired'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/public/shares/{token}:
+    get:
+      tags: [public]
+      operationId: getPublicShare
+      summary: Information about a public link
+      description: >
+        A protected link answers 401 SHARE_PASSWORD_REQUIRED until unlocked.
+        The public routes without unlock allow 2 requests per second and
+        address with a burst of 60.
+      security:
+        - {}
+        - publicUnlockCookie: []
+      parameters:
+        - $ref: '#/components/parameters/PublicToken'
+      responses:
+        '200':
+          description: Link information
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicShareInfo'
+        '401':
+          $ref: '#/components/responses/PasswordRequired'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/ShareExpired'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/public/shares/{token}/unlock:
+    post:
+      tags: [public]
+      operationId: unlockPublicShare
+      summary: Enter the password of a public link
+      description: >
+        On success the server sets a cookie that is valid for 12 hours and only
+        for this link. The client must keep it and send it with the other
+        public requests. Changing the password invalidates it. A link without a
+        password answers 204 without a cookie. Rate limited to 5 requests per
+        minute and address.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/PublicToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UnlockRequest'
+      responses:
+        '204':
+          description: Unlocked
+          headers:
+            Set-Cookie:
+              description: >
+                psu_<first 16 hex chars of SHA-256 of the token>, HttpOnly,
+                SameSite=Lax, Path=/api/v1/public/shares/{token}
+              schema:
+                type: string
+        '400':
+          description: SHARE_FIELDS_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: SHARE_PASSWORD_INVALID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/ShareExpired'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/public/shares/{token}/entries:
+    get:
+      tags: [public]
+      operationId: listPublicShareEntries
+      summary: Contents of a public link
+      description: >
+        Not paginated, at most 1000 entries. A file link returns that one file.
+        A folder that does not exist gives an empty list.
+      security:
+        - {}
+        - publicUnlockCookie: []
+      parameters:
+        - $ref: '#/components/parameters/PublicToken'
+        - name: sub
+          in: query
+          required: false
+          description: Folder relative to the shared folder.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Entries
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicShareView'
+        '401':
+          $ref: '#/components/responses/PasswordRequired'
+        '403':
+          $ref: '#/components/responses/PathEscape'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/ShareExpired'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/public/shares/{token}/download:
+    get:
+      tags: [public]
+      operationId: downloadPublicShare
+      summary: Download a file, or a folder as ZIP
+      description: >
+        Range is not supported. A file link needs no sub. A folder (including
+        the link root) is streamed as ZIP; a broken off ZIP stream means the
+        download failed.
+      security:
+        - {}
+        - publicUnlockCookie: []
+      parameters:
+        - $ref: '#/components/parameters/PublicToken'
+        - name: sub
+          in: query
+          required: false
+          description: File or folder relative to the shared folder. Leave out for a file link.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: File bytes or ZIP archive
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+            X-Content-Hash:
+              description: BLAKE3 hex, only for single files
+              schema:
+                type: string
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+            application/zip:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/PasswordRequired'
+        '403':
+          $ref: '#/components/responses/PathEscape'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/ShareExpired'
+        '429':
+          description: Rate limit, or TOO_MANY_DOWNLOADS for parallel ZIP streams (Retry-After)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+            text/plain:
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Error'
+
+  /media/{token}:
+    get:
+      tags: [media]
+      operationId: streamMedia
+      summary: Stream a file with a media token
+      description: >
+        No Authorization header. The token is valid for 15 minutes, can be used
+        many times and is lost when the server restarts. Supports Range. Files
+        that are not audio or video are sent as attachment. Limited to 1 request
+        per second and address with a burst of 30.
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Range'
+      responses:
+        '200':
+          description: File bytes
+          content:
+            '*/*':
+              schema:
+                type: string
+                format: binary
+        '206':
+          $ref: '#/components/responses/PartialContent'
+        '304':
+          description: Not modified (If-Modified-Since)
+        '404':
+          description: TOKEN_INVALID_OR_EXPIRED or FILE_NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '416':
+          description: Range not satisfiable (plain text body)
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Access token from login, 2fa or refresh. Lasts 15 minutes by default.
+    refreshCookie:
+      type: apiKey
+      in: cookie
+      name: refresh_token
+      description: >
+        Set by login, 2fa and refresh, never part of a JSON body. HttpOnly,
+        SameSite=Strict, Path=/api/v1/auth, Secure on HTTPS. Lasts 30 days by
+        default. Rotated on use, see refreshSession.
+    publicUnlockCookie:
+      type: apiKey
+      in: cookie
+      name: psu_tokenhash
+      description: >
+        Cookie of a password protected public link. The real name depends on
+        the token (psu_ followed by 16 hex characters), so use a cookie jar.
+        See unlockPublicShare.
+
+  headers:
+    SessionCookies:
+      description: >
+        refresh_token (path /api/v1/auth) and sse_token (path /api/v1/events,
+        not used by the app). Sent as separate Set-Cookie headers.
+      schema:
+        type: string
+
+  parameters:
+    RootID:
+      name: rootID
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ShareID:
+      name: shareID
+      in: path
+      required: true
+      description: id of a SharedMount
+      schema:
+        type: string
+        format: uuid
+    UploadID:
+      name: uploadID
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    PublicToken:
+      name: token
+      in: path
+      required: true
+      description: Token of the public link
+      schema:
+        type: string
+    FilePath:
+      name: path
+      in: query
+      required: true
+      schema:
+        type: string
+    FolderPath:
+      name: path
+      in: query
+      required: false
+      description: Folder, default is the root.
+      schema:
+        type: string
+    MountFilePath:
+      name: path
+      in: query
+      required: false
+      description: Path within the mount. Leave out for a file mount.
+      schema:
+        type: string
+    SearchQuery:
+      name: q
+      in: query
+      required: true
+      description: Case insensitive substring of the path. * is a wildcard.
+      schema:
+        type: string
+    SearchLimit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        default: 200
+        maximum: 500
+    ThumbSize:
+      name: size
+      in: query
+      required: false
+      description: Edge length in pixels. Larger values are capped.
+      schema:
+        type: integer
+        default: 256
+        maximum: 512
+    ThumbFit:
+      name: fit
+      in: query
+      required: false
+      description: square crops to the center, contain keeps the aspect ratio.
+      schema:
+        type: string
+        enum: [square, contain]
+        default: square
+    Range:
+      name: Range
+      in: header
+      required: false
+      schema:
+        type: string
+    IfNoneMatch:
+      name: If-None-Match
+      in: header
+      required: false
+      description: Exactly one ETag from an earlier response.
+      schema:
+        type: string
+
+  responses:
+    Error:
+      description: Any other error, for example 500 INTERNAL_ERROR
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+        text/plain:
+          schema:
+            type: string
+    BadRequest:
+      description: Invalid input, see code
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: 'Missing, expired or revoked access token. Body {"error":"unauthorized"}.'
+      content:
+        text/plain:
+          schema:
+            type: string
+    NotFound:
+      description: Not found, see code
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    BodyTooLarge:
+      description: Request body too large
+      content:
+        text/plain:
+          schema:
+            type: string
+    TooManyRequests:
+      description: >
+        Rate limit per address (text/plain) or TOO_MANY_ATTEMPTS after repeated
+        failures (JSON). No Retry-After.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+        text/plain:
+          schema:
+            type: string
+    PathEscape:
+      description: INVALID_PATH, the path leaves the share
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    ShareExpired:
+      description: SHARE_EXPIRED
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    PasswordRequired:
+      description: SHARE_PASSWORD_REQUIRED
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    FileContent:
+      description: Whole file. The content type follows the file.
+      headers:
+        Content-Disposition:
+          schema:
+            type: string
+        X-Content-Hash:
+          description: BLAKE3 of the whole file, hex
+          schema:
+            type: string
+        X-Server-Version:
+          description: server_version of the file, usable as If-Match
+          schema:
+            type: integer
+            format: int64
+        Accept-Ranges:
+          schema:
+            type: string
+        Last-Modified:
+          description: mtime of the file
+          schema:
+            type: string
+      content:
+        '*/*':
+          schema:
+            type: string
+            format: binary
+    PartialContent:
+      description: Requested range
+      headers:
+        Content-Range:
+          schema:
+            type: string
+      content:
+        '*/*':
+          schema:
+            type: string
+            format: binary
+    Thumbnail:
+      description: Image
+      headers:
+        ETag:
+          description: Not sent for SVG
+          schema:
+            type: string
+        Cache-Control:
+          schema:
+            type: string
+      content:
+        image/jpeg:
+          schema:
+            type: string
+            format: binary
+        image/png:
+          schema:
+            type: string
+            format: binary
+        image/svg+xml:
+          schema:
+            type: string
+            format: binary
+    NoThumbnail:
+      description: UNSUPPORTED_THUMB_FORMAT, show a generic icon
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    RendererBusy:
+      description: Renderer busy, retry after Retry-After seconds
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+          description: Missing on middleware errors
+    ClientInfo:
+      type: object
+      description: >
+        Device identification. Ignored as a whole when device_id is empty or
+        platform is not one of the listed values.
+      required: [device_id, platform]
+      properties:
+        device_id:
+          type: string
+        device_name:
+          type: string
+        platform:
+          type: string
+          enum: [windows, macos, linux, mobile]
+        os_version:
+          type: string
+        client_version:
+          type: string
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          maxLength: 254
+        password:
+          type: string
+          maxLength: 1024
+        client:
+          $ref: '#/components/schemas/ClientInfo'
+    TwoFactorRequest:
+      type: object
+      description: Send totp_code or backup_code.
+      required: [session_token]
+      properties:
+        session_token:
+          type: string
+        totp_code:
+          type: string
+        backup_code:
+          type: string
+        client:
+          $ref: '#/components/schemas/ClientInfo'
+    RefreshRequest:
+      type: object
+      properties:
+        client:
+          $ref: '#/components/schemas/ClientInfo'
+    LoginTokens:
+      type: object
+      required: [access_token, expires_in, requires_2fa]
+      properties:
+        access_token:
+          type: string
+        expires_in:
+          type: integer
+          description: Lifetime of the access token in seconds
+        requires_2fa:
+          type: boolean
+          description: Always false
+    TwoFactorRequired:
+      type: object
+      required: [requires_2fa, session_token]
+      properties:
+        requires_2fa:
+          type: boolean
+          description: Always true
+        session_token:
+          type: string
+          description: Valid for 5 minutes by default, for verifyTwoFactor
+    CurrentUser:
+      type: object
+      required:
+        - id
+        - username
+        - email
+        - role
+        - totp_enabled
+        - quota_bytes
+        - used_bytes
+        - trash_bytes
+        - avatar_url
+        - preferred_language
+        - show_file_tree
+        - show_file_checkboxes
+        - trash_view
+      properties:
+        id:
+          type: string
+          format: uuid
+        username:
+          type: string
+        email:
+          type: string
+        role:
+          type: string
+          description: user or admin
+        totp_enabled:
+          type: boolean
+        quota_bytes:
+          type: integer
+          format: int64
+          description: 0 means unlimited
+        used_bytes:
+          type: integer
+          format: int64
+        trash_bytes:
+          type: integer
+          format: int64
+          description: Counts against the quota in addition to used_bytes
+        avatar_url:
+          type: string
+          nullable: true
+          description: Server relative URL, needs the bearer token
+        preferred_language:
+          type: string
+        show_file_tree:
+          type: boolean
+        show_file_checkboxes:
+          type: boolean
+        trash_view:
+          type: string
+          description: list or tree
+    ClientDownloads:
+      type: object
+      required: [version, release_url, downloads]
+      properties:
+        version:
+          type: string
+          description: Server version without leading v, or empty
+        release_url:
+          type: string
+        downloads:
+          type: array
+          items:
+            $ref: '#/components/schemas/ClientDownload'
+    ClientDownload:
+      type: object
+      required: [target, file, url]
+      properties:
+        target:
+          type: string
+        file:
+          type: string
+        url:
+          type: string
+    UserSummary:
+      type: object
+      required: [id, username, avatar_url]
+      properties:
+        id:
+          type: string
+          format: uuid
+        username:
+          type: string
+        avatar_url:
+          type: string
+          nullable: true
+    SyncRoot:
+      type: object
+      required: [id, name, path, owner]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          description: Display name
+        path:
+          type: string
+          description: Internal folder name, not a file path
+        owner:
+          $ref: '#/components/schemas/UserSummary'
+    FileEntry:
+      type: object
+      required: [name, path, is_dir, id, size, mtime, updated_at]
+      properties:
+        name:
+          type: string
+        path:
+          type: string
+        is_dir:
+          type: boolean
+        id:
+          type: string
+          format: uuid
+        size:
+          type: integer
+          format: int64
+        mtime:
+          type: string
+          format: date-time
+        content_hash:
+          type: string
+          description: BLAKE3 hex, missing for folders
+        updated_at:
+          type: string
+          format: date-time
+        last_modifier:
+          $ref: '#/components/schemas/UserSummary'
+    FileListPage:
+      type: object
+      required: [entries, next_cursor]
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/FileEntry'
+        next_cursor:
+          type: string
+          description: Empty on the last page
+    MountFileList:
+      type: object
+      required: [entries]
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/FileEntry'
+    SearchHit:
+      type: object
+      required: [id, path, size, mtime, is_deleted, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        path:
+          type: string
+        size:
+          type: integer
+          format: int64
+        mtime:
+          type: string
+          format: date-time
+        content_hash:
+          type: string
+        is_deleted:
+          type: boolean
+        is_dir:
+          type: boolean
+          description: Only present when true
+        updated_at:
+          type: string
+          format: date-time
+        last_modifier:
+          $ref: '#/components/schemas/UserSummary'
+    SearchPage:
+      type: object
+      required: [files, next_cursor]
+      properties:
+        files:
+          type: array
+          items:
+            $ref: '#/components/schemas/SearchHit'
+        next_cursor:
+          type: string
+          description: Empty on the last page
+    SearchGroup:
+      type: object
+      required: [sync_root_id, sync_root_name, files, next_cursor]
+      properties:
+        sync_root_id:
+          type: string
+          format: uuid
+        sync_root_name:
+          type: string
+          description: For mounts "owner name, colon, shared item"
+        mount_id:
+          type: string
+          format: uuid
+          description: Only on mount groups. Use it for the shared-mounts routes.
+        files:
+          type: array
+          items:
+            $ref: '#/components/schemas/SearchHit'
+        next_cursor:
+          type: string
+    GlobalSearchResponse:
+      type: object
+      required: [groups]
+      properties:
+        groups:
+          type: array
+          items:
+            $ref: '#/components/schemas/SearchGroup'
+    MediaToken:
+      type: object
+      required: [token, expires_in]
+      properties:
+        token:
+          type: string
+        expires_in:
+          type: integer
+          description: Seconds
+    StatRequest:
+      type: object
+      required: [paths]
+      properties:
+        paths:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+    StatResult:
+      type: object
+      description: >
+        Fields with zero values (0, false, empty) are left out. When found is
+        false, id is the all zero UUID and mtime and updated_at are
+        0001-01-01T00:00:00Z; ignore them.
+      required: [path, found]
+      properties:
+        path:
+          type: string
+        found:
+          type: boolean
+        id:
+          type: string
+          format: uuid
+        size:
+          type: integer
+          format: int64
+          description: Missing means 0
+        mtime:
+          type: string
+          format: date-time
+        content_hash:
+          type: string
+        is_deleted:
+          type: boolean
+        is_dir:
+          type: boolean
+        updated_at:
+          type: string
+          format: date-time
+        server_version:
+          type: integer
+          format: int64
+    StatResponse:
+      type: object
+      required: [results]
+      properties:
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/StatResult'
+    CreateDirectoryRequest:
+      type: object
+      required: [path]
+      properties:
+        path:
+          type: string
+        mtime:
+          type: string
+          format: date-time
+          description: Default is now
+    Directory:
+      type: object
+      required: [id, path, size, mtime, is_deleted, is_dir, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        path:
+          type: string
+        size:
+          type: integer
+          format: int64
+        mtime:
+          type: string
+          format: date-time
+        is_deleted:
+          type: boolean
+        is_dir:
+          type: boolean
+        updated_at:
+          type: string
+          format: date-time
+    InitUploadRequest:
+      type: object
+      required: [path, total_size]
+      properties:
+        path:
+          type: string
+        total_size:
+          type: integer
+          format: int64
+          minimum: 1
+        content_hash:
+          type: string
+          description: BLAKE3 of the whole file as 64 hex characters, checked after assembly
+        mtime:
+          type: string
+          format: date-time
+          description: Modification time of the file. An invalid value is silently ignored.
+        if_match:
+          type: integer
+          format: int64
+          description: server_version that is being replaced
+    UploadSession:
+      type: object
+      required: [upload_id, expires_at]
+      properties:
+        upload_id:
+          type: string
+          format: uuid
+        expires_at:
+          type: string
+          format: date-time
+          description: 24 hours after init
+    UploadAccepted:
+      type: object
+      required: [upload_id, status]
+      properties:
+        upload_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          description: queued or running
+    UploadStatus:
+      type: object
+      required: [upload_id, status, missing_ranges, expires_at]
+      properties:
+        upload_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          description: open, queued, running, completed or failed
+        missing_ranges:
+          type: array
+          description: Half open byte ranges [start, end) still to be sent
+          items:
+            type: array
+            minItems: 2
+            maxItems: 2
+            items:
+              type: integer
+              format: int64
+        expires_at:
+          type: string
+          format: date-time
+        result:
+          $ref: '#/components/schemas/UploadResult'
+        error:
+          $ref: '#/components/schemas/UploadFailure'
+    UploadResult:
+      type: object
+      description: >
+        Present when status is completed. kind ok means stored.
+        version_mismatch means if_match was stale and nothing was stored.
+        conflict means the upload was kept as a separate copy at conflict_path.
+      required: [kind, path, size, content_hash, server_version]
+      properties:
+        kind:
+          type: string
+          description: ok, version_mismatch or conflict
+        path:
+          type: string
+        size:
+          type: integer
+          format: int64
+        content_hash:
+          type: string
+        server_version:
+          type: integer
+          format: int64
+        id:
+          type: string
+          format: uuid
+        conflict_path:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+    UploadFailure:
+      type: object
+      description: Present when status is failed
+      required: [code]
+      properties:
+        code:
+          type: string
+    UploadedFile:
+      type: object
+      required: [path, size, content_hash, server_version]
+      properties:
+        id:
+          type: string
+          format: uuid
+        path:
+          type: string
+        size:
+          type: integer
+          format: int64
+        content_hash:
+          type: string
+        server_version:
+          type: integer
+          format: int64
+        updated_at:
+          type: string
+          format: date-time
+    CompleteConflict:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+        server_version:
+          type: integer
+          format: int64
+        server_hash:
+          type: string
+        conflict_path:
+          type: string
+    SharedMount:
+      type: object
+      required: [id, name, path, is_file, can_write, expires_at, owner]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        path:
+          type: string
+          description: Always "/"
+        is_file:
+          type: boolean
+        can_write:
+          type: boolean
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+        owner:
+          $ref: '#/components/schemas/UserSummary'
+    UnlockRequest:
+      type: object
+      required: [password]
+      properties:
+        password:
+          type: string
+    PublicShareInfo:
+      type: object
+      required: [share_type, name, can_write, password_protected]
+      properties:
+        share_type:
+          type: string
+        name:
+          type: string
+          description: Empty when a whole sync root is shared
+        can_write:
+          type: boolean
+        expires_at:
+          type: string
+          format: date-time
+          description: Missing when the link does not expire
+        password_protected:
+          type: boolean
+    PublicEntry:
+      type: object
+      required: [name, path, is_dir, size, mtime]
+      properties:
+        name:
+          type: string
+        path:
+          type: string
+          description: Relative to the link, use as sub
+        is_dir:
+          type: boolean
+        size:
+          type: integer
+          format: int64
+        mtime:
+          type: string
+          format: date-time
+    PublicShareView:
+      type: object
+      required: [share_type, path, name, is_file, can_write, entries]
+      properties:
+        share_type:
+          type: string
+        path:
+          type: string
+          description: Listed folder relative to the link
+        name:
+          type: string
+        is_file:
+          type: boolean
+        can_write:
+          type: boolean
+        expires_at:
+          type: string
+          format: date-time
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/PublicEntry'
