@@ -9,7 +9,7 @@ import (
 
 // PurgePace sets how gently PurgeDone walks the table.
 type PurgePace struct {
-	Pages   int           // table pages per statement
+	Pages   uint32        // table pages per statement
 	Pause   time.Duration // after a statement that deleted rows
 	MaxRows int           // rows one run deletes at most; 0 for no limit
 }
@@ -27,14 +27,14 @@ var DefaultPurgePace = PurgePace{Pages: 64, Pause: 500 * time.Millisecond, MaxRo
 // or failed leaves the rest to the next one, which starts over and passes the
 // emptied pages quickly.
 func (r *Repository) PurgeDone(ctx context.Context, retention time.Duration, pace PurgePace) (int, error) {
-	var pages int64
+	var pages uint32
 	if err := r.pool.QueryRow(ctx,
 		`SELECT pg_relation_size('outbox') / current_setting('block_size')::int`).Scan(&pages); err != nil {
 		return 0, err
 	}
 	cutoff := time.Now().Add(-retention)
 	deleted := 0
-	for from := int64(0); from < pages; from += int64(pace.Pages) {
+	for from := uint32(0); from < pages; from += pace.Pages {
 		var limit *int // NULL: no limit
 		if pace.MaxRows > 0 {
 			left := pace.MaxRows - deleted
@@ -48,7 +48,7 @@ func (r *Repository) PurgeDone(ctx context.Context, retention time.Duration, pac
 			    SELECT ctid FROM outbox
 			    WHERE ctid >= $1 AND ctid < $2 AND done_at < $3
 			    LIMIT $4))`,
-			pageStart(from), pageStart(from+int64(pace.Pages)), cutoff, limit)
+			pageStart(from), pageStart(from+pace.Pages), cutoff, limit)
 		if err != nil {
 			return deleted, err
 		}
@@ -65,6 +65,6 @@ func (r *Repository) PurgeDone(ctx context.Context, retention time.Duration, pac
 	return deleted, nil
 }
 
-func pageStart(page int64) pgtype.TID {
-	return pgtype.TID{BlockNumber: uint32(page), Valid: true}
+func pageStart(page uint32) pgtype.TID {
+	return pgtype.TID{BlockNumber: page, Valid: true}
 }
