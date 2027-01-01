@@ -2,7 +2,7 @@
 title: Konflikte auflösen
 description: Was ein Sync-Konflikt ist, warum PrivaSync nie eine Version verliert und wie du Konflikte in der Weboberfläche oder im Desktop-Client auflöst.
 sidebar:
-  order: 4
+  order: 5
 ---
 
 Ein **Konflikt** entsteht, wenn dieselbe Datei an zwei Orten geändert wird, bevor die Änderungen zusammengeführt wurden, zum Beispiel wenn du ein Dokument auf dem Laptop offline bearbeitest und eine Kollegin es gleichzeitig auf dem Server ändert.

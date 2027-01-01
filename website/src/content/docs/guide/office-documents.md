@@ -2,7 +2,7 @@
 title: Office documents
 description: Open and edit Word, Excel, PowerPoint and OpenDocument files in the browser when your administrator has connected a document server.
 sidebar:
-  order: 8
+  order: 9
 ---
 
 PrivaSync can show and edit office documents right in your browser, without downloading them. This works when your administrator has connected an **office document server** (an OnlyOffice-compatible server) to PrivaSync. If it is not set up, office files can still be stored, synced and downloaded as usual, but opening one shows **No preview available for this format**. Ask your administrator, or see the [administrator handbook](/priva-sync/admin/installation/).
@@ -18,6 +18,8 @@ PrivaSync recognises many formats, among them:
 - **Presentations**: PPTX, PPT, ODP and similar
 
 PDF files, plain text, CSV, Markdown and e-books use PrivaSync's own viewers, not the document server.
+
+The [Android app](/priva-sync/guide/android-app/) opens office documents too. The phone must be able to reach the document server.
 
 ## Edit a document
 

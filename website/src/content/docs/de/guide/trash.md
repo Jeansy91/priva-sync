@@ -2,7 +2,7 @@
 title: Papierkorb und Speicher
 description: So funktioniert der PrivaSync-Papierkorb, wie du gelöschte Dateien wiederherstellst und warum gelöschte Dateien weiterhin auf dein Kontingent angerechnet werden.
 sidebar:
-  order: 5
+  order: 6
 ---
 
 Wenn du in PrivaSync eine Datei oder einen Ordner löschst, verschwindet sie nicht einfach. Sie wandert in den **Papierkorb**, aus dem du sie wiederherstellen kannst. Das Gleiche passiert, wenn eine Löschung auf deinem Computer mit dem Server synchronisiert wird.

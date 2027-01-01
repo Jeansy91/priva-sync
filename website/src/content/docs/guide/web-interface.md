@@ -47,7 +47,7 @@ If you have none yet, the files view says **No sync folder yet**. Choose **New s
 The files view groups what you see into sections:
 
 - **Own** are your sync folders.
-- **Mobile devices** are sync folders that belong to a phone or tablet, such as the camera backup of the Android app. They carry a phone icon and otherwise behave like any other sync folder. The section only appears once there is such a device.
+- **Mobile devices** are sync folders that belong to a phone or tablet, such as the camera backup of the [Android app](/priva-sync/guide/android-app/). They carry a phone icon and otherwise behave like any other sync folder. The section only appears once there is such a device.
 - **Shared with me** are folders other people have shared with you. See [Sharing](/priva-sync/guide/sharing/).
 
 ## Browsing your files

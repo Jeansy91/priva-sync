@@ -1,0 +1,127 @@
+---
+title: Android-App
+description: Installiere die PrivaSync-App auf deinem Android-Handy, durchsuche deine Dateien, sichere deine Kamera und öffne öffentliche Links.
+sidebar:
+  order: 3
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components';
+
+Mit der Android-App hast du deine Dateien auf dem Handy und sicherst deine Fotos und Videos auf deinen eigenen Server. Anders als der [Desktop-Client](/priva-sync/de/guide/desktop-client/) hält sie keine Ordner synchron: Du siehst dir an, was auf dem Server liegt, und das Kamera-Backup läuft nur in eine Richtung, vom Handy zum Server. Die App ist in einem frühen Entwicklungsstand, siehe [Was noch fehlt](#was-noch-fehlt).
+
+## Voraussetzungen
+
+- Ein Handy mit **Android 10** oder neuer.
+- Ein PrivaSync-Server ab Version **0.18.9**.
+- Eine Serveradresse mit **https** und einem Zertifikat einer Stelle, der Android vertraut. Selbst auf dem Handy installierte Zertifizierungsstellen funktionieren noch nicht. Die Adresse darf keinen Pfad enthalten.
+
+Eine unverschlüsselte Verbindung mit `http` nutzt die App nur, wenn du `http://` selbst eintippst. Sie warnt dich dann, dass Passwort und Dateien im Netzwerk mitgelesen werden können.
+
+## Installieren
+
+<Steps>
+
+1. Öffne auf dem Handy die [Releases der Android-App auf GitHub](https://github.com/priva-sync/priva-sync-android/releases) und lade die `.apk`-Datei der neuesten Version herunter.
+
+2. Öffne die heruntergeladene Datei. Die App kommt nicht aus einem App-Store, deshalb fragt Android, ob dein Browser oder Dateimanager unbekannte Apps installieren darf. Erlaube es, geh zurück und installiere die App.
+
+3. Starte **PrivaSync**.
+
+</Steps>
+
+Die App aktualisiert sich nicht selbst. Für ein Update lädst du die neuere `.apk` herunter und installierst sie über die alte. Deinstalliere die alte Version nicht vorher, sonst musst du dich neu anmelden und das Backup neu einrichten.
+
+## Verbinden und anmelden
+
+<Steps>
+
+1. Gib unter **Mit deinem Server verbinden** die **Serveradresse** ein, zum Beispiel `https://cloud.example.com`, und tippe auf **Verbinden**.
+
+2. Gib deinen **Benutzernamen** und dein **Passwort** ein und tippe auf **Anmelden**.
+
+3. Wenn dein Konto die Zwei-Faktor-Authentifizierung nutzt, gib den **Code aus deiner Authenticator-App** ein und tippe auf **Bestätigen**. Erreichst du deine Authenticator-App nicht, tippe auf **Backup-Code verwenden**.
+
+</Steps>
+
+Die Anmeldung mit einem Passkey funktioniert in der App noch nicht. Nutze Benutzername und Passwort.
+
+## Die vier Bereiche
+
+Mit der Leiste am unteren Rand wechselst du zwischen ihnen.
+
+| Bereich | Was du dort findest |
+|---|---|
+| **Dateien** | Den Stand des Kamera-Backups, **Meine Ordner**, **Mobile Geräte** und **Mit mir geteilt** |
+| **Backup** | Das Kamera-Backup und seine Einstellungen |
+| **Offline** | Die auf dem Handy gespeicherten Dateien, auch ohne Server nutzbar |
+| **Konto** | Deinen Benutzernamen, Serveradresse und Serverversion, den Offline-Speicher und **Abmelden** |
+
+## Dateien ansehen
+
+Tippe auf einen Ordner, um ihn zu öffnen, und auf eine Datei, um sie anzusehen. Zum Neuladen einer Liste ziehst du sie nach unten.
+
+- Durch **Bilder** kannst du wischen und hineinzoomen. HEIC und AVIF werden angezeigt, wenn deine Android-Version sie lesen kann, sonst siehst du das Vorschaubild des Servers.
+- **PDF-Dateien** werden bis 100 MB angezeigt. Links darin funktionieren nicht, und passwortgeschützte PDFs öffnen sich nur in einer anderen App.
+- **Textdateien** werden bis 1 MB angezeigt.
+- **Office-Dokumente** in deinen und in mit dir geteilten Ordnern öffnen sich direkt in der App, wenn dein Administrator einen Dokumentserver angebunden hat, siehe [Office-Dokumente](/priva-sync/de/guide/office-documents/). Das Handy muss auch diesen Dokumentserver erreichen können, und zwar über https, außer dein PrivaSync-Server nutzt selbst http. Der Server entscheidet, ob du bearbeiten oder nur lesen kannst. Änderungen speichert der Dokumentserver, sie erscheinen manchmal erst nach einem Moment.
+
+Bei anderen Dateien zeigt ein Tipp Größe und Datum mit den Knöpfen **Öffnen** und **Herunterladen**. Dasselbe bekommst du bei jeder Datei, wenn du lange darauf drückst. **Öffnen** übergibt die Datei an eine andere App auf deinem Handy, **Herunterladen** speichert sie im Ordner **Downloads**. In einer Vorschau findest du beides oben als Symbole. Downloads laufen nur, solange die App im Vordergrund ist.
+
+### Offline-Kopien
+
+Dateien, die du geöffnet hast, bleiben auf dem Handy und stehen unter **Offline**, auch ohne Verbindung. Unter **Konto**, **Offline-Speicher**, legst du die **Maximale Größe** fest: 100 MB, 500 MB (Standard), 1 GB oder 2 GB. Ist die Grenze erreicht, werden die am längsten nicht genutzten Dateien entfernt. **Speicher leeren** entfernt alle. Die Dateien auf dem Server bleiben davon unberührt.
+
+## Kamera-Backup
+
+Das Backup kopiert Fotos und Videos vom Handy auf den Server. Jedes Handy bekommt einen eigenen Sync-Ordner.
+
+<Steps>
+
+1. Tippe auf **Backup** und schalte **Fotos und Videos sichern** ein.
+
+2. Erlaube den Zugriff auf deine Fotos und Videos. Android fragt außerdem nach Benachrichtigungen und Aufnahmeorten. Ohne Zugriff auf die Aufnahmeorte enthalten die gesicherten Fotos keine Standortangaben.
+
+3. Prüfe den vorgeschlagenen **Gerätenamen** und tippe auf **Ordner anlegen**. Gibt es den Ordner schon, zum Beispiel nach einer Neuinstallation, wähle **Diesen Ordner weiterverwenden**, wenn er zu diesem Handy gehört, sonst **Anderen Namen wählen**.
+
+4. Hake unter **Alben** an, was gesichert werden soll. Das Kamera-Album ist schon angehakt.
+
+5. Tippe auf **Jetzt sichern**.
+
+</Steps>
+
+Der Ordner steht unter **Mobile Geräte**, getrennt von deinen anderen Ordnern, in der App und in der [Weboberfläche](/priva-sync/de/guide/web-interface/). Dafür braucht es Serverversion 0.19.0 oder neuer; bei einem älteren Server zeigt ihn nur die App auf diesem Handy dort an. Darin sind die Dateien nach Album, Jahr und Monat sortiert, zum Beispiel `Camera/2026/03/`. Alben mit gleichem Namen teilen sich einen Ordner.
+
+**Nichts wird jemals gelöscht oder überschrieben**, weder auf dem Handy noch auf dem Server. Eine andere Datei mit gleichem Namen bekommt eine Nummer, etwa `IMG_1 (2).jpg`, und ein bearbeitetes Foto zählt als neue Datei. Löschst du eine gesicherte Datei auf dem Server, wird sie nicht erneut hochgeladen. Nach einer Neuinstallation der App gilt das, solange die Datei noch im [Papierkorb](/priva-sync/de/guide/trash/) liegt.
+
+### Wann gesichert wird
+
+- **Jetzt sichern** startet einen Lauf, der weitergeht, wenn du die App verlässt, und eine Benachrichtigung zeigt. Nach einem Neustart des Handys musst du ihn erneut starten.
+- **Automatisch sichern** ist standardmäßig an. Es läuft etwa stündlich, auch wenn die App geschlossen ist und nach einem Neustart, solange der Akkustand nicht niedrig ist. Den genauen Zeitpunkt bestimmt Android, und jeder Lauf bekommt etwa 10 Minuten; der nächste macht dort weiter. Eine Benachrichtigung erhältst du nur, wenn du etwas tun musst, zum Beispiel dich neu anmelden.
+- **Nur im WLAN** ist standardmäßig an. Das Backup nutzt dann keine getakteten Verbindungen wie mobile Daten.
+
+<Aside type="caution">
+Die Akku-Optimierung mancher Hersteller verzögert oder stoppt das automatische Backup. Wenn seit mehr als 7 Tagen nichts gesichert werden konnte, sagt dir das der Bereich **Backup**. Tippe dort auf **App-Einstellungen öffnen** und erlaube der App, im Hintergrund zu laufen.
+</Aside>
+
+## Öffentliche Links öffnen
+
+Die App öffnet [öffentliche Links](/priva-sync/de/guide/sharing/) jedes PrivaSync-Servers, auch ohne Konto.
+
+- Wähle in einer anderen App, zum Beispiel deinem Messenger, **Teilen** und dann **PrivaSync**.
+- Oder füge den Link ein: Tippe auf dem Verbinden- oder Anmeldebildschirm auf **Link öffnen**, oder, wenn du angemeldet bist, auf das Link-Symbol oben unter **Dateien**.
+
+Die App zeigt, zu welchem Server der Link führt. Hat der Link ein Passwort, gib es ein und tippe auf **Entsperren**. Du kannst Dateien ansehen und herunterladen und einen ganzen Ordner über das Download-Symbol oben als ZIP-Datei speichern. Office-Dokumente aus Links öffnen sich in einer anderen App. Dateien aus Links bleiben nur gespeichert, solange der Link geöffnet ist.
+
+## Was noch fehlt
+
+- Dateien hochladen, außer über das Kamera-Backup
+- Umbenennen und Löschen
+- Suche
+- Öffentliche Links erstellen
+- Anmeldung mit einem Passkey
+
+## Abmelden oder Handy verloren
+
+Zum Abmelden tippst du auf **Konto** und dann auf **Abmelden**. Das schaltet das Kamera-Backup aus und leert den Offline-Speicher. Die Dateien auf dem Server bleiben, wie sie sind, ebenso die unter **Downloads** gespeicherten. Nach der nächsten Anmeldung schaltest du das Backup wieder ein.
+
+Wenn du dein Handy verlierst, [ändere dein Passwort](/priva-sync/de/guide/account-security/#passwort-ändern) in der Weboberfläche. Das meldet alle deine anderen Sitzungen ab, auch die App, und entfernt deine Geräte-Passwörter. Ein einzelnes Gerät abzumelden oder das Handy über PrivaSync zu löschen, ist nicht möglich. Die App leert ihren Offline-Speicher, sobald sie bemerkt, dass sie abgemeldet wurde. Bis dahin, und für alles unter **Downloads** und in deiner Fotogalerie, schützt dich die Bildschirmsperre des Handys.

@@ -1,0 +1,127 @@
+---
+title: Android app
+description: Install the PrivaSync app on your Android phone, browse your files, back up your camera and open public links.
+sidebar:
+  order: 3
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components';
+
+The Android app gives you your files on the phone and backs up your photos and videos to your own server. Unlike the [desktop client](/priva-sync/guide/desktop-client/), it does not keep folders in sync: you browse what is on the server, and the camera backup goes one way, from the phone to the server. The app is in an early stage of development, see [What is still missing](#what-is-still-missing).
+
+## Requirements
+
+- A phone with **Android 10** or newer.
+- A PrivaSync server with version **0.18.9** or newer.
+- A server address that starts with **https**, with a certificate from an authority that Android trusts. Certificate authorities you installed on the phone yourself do not work yet. The address must not contain a path.
+
+The app uses an unencrypted `http` connection only if you type `http://` yourself, and warns you that your password and files can then be read by others on the network.
+
+## Install
+
+<Steps>
+
+1. On your phone, open the [releases of the Android app on GitHub](https://github.com/priva-sync/priva-sync-android/releases) and download the `.apk` file of the latest release.
+
+2. Open the downloaded file. The app does not come from an app store, so Android asks you to allow your browser or file manager to install unknown apps. Allow it, go back and install.
+
+3. Start **PrivaSync**.
+
+</Steps>
+
+The app does not update itself. To update it, download the newer `.apk` and install it over the old one. Do not uninstall the old version first, otherwise you have to sign in and set up the backup again.
+
+## Connect and sign in
+
+<Steps>
+
+1. Under **Connect to your server**, enter the **Server address**, for example `https://cloud.example.com`, and tap **Connect**.
+
+2. Enter your **Username** and **Password** and tap **Sign in**.
+
+3. If your account uses two-factor authentication, enter the **Code from your authenticator app** and tap **Verify**. If you cannot reach your authenticator app, tap **Use a backup code**.
+
+</Steps>
+
+Signing in with a passkey does not work in the app yet. Use your username and password.
+
+## The four areas
+
+The bar at the bottom switches between them.
+
+| Area | What you find there |
+|---|---|
+| **Files** | The state of the camera backup, **My folders**, **Mobile devices** and **Shared with me** |
+| **Backup** | The camera backup and its settings |
+| **Offline** | The files stored on the phone, usable without the server |
+| **Account** | Your user name, server address and server version, the offline cache and **Sign out** |
+
+## Look at files
+
+Tap a folder to open it and a file to view it. Pull down to reload a list.
+
+- **Images** can be swiped through and zoomed. HEIC and AVIF are shown if your Android version can decode them, otherwise you see the preview picture of the server.
+- **PDF files** are shown up to 100 MB. Links in them do not work, and password protected PDFs only open in another app.
+- **Text files** are shown up to 1 MB.
+- **Office documents** in your folders and in those shared with you open inside the app, if your administrator connected a document server, see [Office documents](/priva-sync/guide/office-documents/). The phone must be able to reach that document server too, over https unless your PrivaSync server itself uses http. The server decides whether you can edit or only read. Changes are saved by the document server and may take a moment to appear.
+
+For other files, a tap shows the size and date with the buttons **Open** and **Download**. Long press any file to get the same. **Open** hands the file to another app on your phone, **Download** saves it to your **Downloads** folder. In a preview you find both as icons at the top. Downloads only run while the app is on screen.
+
+### Offline copies
+
+Files you have opened stay on the phone and appear under **Offline**, also without a connection. Under **Account**, **Offline cache**, you choose the **Maximum size**: 100 MB, 500 MB (the default), 1 GB or 2 GB. When the limit is reached, the files you have not used for the longest time are removed. **Clear cache** removes all of them. Files on the server are not affected.
+
+## Camera backup
+
+The backup copies photos and videos from the phone to the server. Every phone gets a sync folder of its own.
+
+<Steps>
+
+1. Tap **Backup** and turn on **Back up photos and videos**.
+
+2. Allow access to your photos and videos. Android also asks about notifications and photo locations. Without access to locations, the backed up photos do not contain where they were taken.
+
+3. Check the suggested **Device name** and tap **Create folder**. If a folder of that name exists already, for example after reinstalling the app, choose **Continue in this folder** if it belongs to this phone, or **Choose another name**.
+
+4. Under **Albums**, tick what you want to back up. The camera album is ticked for you.
+
+5. Tap **Back up now**.
+
+</Steps>
+
+The folder is listed under **Mobile devices**, apart from your other folders, in the app and in the [web interface](/priva-sync/guide/web-interface/). This needs server version 0.19.0 or newer; with an older server only the app on that phone shows it there. Inside it, files are sorted by album, year and month, for example `Camera/2026/03/`. Albums with the same name share a folder.
+
+**Nothing is ever deleted or overwritten**, neither on the phone nor on the server. A different file with the same name gets a number, such as `IMG_1 (2).jpg`, and an edited photo counts as a new file. A file that you delete on the server after it was backed up is not uploaded again; after reinstalling the app this holds as long as the file is still in the [trash](/priva-sync/guide/trash/).
+
+### When it runs
+
+- **Back up now** starts a run that goes on when you leave the app and shows a notification. After a restart of the phone you have to start it again.
+- **Back up automatically** is on by default. It runs about once an hour, also when the app is closed and after a restart, as long as the battery is not low. Android decides the exact time and gives each run about 10 minutes; the next one continues where it ended. You only get a notification if you have to do something, for example sign in again.
+- **Wi-Fi only** is on by default. The backup then does not use metered connections such as mobile data.
+
+<Aside type="caution">
+The battery optimization of some phone makers delays or stops automatic backups. If nothing succeeded for more than 7 days, the **Backup** area tells you. Tap **Open app settings** there and allow the app to run in the background.
+</Aside>
+
+## Open public links
+
+The app opens [public links](/priva-sync/guide/sharing/) of any PrivaSync server, without an account.
+
+- Use **Share** in another app, for example your messenger, and pick **PrivaSync**.
+- Or paste the link: tap **Open link** on the connect or sign-in screen, or the link icon at the top of **Files** when you are signed in.
+
+The app shows which server the link leads to. If the link has a password, enter it and tap **Unlock**. You can view and download files, and save a whole folder as a ZIP file with the download icon at the top. Office documents from links open in another app. Files from links are only kept while the link is open.
+
+## What is still missing
+
+- Uploading files other than through the camera backup
+- Renaming and deleting
+- Search
+- Creating public links
+- Signing in with a passkey
+
+## Sign out or lost phone
+
+To sign out, tap **Account**, then **Sign out**. This switches the camera backup off and empties the offline cache. Files on the server stay as they are, and so do the files you saved to **Downloads**. After signing in again, turn the backup on again.
+
+If you lose your phone, [change your password](/priva-sync/guide/account-security/#change-your-password) in the web interface. This signs out all your other sessions, including the app, and removes your device passwords. There is no way to sign out only one device, and no way to wipe the phone from PrivaSync. The app empties its offline cache once it notices that it was signed out; until then, and for everything in **Downloads** and your photo gallery, the screen lock of the phone is your protection.
