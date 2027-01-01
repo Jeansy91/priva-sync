@@ -11,9 +11,11 @@ use anyhow::Result;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use tauri::Emitter;
 use tracing::{debug, info, warn};
 
+use super::delete_wave;
 use super::engine_placeholders::record_dirty_dirs;
 use super::failure::{leave_pending_on_auth_failure, leave_pending_without_contact, record_failure};
 use super::local_fs::SystemFs;
@@ -57,10 +59,16 @@ impl SyncEngine {
             warn!("resolve_disappeared failed for '{}': {e}", root.name);
         }
 
+        // Deletions wait until their wave is over and the bulk-delete guard
+        // has seen it as a whole (ADR-0110).
+        if self.gate_deletions(root).await? {
+            return Ok(());
+        }
+
         // One batch per cycle, not the whole queue (ADR-0056): during a first
         // sync the detached walk keeps staging rows while these upload, and
         // reading the full pending set each cycle would grow with the root.
-        let mut pending = self.db.list_pending_batch(&root.id, UPLOAD_BATCH_LIMIT)?;
+        let mut pending = self.db.list_sendable_batch(&root.id, UPLOAD_BATCH_LIMIT)?;
         // A staged "new" file may be a moved one the resolve step came too
         // early for; its row takes over and the move goes first.
         let listed = pending.len();
@@ -75,6 +83,13 @@ impl SyncEngine {
         // hit the file under its old name.
         let held = moves::held_paths(&self.db, &root.id)?;
         pending.retain(|f| !moves::is_held(&held, &f.path));
+        pending.retain(|f| {
+            f.sync_status == SyncStatus::PendingDelete
+                || !self.db.upload_waits_for_delete(&root.id, &f.path, f.is_dir).unwrap_or_else(|e| {
+                    warn!("cannot check '{}' for a held deletion: {e:#}", f.path);
+                    true
+                })
+        });
         // Neither uploaded nor deleted through a link (ADR-0105).
         let base = Path::new(&root.local_path);
         pending.retain(|f| {
@@ -285,55 +300,8 @@ impl SyncEngine {
 
         // A pause or removal may have landed while the batch was assembled.
         // Removal scrubs placeholders, which stages deletions that must not go
-        // out — nor raise the bulk-delete warning.
+        // out.
         if self.should_skip(&root.id) {
-            return Ok(());
-        }
-
-        // ── Bulk-delete guard ─────────────────────────────────────────────────
-        // If >30% of tracked files are staged for deletion, or an absolute
-        // count past BULK_DELETE_ABSOLUTE_THRESHOLD is reached (and the root
-        // has at least BULK_DELETE_MIN_FILES tracked), this is likely an
-        // accident (e.g. the user accidentally cleared a folder). Pause all
-        // deletes and ask for confirmation before proceeding. See ADR-0064
-        // for why the ratio alone isn't enough on a very large root.
-        //
-        // Both numbers come from the database, never from `to_upload`: that is
-        // one capped batch of the queue, so a wave of 400k deletions would show
-        // up as UPLOAD_BATCH_LIMIT rows against the whole root and never reach
-        // the threshold — the guard would delete the root in quiet instalments.
-        let total_tracked = self.db.count_tracked_files(&root.id).unwrap_or(0);
-        // A confirmation covers the entries its dialog counted (ADR-0109);
-        // the guard judges the rest.
-        if let Some(delete_count) =
-            hold_bulk_delete(&self.db, &root.id, DeleteDirection::Outgoing, total_tracked)?
-        {
-            warn!(
-                "bulk-delete guard triggered for '{}': {} of {} files \
-                 staged for deletion — auto-pausing root, awaiting user decision",
-                root.name, delete_count, total_tracked,
-            );
-            self.app
-                .emit(
-                    "sync:bulk_delete_warning",
-                    serde_json::json!({
-                        "root_id":      root.id,
-                        "root_name":    root.name,
-                        "delete_count": delete_count,
-                        "total_count":  total_tracked,
-                        "direction":    "outgoing",
-                    }),
-                )
-                .ok();
-            self.os_notify(
-                "PrivaSync — Massenlöschung erkannt",
-                &format!(
-                    "{}: {} von {} Dateien zur Löschung markiert. Sync pausiert — bitte bestätigen.",
-                    root.name, delete_count, total_tracked,
-                ),
-            );
-            // Don't run any further work this cycle — the root is now
-            // paused and the user owns the next decision.
             return Ok(());
         }
 
@@ -357,6 +325,62 @@ impl SyncEngine {
             self.sync_now.notify_one();
         }
         result.map(|_| ())
+    }
+
+    /// Judge the deletions waiting to be sent (ADR-0110). `true` when the
+    /// bulk-delete guard paused the root, which ends this cycle.
+    async fn gate_deletions(&self, root: &SyncRootEntry) -> Result<bool> {
+        // Removal scrubs placeholders, which stages deletions that must neither
+        // go out nor raise the warning.
+        if self.should_skip(&root.id) {
+            return Ok(false);
+        }
+        // Events not yet staged may hold more of the wave.
+        tokio::task::yield_now().await;
+        let busy = self.events_buffered.load(Ordering::Relaxed) || self.walk_in_flight(&root.id);
+        let due = {
+            let mut waves = self.delete_waves.lock().unwrap();
+            delete_wave::check(&self.db, &mut waves, &root.id, busy, Instant::now())?
+        };
+        if !due {
+            return Ok(false);
+        }
+        // The second look for what is still only gone from its path: the guard
+        // judges all that is recorded, also when the wait is cut short.
+        if self.db.count_waiting_deletes(&root.id)?.1 > 0 {
+            if let Err(e) = self.resolve_disappeared(root).await {
+                warn!("resolve_disappeared failed for '{}': {e}", root.name);
+            }
+        }
+        let total_tracked = self.db.count_tracked_files(&root.id).unwrap_or(0);
+        let Some(delete_count) = delete_wave::release(&self.db, &root.id, total_tracked)? else {
+            return Ok(false);
+        };
+        warn!(
+            "bulk-delete guard triggered for '{}': {} of {} files \
+             staged for deletion — auto-pausing root, awaiting user decision",
+            root.name, delete_count, total_tracked,
+        );
+        self.app
+            .emit(
+                "sync:bulk_delete_warning",
+                serde_json::json!({
+                    "root_id":      root.id,
+                    "root_name":    root.name,
+                    "delete_count": delete_count,
+                    "total_count":  total_tracked,
+                    "direction":    "outgoing",
+                }),
+            )
+            .ok();
+        self.os_notify(
+            "PrivaSync — Massenlöschung erkannt",
+            &format!(
+                "{}: {} von {} Dateien zur Löschung markiert. Sync pausiert — bitte bestätigen.",
+                root.name, delete_count, total_tracked,
+            ),
+        );
+        Ok(true)
     }
 
     /// Whether a row entered the priority lane since `mark` was taken — the

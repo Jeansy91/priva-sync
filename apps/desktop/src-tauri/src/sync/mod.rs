@@ -14,6 +14,7 @@ pub(crate) mod chunked;
 pub mod commands;
 pub mod conflict_resolve;
 pub(crate) mod delta;
+mod delete_wave;
 mod download;
 mod engine_emit;
 mod engine_loop;
@@ -299,6 +300,11 @@ pub struct SyncEngine {
     /// Set when the watcher reports that the OS dropped events (ADR-0096).
     /// Consumed by the debounced branch, which turns it into a full walk.
     pub(super) events_lost: std::sync::atomic::AtomicBool,
+    /// Per root, the deletions waiting for their wave to end (ADR-0110).
+    pub(super) delete_waves: std::sync::Mutex<delete_wave::DeleteWaves>,
+    /// Whether watcher events were still unstaged when the running cycle was
+    /// last polled.
+    pub(super) events_buffered: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Clone)]
@@ -350,6 +356,8 @@ impl SyncEngine {
             upload_progress: std::sync::Mutex::new(std::collections::HashMap::new()),
             active_walks: Arc::new(std::sync::Mutex::new(Default::default())),
             events_lost: std::sync::atomic::AtomicBool::new(false),
+            delete_waves: Default::default(),
+            events_buffered: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

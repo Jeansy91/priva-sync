@@ -139,3 +139,4 @@ Positive + negative Folgen, Aufwand, was später anders gemacht werden müsste.
 - [ADR-0107 — Sync Roots mobiler Geräte tragen eine eigene Art](0107-sync-roots-mobiler-geraete.md)
 - [ADR-0108 — Outbox unabhängig von der Statistik, erledigte Zeilen löschen](0108-outbox-unabhaengig-von-der-statistik.md)
 - [ADR-0109 — Eine Massenlöschungs-Bestätigung gilt für die gezeigten Einträge](0109-massenloeschungs-bestaetigung-gilt-fuer-das-gezeigte.md)
+- [ADR-0110 — Ausgehende Löschungen warten auf das Ende ihrer Welle](0110-loeschungen-warten-auf-das-ende-der-welle.md)
