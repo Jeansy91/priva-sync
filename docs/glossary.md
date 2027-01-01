@@ -152,6 +152,9 @@ verlorene Watcher-Ereignisse abfängt, etwa bei Pufferüberlauf. Nicht die prim�
 **Bulk-Delete-Guard** (ADR-0064): Pausiert den Sync Root und fragt nach, wenn eine
 Löschwelle verdächtig groß ist (über 30 % der verfolgten Zeilen oder absolute Schwelle
 `BULK_DELETE_ABSOLUTE_THRESHOLD`). Ordner zählen über ihre Nachfahren im lokalen Index.
+Eine Bestätigung gilt nur für die im Dialog gezählten Einträge (ADR-0109): über alle Stapel
+und Neustarts, nicht für später erfasste Löschungen. Pausieren und „Lokal wiederherstellen“
+verwerfen sie.
 
 ## Web
 

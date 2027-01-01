@@ -1148,7 +1148,7 @@ mod confirmation_tests {
             w.guard(Outgoing);
             w.confirm(Outgoing);
             if restore {
-                w.db.clear_pending_deletes("r1").unwrap();
+                crate::sync::commands::restore_deleted(&w.db, "r1").unwrap();
                 // The same files, pulled back and deleted once more.
                 for i in 0..60 {
                     w.db.upsert_file("r1", &World::file(i), 1, 1, b"h", SyncStatus::Synced, Some(b"h")).unwrap();

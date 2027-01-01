@@ -41,6 +41,14 @@ verfiel. Beim Löschen eines Ordnerinhalts mit rund 85.000 Einträgen zeigte sic
   eine Zeile ohne Datei unter einem noch vorgemerkten oder gescheiterten Ordner,
   statt sie als eingehende Löschung vorzumerken. Alles andere zählt wie bisher.
 
+- **„Lokal wiederherstellen“ holt gezielt.** Bisher wurde ein ungenutzter
+  Schlüssel gelöscht statt des Feed-Cursors, nichts kam zurück. Jetzt ersetzt
+  der Client die vorgemerkten Zeilen, und unter vorgemerkten Ordnern die Zeilen
+  ohne Datei, durch fällige Einträge in `failed_server_changes`
+  ([ADR-0062](0062-offener-aenderungs-auftrag-benennt-den-pfad.md)).
+  Der Cursor bleibt: Den ganzen Feed neu zu lesen, prüfte jede Datei und wendete
+  alte Tombstones erneut an.
+
 ## Verworfen
 
 - **Flag bis zum leeren Queue behalten:** gäbe spätere Wellen mit frei.

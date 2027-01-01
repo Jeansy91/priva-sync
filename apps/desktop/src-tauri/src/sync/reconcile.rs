@@ -40,7 +40,7 @@ impl SyncEngine {
     /// server_version those uploads carry no If-Match and the server treats
     /// each blind write to an existing path as a real conflict (loser copy +
     /// notification per file). Runs only on the very first cycle for this root
-    /// — `last_sync` absent — and only adds knowledge (synced rows with the
+    /// — no changes cursor yet — and only adds knowledge (synced rows with the
     /// server_version), never touches disk. Best-effort: a failure just falls
     /// back to the historical behaviour.
     pub(super) async fn adopt_on_first_sync(&self, root: &SyncRootEntry) -> Result<()> {
@@ -492,6 +492,9 @@ impl SyncEngine {
                     RetryOutcome::Apply(entry) => match self.apply_server_change(root, &entry, None).await {
                         Ok(()) => {
                             info!("retry succeeded for '{}'", entry.path);
+                            if !entry.is_deleted {
+                                let _ = self.db.set_server_file_id(&root.id, &entry.path, &entry.id);
+                            }
                             let _ = self.db.delete_failed_server_change(row.id);
                         }
                         // Not an attempt: the row stays due.

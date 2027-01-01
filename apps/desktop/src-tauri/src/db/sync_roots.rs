@@ -52,34 +52,6 @@ impl LocalDb {
         Ok(())
     }
 
-    /// Drop all `pending_delete` rows for this root. Used by the bulk-delete
-    /// "restore locally" flow: clears the staged deletes so the next download
-    /// cycle (after `clear_last_sync`) re-creates the missing files from the
-    /// server.
-    pub fn clear_pending_deletes(&self, sync_root_id: &str) -> Result<usize> {
-        let conn = self.conn.lock().unwrap();
-        let n = conn.execute(
-            "DELETE FROM local_files
-             WHERE sync_root_id = ?1 AND sync_status = 'pending_delete'",
-            params![sync_root_id],
-        )?;
-        drop(conn);
-        // Restoring answers the dialog: nothing stays shown or confirmed.
-        self.discard_bulk_delete_confirmations(sync_root_id)?;
-        Ok(n)
-    }
-
-    /// Reset the `last_sync` cursor so the next download cycle re-fetches the
-    /// full server change history for this root.
-    pub fn clear_last_sync(&self, sync_root_id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "DELETE FROM config WHERE key = ?1",
-            params![format!("last_sync_{sync_root_id}")],
-        )?;
-        Ok(())
-    }
-
     /// Flip a mount's read-only flag in place. Used by the pull-authoritative
     /// permission refresh (ADR-0014) when the server's can_write changed without
     /// a revoke — the engine RO-guard then picks up the new value next cycle.
@@ -183,9 +155,8 @@ impl LocalDb {
         // - `adopt_cursor_*` likewise: the re-added root's adopt pass would
         //   start mid-feed and blind-upload everything before that point.
         conn.execute(
-            "DELETE FROM config WHERE key IN (?1, ?2, ?3, ?4)",
+            "DELETE FROM config WHERE key IN (?1, ?2, ?3)",
             params![
-                format!("last_sync_{id}"),
                 format!("changes_cursor_{id}"),
                 format!("reconcile_checkpoint_{id}"),
                 format!("adopt_cursor_{id}"),
@@ -339,39 +310,11 @@ mod tests {
     }
 
     #[test]
-    fn clear_pending_deletes_only_removes_pending_delete_rows() {
-        let db = test_db();
-        db.upsert_sync_root("r1", "R", "/r", "srv", "eager", false, super::super::ROOT_KIND_OWNED).unwrap();
-        db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::PendingDelete, None).unwrap();
-        db.upsert_file("r1", "/b.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
-
-        let removed = db.clear_pending_deletes("r1").unwrap();
-
-        assert_eq!(removed, 1);
-        let remaining = db.list_all_files("r1").unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].path, "/b.txt");
-    }
-
-    #[test]
-    fn clear_last_sync_removes_only_the_matching_config_key() {
-        let db = test_db();
-        db.config_set("last_sync_r1", "12345").unwrap();
-        db.config_set("last_sync_r2", "67890").unwrap();
-
-        db.clear_last_sync("r1").unwrap();
-
-        assert_eq!(db.config_get("last_sync_r1").unwrap(), None);
-        assert_eq!(db.config_get("last_sync_r2").unwrap(), Some("67890".to_string()));
-    }
-
-    #[test]
     fn remove_sync_root_cascades_files_failed_changes_and_config() {
         let db = test_db();
         db.upsert_sync_root("r1", "R", "/r", "srv", "eager", false, super::super::ROOT_KIND_OWNED).unwrap();
         db.upsert_file("r1", "/a.txt", 1, 1, b"h", SyncStatus::Pending, None).unwrap();
         db.record_failed_server_change("r1", "/a.txt", "e", 1).unwrap();
-        db.config_set("last_sync_r1", "1").unwrap();
         db.config_set("changes_cursor_r1", "4711").unwrap();
         db.config_set("reconcile_checkpoint_r1", "/docs").unwrap();
         db.config_set("adopt_cursor_r1", "815").unwrap();
@@ -381,7 +324,6 @@ mod tests {
         assert!(db.get_sync_root("r1").unwrap().is_none());
         assert!(db.list_all_files("r1").unwrap().is_empty());
         assert!(db.list_all_failed_server_changes().unwrap().is_empty());
-        assert_eq!(db.config_get("last_sync_r1").unwrap(), None);
 
         // Re-adding the same folder reuses this id (the local root id *is* the
         // server root id), so a surviving cursor would tell the re-added root
