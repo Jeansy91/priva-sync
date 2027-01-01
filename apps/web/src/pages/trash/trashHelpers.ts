@@ -30,7 +30,7 @@ export function dirPath(path: string): string {
 }
 
 export type TreeNode =
-  | { kind: 'root';   id: string; name: string; children: TreeNode[]; fileIds: string[] }
+  | { kind: 'root';   id: string; name: string; children: TreeNode[]; fileIds: string[]; device?: boolean }
   | { kind: 'folder'; id: string; name: string; children: TreeNode[]; fileIds: string[] }
   | { kind: 'file';   id: string; entry: TrashEntryWithRoot }
 
@@ -70,6 +70,7 @@ export function buildTrashTree(
       kind: 'root',
       id: `root:${root.id}`,
       name: root.name,
+      ...(root.kind === 'device' && { device: true }),
       children: [],
       fileIds: [],
     }

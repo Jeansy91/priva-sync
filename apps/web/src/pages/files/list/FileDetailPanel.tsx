@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Download, Eye, Files, FilePen, Folder, Move, Share2, Trash2 } from 'lucide-react'
+import { Download, Eye, Files, FilePen, Move, Share2, Trash2 } from 'lucide-react'
 import { useTranslation } from '@privasync/i18n'
 import type { AccessUser, FileEntry, ShareAccess, SharedMount, UserSummaryWithAvatar } from '@privasync/api-client'
 import { apiClient } from '../../../store/auth'
@@ -9,6 +9,7 @@ import type { DetailSelection } from '../types'
 import { mimeForName, previewKindFor } from '../preview/previewKind'
 import { FileDetailPreview } from './FileDetailPreview'
 import { MountAccessIcon } from './MountAccessIcon'
+import { FolderIcon } from './FolderIcon'
 import { UserAvatar } from '../../../components/layout/AppShell'
 
 type Props = {
@@ -18,6 +19,8 @@ type Props = {
   // facade id, so a plain in-mount file previews through the mount endpoint
   // (its sub-path being the file's own path). See ADR-0012.
   mountMode?:  boolean
+  // The selected folder is the sync root of a mobile device.
+  deviceRoot?: boolean
   selection:   DetailSelection | null
   owner?:      UserSummaryWithAvatar | null
   multiCount?: number
@@ -54,7 +57,7 @@ function fullPath(rootName: string | undefined, p: string): string {
 }
 
 export function FileDetailPanel({
-  rootID, rootName, mountMode = false, selection, owner = null, multiCount = 0, bulk, onShare, onDownload, onPreview,
+  rootID, rootName, mountMode = false, deviceRoot = false, selection, owner = null, multiCount = 0, bulk, onShare, onDownload, onPreview,
 }: Props) {
   const { t, i18n } = useTranslation()
 
@@ -150,7 +153,7 @@ export function FileDetailPanel({
             mountID={selection.mount?.is_file ? selection.mount.id : undefined}
           />
         ) : (
-          <DirBody dir={selection} rootName={rootName} locale={i18n.language} />
+          <DirBody dir={selection} rootName={rootName} locale={i18n.language} device={deviceRoot} />
         )}
 
         {ownerToShow && <OwnerRow owner={ownerToShow} label={t('files.detail.labelOwner')} />}
@@ -333,13 +336,13 @@ function FileBody({
 }
 
 function DirBody({
-  dir, rootName, locale,
-}: { dir: Extract<DetailSelection, { kind: 'dir' }>; rootName?: string; locale: string }) {
+  dir, rootName, locale, device,
+}: { dir: Extract<DetailSelection, { kind: 'dir' }>; rootName?: string; locale: string; device?: boolean }) {
   const { t } = useTranslation()
   return (
     <>
       <div className="flex aspect-square w-full items-center justify-center rounded-sm border border-border bg-muted/50">
-        <Folder className="h-16 w-16 text-blue-500" />
+        <FolderIcon device={device} className="h-16 w-16 text-blue-500" />
       </div>
       <h2
         className="break-all text-center text-base font-semibold text-foreground"

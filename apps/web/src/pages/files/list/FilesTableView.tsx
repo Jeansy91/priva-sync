@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { ChevronDown, ChevronRight, Folder } from 'lucide-react'
+import { ChevronDown, ChevronRight } from 'lucide-react'
 import { Checkbox, cn } from '@privasync/ui'
 import { useTranslation } from '@privasync/i18n'
 import type { SyncRoot, PathShareInfo } from '@privasync/api-client'
@@ -10,6 +10,7 @@ import { useMediaQuery } from '../../../hooks/useMediaQuery'
 import { EntryMenu } from './EntryMenu'
 import { entryRowContextProps, isTouchClick } from './entryRowContext'
 import { RowThumb } from './RowThumb'
+import { FolderIcon } from './FolderIcon'
 import type { DirEntry } from '../types'
 import { isSelectedEntry, buildDirSelection } from '../entries'
 import { thumbHostFor } from './thumbHost'
@@ -293,7 +294,7 @@ function Row({
             <RowThumb {...thumbHost} name={entry.name} />
           ) : (
             <span className="inline-flex items-center justify-center h-7 w-7 shrink-0">
-              <Folder className="h-4 w-4 text-blue-500" />
+              <FolderIcon device={entry.kind === 'dir' && entry.device} className="h-4 w-4 text-blue-500" />
             </span>
           )}
           <span className="truncate">{entry.name}</span>

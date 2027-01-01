@@ -138,11 +138,16 @@ export interface SharedMount {
   owner:      UserSummaryWithAvatar
 }
 
+/** "device" is the root of a mobile device; presentation only (ADR-0107). */
+export type SyncRootKind = 'folder' | 'device'
+
 export interface SyncRoot {
   id: string
   user_id: string
   name: string
   path: string
+  // Absent reads as "folder".
+  kind?: SyncRootKind
   created_at: string
   // Always present in fresh /sync-roots responses (server contract since
   // ADR-0009). Optional only for backward compatibility with cached client

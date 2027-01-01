@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { FolderOpen, FolderSync, Plus, RefreshCw } from "lucide-react";
+import { FolderOpen, FolderSync, Plus, RefreshCw, Smartphone } from "lucide-react";
 import { Button } from "@privasync/ui";
 import { useTranslation } from "@privasync/i18n";
 import { cmd, type SyncRootEntry, type ServerSyncRoot, type RemoveSyncRootOptions } from "../tauri";
@@ -140,7 +140,27 @@ export default function SyncRootsTab() {
   // Keep the Sync / Mount grouping even for added folders: each group shows
   // its activated entries on top, the not-yet-added ones below.
   const ownedActive = byName(syncRoots.filter((r) => r.kind === "owned"));
+  // Device roots get their own group. Only the server knows which they are, so
+  // without its list (offline) they show among the folders.
+  const deviceIds = new Set(serverRoots.filter((r) => r.kind === "device").map((r) => r.id));
+  const folderActive  = ownedActive.filter((r) => !deviceIds.has(r.server_root_id));
+  const deviceActive  = ownedActive.filter((r) => deviceIds.has(r.server_root_id));
+  const folderAddable = addableRoots.filter((r) => r.kind !== "device");
+  const deviceAddable = addableRoots.filter((r) => r.kind === "device");
   const mountActive = byName(syncRoots.filter((r) => r.kind === "mount"));
+
+  const renderOwned = (root: SyncRootEntry, device = false) => (
+    <SyncRootListItem
+      key={root.id}
+      root={root}
+      device={device}
+      progress={rootProgress[root.id] ?? {}}
+      supportsOnDemand={supportsOnDemand}
+      onToggleDownloadMode={toggleDownloadMode}
+      onTogglePaused={togglePaused}
+      onRemove={openRemoveDialog}
+    />
+  );
 
   return (
     <div className="space-y-4">
@@ -197,28 +217,39 @@ export default function SyncRootsTab() {
         </div>
       ) : (
         <>
-          {ownedActive.length > 0 && (
+          {folderActive.length > 0 && (
             <ul className="space-y-2">
-              {ownedActive.map((root) => (
-                <SyncRootListItem
-                  key={root.id}
-                  root={root}
-                  progress={rootProgress[root.id] ?? {}}
-                  supportsOnDemand={supportsOnDemand}
-                  onToggleDownloadMode={toggleDownloadMode}
-                  onTogglePaused={togglePaused}
-                  onRemove={openRemoveDialog}
-                />
-              ))}
+              {folderActive.map((root) => renderOwned(root))}
             </ul>
           )}
 
           <AvailableSyncRootsSection
-            addableRoots={addableRoots}
+            addableRoots={folderAddable}
             supportsOnDemand={supportsOnDemand}
             onAdded={reload}
             onError={setError}
           />
+
+          {(deviceActive.length > 0 || deviceAddable.length > 0) && (
+            <div className="space-y-2">
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                <Smartphone className="h-4 w-4 text-muted-foreground" />
+                {t("desktop.syncRoots.devicesTitle")}
+              </h3>
+              {deviceActive.length > 0 && (
+                <ul className="space-y-2">
+                  {deviceActive.map((root) => renderOwned(root, true))}
+                </ul>
+              )}
+              <AvailableSyncRootsSection
+                device
+                addableRoots={deviceAddable}
+                supportsOnDemand={supportsOnDemand}
+                onAdded={reload}
+                onError={setError}
+              />
+            </div>
+          )}
         </>
       )}
 

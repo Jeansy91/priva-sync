@@ -1,6 +1,6 @@
 import {
   FolderOpen, Trash2, RefreshCw, Download, Cloud, HardDrive,
-  Lock, ShieldCheck, Pause, Play,
+  Lock, ShieldCheck, Pause, Play, Smartphone,
 } from "lucide-react";
 import { useTranslation } from "@privasync/i18n";
 import { type SyncRootEntry, type SyncProgressEvent } from "../../tauri";
@@ -10,6 +10,8 @@ interface SyncRootListItemProps {
   root:             SyncRootEntry;
   progress:         Record<string, SyncProgressEvent>;
   supportsOnDemand: boolean;
+  // The root belongs to a mobile device (phone instead of folder icon).
+  device?:          boolean;
   onToggleDownloadMode: (root: SyncRootEntry) => void;
   onTogglePaused:       (root: SyncRootEntry) => void;
   onRemove:             (root: SyncRootEntry) => void;
@@ -22,7 +24,8 @@ interface SyncRootListItemProps {
  * actions: download-mode toggle, pause/resume, remove.
  */
 export function SyncRootListItem(props: SyncRootListItemProps) {
-  const { root, progress, supportsOnDemand, onToggleDownloadMode, onTogglePaused, onRemove } = props;
+  const { root, progress, supportsOnDemand, device, onToggleDownloadMode, onTogglePaused, onRemove } = props;
+  const RootIcon = device ? Smartphone : FolderOpen;
   const { t } = useTranslation();
 
   const active = Object.values(progress ?? {});
@@ -54,7 +57,7 @@ export function SyncRootListItem(props: SyncRootListItemProps) {
                              ? "bg-amber-50 dark:bg-amber-950/40"
                              : active.length > 0 ? "bg-blue-100 dark:bg-blue-900/40" : "bg-blue-50 dark:bg-blue-950/40"
                          }`}>
-          <FolderOpen className={`h-5 w-5 ${
+          <RootIcon className={`h-5 w-5 ${
             root.paused
               ? "text-amber-600 dark:text-amber-400"
               : active.length > 0 ? "text-blue-700 dark:text-blue-300" : "text-blue-600 dark:text-blue-400"

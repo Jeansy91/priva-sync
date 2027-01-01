@@ -39,10 +39,11 @@ func (h *FileHandler) ListSyncRoots(w http.ResponseWriter, r *http.Request) {
 		AvatarURL *string   `json:"avatar_url"`
 	}
 	type syncRootResponse struct {
-		ID    uuid.UUID     `json:"id"`
-		Name  string        `json:"name"`
-		Path  string        `json:"path"`
-		Owner ownerResponse `json:"owner"`
+		ID    uuid.UUID          `json:"id"`
+		Name  string             `json:"name"`
+		Path  string             `json:"path"`
+		Kind  model.SyncRootKind `json:"kind"`
+		Owner ownerResponse      `json:"owner"`
 	}
 	resp := make([]syncRootResponse, 0, len(roots))
 	for _, r := range roots {
@@ -52,7 +53,7 @@ func (h *FileHandler) ListSyncRoots(w http.ResponseWriter, r *http.Request) {
 			avatarURL = &s
 		}
 		resp = append(resp, syncRootResponse{
-			ID: r.ID, Name: r.Name, Path: r.Path,
+			ID: r.ID, Name: r.Name, Path: r.Path, Kind: r.Kind,
 			Owner: ownerResponse{
 				ID: r.UserID, Username: r.OwnerUsername, AvatarURL: avatarURL,
 			},
@@ -62,18 +63,28 @@ func (h *FileHandler) ListSyncRoots(w http.ResponseWriter, r *http.Request) {
 }
 
 // POST /api/v1/sync-roots
+// Body: {"name":"...","kind":"folder"|"device"}; kind is optional.
 func (h *FileHandler) CreateSyncRoot(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
 	var req struct {
-		Name string `json:"name"`
+		Name string              `json:"name"`
+		Kind *model.SyncRootKind `json:"kind"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" {
 		writeError(w, http.StatusBadRequest, ErrNameRequired, "name required")
 		return
 	}
+	kind := model.SyncRootKindFolder
+	if req.Kind != nil {
+		kind = *req.Kind
+	}
+	if !kind.Valid() {
+		writeError(w, http.StatusBadRequest, ErrInvalidRootKind, "unknown sync root kind")
+		return
+	}
 
 	safePath := sanitizeName(req.Name)
-	root, err := h.syncRoots.CreateSyncRoot(r.Context(), claims.UserID, req.Name, safePath)
+	root, err := h.syncRoots.CreateSyncRoot(r.Context(), claims.UserID, req.Name, safePath, kind)
 	if errors.Is(err, repository.ErrConflict) {
 		writeError(w, http.StatusConflict, ErrSyncRootExists, "sync root already exists")
 		return
@@ -89,22 +100,26 @@ func (h *FileHandler) CreateSyncRoot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	type syncRootResponse struct {
-		ID        uuid.UUID `json:"id"`
-		Name      string    `json:"name"`
-		Path      string    `json:"path"`
-		CreatedAt time.Time `json:"created_at"`
+		ID        uuid.UUID          `json:"id"`
+		Name      string             `json:"name"`
+		Path      string             `json:"path"`
+		Kind      model.SyncRootKind `json:"kind"`
+		CreatedAt time.Time          `json:"created_at"`
 	}
 	syncpkg.PublishEphemeral(h.hub, claims.UserID, sseevents.SyncRootAdded{
-		Root: sseevents.SyncRootRef{ID: root.ID, Name: root.Name, Path: root.Path, CreatedAt: root.CreatedAt},
+		Root: sseevents.SyncRootRef{
+			ID: root.ID, Name: root.Name, Path: root.Path, Kind: string(root.Kind), CreatedAt: root.CreatedAt,
+		},
 	})
 	writeJSON(w, http.StatusCreated, syncRootResponse{
-		ID: root.ID, Name: root.Name, Path: root.Path, CreatedAt: root.CreatedAt,
+		ID: root.ID, Name: root.Name, Path: root.Path, Kind: root.Kind, CreatedAt: root.CreatedAt,
 	})
 }
 
 // PATCH /api/v1/sync-roots/{rootID}
-// Body: {"name":"New name"}. Renames the sync root's display name. No bytes
-// move — the storage dir is keyed by id, not name (see UpdateSyncRootName).
+// Body: {"name":"New name","kind":"device"}, at least one of the two. Changes
+// the sync root's display name and/or kind. No bytes move — the storage dir is
+// keyed by id, not name (see UpdateSyncRoot).
 func (h *FileHandler) RenameSyncRoot(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.ClaimsFromContext(r.Context())
 	rootID, err := uuid.Parse(chi.URLParam(r, "rootID"))
@@ -114,14 +129,29 @@ func (h *FileHandler) RenameSyncRoot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Name string `json:"name"`
+		Name *string             `json:"name"`
+		Kind *model.SyncRootKind `json:"kind"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" {
-		writeError(w, http.StatusBadRequest, ErrNameRequired, "name required")
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || (req.Name == nil && req.Kind == nil) {
+		writeError(w, http.StatusBadRequest, ErrNameRequired, "name or kind required")
 		return
 	}
+	var name string
+	if req.Name != nil {
+		if name = strings.TrimSpace(*req.Name); name == "" {
+			writeError(w, http.StatusBadRequest, ErrNameRequired, "name required")
+			return
+		}
+	}
+	var kind model.SyncRootKind
+	if req.Kind != nil {
+		if kind = *req.Kind; !kind.Valid() {
+			writeError(w, http.StatusBadRequest, ErrInvalidRootKind, "unknown sync root kind")
+			return
+		}
+	}
 
-	root, err := h.syncRoots.UpdateSyncRootName(r.Context(), rootID, claims.UserID, strings.TrimSpace(req.Name))
+	root, err := h.syncRoots.UpdateSyncRoot(r.Context(), rootID, claims.UserID, name, kind)
 	if errors.Is(err, repository.ErrNotFound) {
 		writeError(w, http.StatusNotFound, ErrSyncRootNotFound, "sync root not found")
 		return
@@ -135,14 +165,17 @@ func (h *FileHandler) RenameSyncRoot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	syncpkg.PublishEphemeral(h.hub, claims.UserID, sseevents.SyncRootRenamed{RootID: root.ID, Name: root.Name})
+	syncpkg.PublishEphemeral(h.hub, claims.UserID, sseevents.SyncRootRenamed{
+		RootID: root.ID, Name: root.Name, Kind: string(root.Kind),
+	})
 
 	type syncRootResponse struct {
-		ID   uuid.UUID `json:"id"`
-		Name string    `json:"name"`
-		Path string    `json:"path"`
+		ID   uuid.UUID          `json:"id"`
+		Name string             `json:"name"`
+		Path string             `json:"path"`
+		Kind model.SyncRootKind `json:"kind"`
 	}
-	writeJSON(w, http.StatusOK, syncRootResponse{ID: root.ID, Name: root.Name, Path: root.Path})
+	writeJSON(w, http.StatusOK, syncRootResponse{ID: root.ID, Name: root.Name, Path: root.Path, Kind: root.Kind})
 }
 
 // DELETE /api/v1/sync-roots/{rootID}

@@ -163,6 +163,10 @@ CREATE INDEX idx_files_hash ON files(content_hash);
 Weitere Tabellen: `users`, `sync_roots`, `client_states`, `conflicts`,
 `shares`, `share_permissions`, `audit_log`.
 
+`sync_roots.kind` (`folder` oder `device`) trennt in den Oberflächen normale
+Sync-Ordner von den Roots mobiler Geräte und ändert sonst nichts: siehe
+[ADR-0107](docs/adr/0107-sync-roots-mobiler-geraete.md).
+
 ## 6. Desktop-Client (Tauri / Rust)
 
 Eigene Sync-Engine in Rust, keine Rclone-Wrappung: siehe

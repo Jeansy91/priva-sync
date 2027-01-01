@@ -498,6 +498,7 @@
     "uploadQueueTitle": "Uploads",
     "uploadQueueClose": "Schließen",
     "sectionOwn": "Eigene",
+    "sectionDevices": "Mobile Geräte",
     "sectionShared": "Mit mir geteilt",
     "badgeSharedWithUser": "Geteilt mit {{username}}",
     "badgeSharedPublicLink": "Öffentlicher Link",
@@ -990,6 +991,7 @@
     "INVALID_ROOT_ID": "Ungültige Sync-Ordner-ID.",
     "SYNC_ROOT_NOT_FOUND": "Sync-Ordner nicht gefunden.",
     "SYNC_ROOT_ALREADY_EXISTS": "Sync-Ordner existiert bereits.",
+    "INVALID_SYNC_ROOT_KIND": "Unbekannte Art von Sync-Ordner.",
     "SERVER_URL_REQUIRED": "Server-URL erforderlich.",
     "INSECURE_SERVER_URL": "Unverschlüsselte Verbindung abgelehnt. Für entfernte Server bitte eine https://-Adresse verwenden.",
     "SESSION_EXPIRED": "Sitzung abgelaufen. Bitte neu anmelden.",
@@ -1209,6 +1211,8 @@
       "syncNowTitle": "Jetzt synchronisieren",
       "addRoot": "Sync-Ordner hinzufügen",
       "addTitle": "Sync-Ordner hinzufügen",
+      "devicesTitle": "Mobile Geräte",
+      "deviceNameTaken": "Ein mobiles Gerät heißt bereits so. Füge es unter „Mobile Geräte“ hinzu oder wähle einen anderen Namen.",
       "serverFolder": "Server-Ordner",
       "serverPlaceholder": "Vorhandenen Ordner wählen…",
       "newFolderTitle": "Neuen Server-Ordner anlegen",
@@ -1226,6 +1230,7 @@
       "confirmAdd": "Hinzufügen",
       "available": {
         "title": "Verfügbare Sync-Ordner",
+        "devicesTitle": "Verfügbare mobile Geräte",
         "add": "Hinzufügen"
       },
       "emptyMessage": "Noch keine Ordner synchronisiert.",

@@ -66,3 +66,20 @@ describe('AddSyncRootForm (create-only)', () => {
     expect(onAdded).toHaveBeenCalled()
   })
 })
+
+describe('AddSyncRootForm and device roots', () => {
+  it('does not put a local folder into a device root of the same name', async () => {
+    openDialog.mockResolvedValue('/local/New')
+    const onError = vi.fn()
+    renderForm({ onError, serverRoots: [{ id: 'd1', name: 'Pixel 8', path: '/Pixel 8', kind: 'device' }] })
+
+    fireEvent.change(screen.getByPlaceholderText('Name des neuen Ordners'), { target: { value: 'pixel 8' } })
+    fireEvent.click(screen.getByPlaceholderText('Ordner auswählen…'))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Hinzufügen' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('button', { name: 'Hinzufügen' }))
+
+    await waitFor(() => expect(onError).toHaveBeenLastCalledWith(expect.stringContaining('mobiles Gerät')))
+    expect(createServerSyncRoot).not.toHaveBeenCalled()
+    expect(addSyncRoot).not.toHaveBeenCalled()
+  })
+})

@@ -35,13 +35,18 @@ func (r *SyncRootRepository) writeRootMeta(sr *model.SyncRoot) {
 	}
 }
 
-func (r *SyncRootRepository) CreateSyncRoot(ctx context.Context, userID uuid.UUID, name, path string) (*model.SyncRoot, error) {
+// CreateSyncRoot inserts a sync root. Without a kind it is a normal folder.
+func (r *SyncRootRepository) CreateSyncRoot(ctx context.Context, userID uuid.UUID, name, path string, kind ...model.SyncRootKind) (*model.SyncRoot, error) {
+	k := model.SyncRootKindFolder
+	if len(kind) > 0 {
+		k = kind[0]
+	}
 	var sr model.SyncRoot
 	err := r.db.QueryRow(ctx, `
-		INSERT INTO sync_roots (user_id, name, path)
-		VALUES ($1, $2, $3)
-		RETURNING id, user_id, name, path, created_at
-	`, userID, name, path).Scan(&sr.ID, &sr.UserID, &sr.Name, &sr.Path, &sr.CreatedAt)
+		INSERT INTO sync_roots (user_id, name, path, kind)
+		VALUES ($1, $2, $3, $4)
+		RETURNING id, user_id, name, path, kind, created_at
+	`, userID, name, path, k).Scan(&sr.ID, &sr.UserID, &sr.Name, &sr.Path, &sr.Kind, &sr.CreatedAt)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return nil, ErrConflict
@@ -52,17 +57,19 @@ func (r *SyncRootRepository) CreateSyncRoot(ctx context.Context, userID uuid.UUI
 	return &sr, nil
 }
 
-// UpdateSyncRootName renames a sync root's display name in place. The storage
-// directory is keyed by root id, not name, so no bytes move — only the label
-// and its on-disk meta sidecar change. ErrConflict on a duplicate name for the
-// same user (partial unique), ErrNotFound when the root is not owned by userID.
-func (r *SyncRootRepository) UpdateSyncRootName(ctx context.Context, rootID, userID uuid.UUID, name string) (*model.SyncRoot, error) {
+// UpdateSyncRoot changes a sync root's display name and/or kind in place; an
+// empty value leaves the column as it is. The storage directory is keyed by
+// root id, not name, so no bytes move — only the row and its on-disk meta
+// sidecar change. ErrConflict on a duplicate name for the same user (partial
+// unique), ErrNotFound when the root is not owned by userID.
+func (r *SyncRootRepository) UpdateSyncRoot(ctx context.Context, rootID, userID uuid.UUID, name string, kind model.SyncRootKind) (*model.SyncRoot, error) {
 	var sr model.SyncRoot
 	err := r.db.QueryRow(ctx, `
-		UPDATE sync_roots SET name = $3
+		UPDATE sync_roots
+		SET name = COALESCE(NULLIF($3, ''), name), kind = COALESCE(NULLIF($4, ''), kind)
 		WHERE id = $1 AND user_id = $2
-		RETURNING id, user_id, name, path, created_at
-	`, rootID, userID, name).Scan(&sr.ID, &sr.UserID, &sr.Name, &sr.Path, &sr.CreatedAt)
+		RETURNING id, user_id, name, path, kind, created_at
+	`, rootID, userID, name, string(kind)).Scan(&sr.ID, &sr.UserID, &sr.Name, &sr.Path, &sr.Kind, &sr.CreatedAt)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return nil, ErrConflict
@@ -70,7 +77,7 @@ func (r *SyncRootRepository) UpdateSyncRootName(ctx context.Context, rootID, use
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}
-		return nil, fmt.Errorf("renaming sync root: %w", err)
+		return nil, fmt.Errorf("updating sync root: %w", err)
 	}
 	r.writeRootMeta(&sr)
 	return &sr, nil
@@ -82,7 +89,7 @@ func (r *SyncRootRepository) UpdateSyncRootName(ctx context.Context, rootID, use
 // ListSyncRoots. See ADR-0009.
 func (r *SyncRootRepository) ListSyncRootsWithOwner(ctx context.Context, userID uuid.UUID) ([]model.SyncRootWithOwner, error) {
 	rows, err := r.db.Query(ctx, `
-		SELECT sr.id, sr.user_id, sr.name, sr.path, sr.created_at,
+		SELECT sr.id, sr.user_id, sr.name, sr.path, sr.kind, sr.created_at,
 		       u.username, u.avatar_path
 		FROM sync_roots sr
 		JOIN users u ON u.id = sr.user_id
@@ -97,7 +104,7 @@ func (r *SyncRootRepository) ListSyncRootsWithOwner(ctx context.Context, userID 
 	var roots []model.SyncRootWithOwner
 	for rows.Next() {
 		var sr model.SyncRootWithOwner
-		if err := rows.Scan(&sr.ID, &sr.UserID, &sr.Name, &sr.Path, &sr.CreatedAt,
+		if err := rows.Scan(&sr.ID, &sr.UserID, &sr.Name, &sr.Path, &sr.Kind, &sr.CreatedAt,
 			&sr.OwnerUsername, &sr.OwnerAvatarPath); err != nil {
 			return nil, err
 		}
@@ -108,7 +115,7 @@ func (r *SyncRootRepository) ListSyncRootsWithOwner(ctx context.Context, userID 
 
 func (r *SyncRootRepository) ListSyncRoots(ctx context.Context, userID uuid.UUID) ([]model.SyncRoot, error) {
 	rows, err := r.db.Query(ctx,
-		`SELECT id, user_id, name, path, created_at FROM sync_roots WHERE user_id = $1 ORDER BY name`,
+		`SELECT id, user_id, name, path, kind, created_at FROM sync_roots WHERE user_id = $1 ORDER BY name`,
 		userID,
 	)
 	if err != nil {
@@ -119,7 +126,7 @@ func (r *SyncRootRepository) ListSyncRoots(ctx context.Context, userID uuid.UUID
 	var roots []model.SyncRoot
 	for rows.Next() {
 		var sr model.SyncRoot
-		if err := rows.Scan(&sr.ID, &sr.UserID, &sr.Name, &sr.Path, &sr.CreatedAt); err != nil {
+		if err := rows.Scan(&sr.ID, &sr.UserID, &sr.Name, &sr.Path, &sr.Kind, &sr.CreatedAt); err != nil {
 			return nil, err
 		}
 		roots = append(roots, sr)
@@ -130,9 +137,9 @@ func (r *SyncRootRepository) ListSyncRoots(ctx context.Context, userID uuid.UUID
 func (r *SyncRootRepository) GetSyncRoot(ctx context.Context, id, userID uuid.UUID) (*model.SyncRoot, error) {
 	var sr model.SyncRoot
 	err := r.db.QueryRow(ctx,
-		`SELECT id, user_id, name, path, created_at FROM sync_roots WHERE id = $1 AND user_id = $2`,
+		`SELECT id, user_id, name, path, kind, created_at FROM sync_roots WHERE id = $1 AND user_id = $2`,
 		id, userID,
-	).Scan(&sr.ID, &sr.UserID, &sr.Name, &sr.Path, &sr.CreatedAt)
+	).Scan(&sr.ID, &sr.UserID, &sr.Name, &sr.Path, &sr.Kind, &sr.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -144,8 +151,8 @@ func (r *SyncRootRepository) GetSyncRoot(ctx context.Context, id, userID uuid.UU
 func (r *SyncRootRepository) GetSyncRootByID(ctx context.Context, id uuid.UUID) (*model.SyncRoot, error) {
 	var sr model.SyncRoot
 	err := r.db.QueryRow(ctx,
-		`SELECT id, user_id, name, path, created_at FROM sync_roots WHERE id = $1`, id,
-	).Scan(&sr.ID, &sr.UserID, &sr.Name, &sr.Path, &sr.CreatedAt)
+		`SELECT id, user_id, name, path, kind, created_at FROM sync_roots WHERE id = $1`, id,
+	).Scan(&sr.ID, &sr.UserID, &sr.Name, &sr.Path, &sr.Kind, &sr.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

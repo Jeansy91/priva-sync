@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"privasync/server/internal/model"
 	"privasync/server/internal/repository"
 	"privasync/server/internal/storage"
 )
@@ -47,7 +48,7 @@ func TestUpdateSyncRootName_NotOwned(t *testing.T) {
 	sr := createTestSyncRoot(t, u.ID)
 	ctx := context.Background()
 	// A different user cannot rename it -> no matching row -> ErrNotFound.
-	if _, err := repo.UpdateSyncRootName(ctx, sr.ID, uuid.New(), "x"); !errors.Is(err, repository.ErrNotFound) {
+	if _, err := repo.UpdateSyncRoot(ctx, sr.ID, uuid.New(), "x", ""); !errors.Is(err, repository.ErrNotFound) {
 		t.Fatalf("rename by non-owner must be ErrNotFound, got %v", err)
 	}
 }
@@ -84,5 +85,33 @@ func TestDeleteSyncRoot_NotOwned(t *testing.T) {
 	ctx := context.Background()
 	if err := repo.DeleteSyncRoot(ctx, sr.ID, uuid.New()); !errors.Is(err, repository.ErrNotFound) {
 		t.Fatalf("delete by non-owner must be ErrNotFound, got %v", err)
+	}
+}
+
+func TestSyncRootKind_DefaultUpdateAndConstraint(t *testing.T) {
+	repo := newSyncRootRepo(t)
+	u := createTestUser(t)
+	ctx := context.Background()
+
+	sr, err := repo.CreateSyncRoot(ctx, u.ID, "kind_"+uniqueSuffix(), "/data/k")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if sr.Kind != model.SyncRootKindFolder {
+		t.Fatalf("default kind = %q, want folder", sr.Kind)
+	}
+	got, err := repo.UpdateSyncRoot(ctx, sr.ID, u.ID, "", model.SyncRootKindDevice)
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if got.Kind != model.SyncRootKindDevice || got.Name != sr.Name {
+		t.Fatalf("after update: %q/%q, want %q/device", got.Name, got.Kind, sr.Name)
+	}
+	listed, err := repo.ListSyncRoots(ctx, u.ID)
+	if err != nil || len(listed) != 1 || listed[0].Kind != model.SyncRootKindDevice {
+		t.Fatalf("list = %+v, %v; want one device root", listed, err)
+	}
+	if _, err := repo.CreateSyncRoot(ctx, u.ID, "bad_"+uniqueSuffix(), "/data/b", "tablet"); err == nil {
+		t.Fatal("create with unknown kind must violate the check constraint")
 	}
 }

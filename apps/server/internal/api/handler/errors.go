@@ -103,6 +103,7 @@ const (
 	ErrInvalidRootID    = "INVALID_ROOT_ID"
 	ErrSyncRootNotFound = "SYNC_ROOT_NOT_FOUND"
 	ErrSyncRootExists   = "SYNC_ROOT_ALREADY_EXISTS"
+	ErrInvalidRootKind  = "INVALID_SYNC_ROOT_KIND"
 
 	// Upload
 	ErrInvalidUploadID       = "INVALID_UPLOAD_ID"

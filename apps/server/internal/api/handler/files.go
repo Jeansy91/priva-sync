@@ -52,11 +52,11 @@ type fileStore interface {
 }
 
 type fileSyncRootStore interface {
-	CreateSyncRoot(ctx context.Context, userID uuid.UUID, name, path string) (*model.SyncRoot, error)
+	CreateSyncRoot(ctx context.Context, userID uuid.UUID, name, path string, kind ...model.SyncRootKind) (*model.SyncRoot, error)
 	GetSyncRoot(ctx context.Context, id, userID uuid.UUID) (*model.SyncRoot, error)
 	ListSyncRoots(ctx context.Context, userID uuid.UUID) ([]model.SyncRoot, error)
 	ListSyncRootsWithOwner(ctx context.Context, userID uuid.UUID) ([]model.SyncRootWithOwner, error)
-	UpdateSyncRootName(ctx context.Context, rootID, userID uuid.UUID, name string) (*model.SyncRoot, error)
+	UpdateSyncRoot(ctx context.Context, rootID, userID uuid.UUID, name string, kind model.SyncRootKind) (*model.SyncRoot, error)
 }
 
 type fileConflictStore interface {

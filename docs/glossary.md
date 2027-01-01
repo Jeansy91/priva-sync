@@ -16,6 +16,11 @@ Speicherplatz, Disk-Usage.
 **Sync Root**: Ein vom Nutzer registrierter Wurzelordner. Jede Datei gehört zu genau einem
 Sync Root. Nicht: Folder, Library, Drive.
 
+**Mobiles Gerät** (UI: Mobile Geräte): Sync Root mit `kind='device'`, die zu einem Smartphone
+oder Tablet gehört. Die Art wirkt nur auf die Darstellung (ADR-0107). Nicht verwechseln mit
+`kind` der Desktop-Tabelle `sync_roots` (`owned`/`mount`) und den Geräte-Einträgen der
+Client-Registrierung (ADR-0061).
+
 **Share**: Zeile in `shares`, die einem zweiten Akteur Zugriff auf einen Pfad innerhalb
 eines Sync Roots gibt. Zwei Typen: `public` (anonymer Link per Token) und `user` (an einen
 konkreten Empfänger). `can_write` regelt Schreibzugriff, `expires_at` ist optional.

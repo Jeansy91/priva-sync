@@ -193,6 +193,14 @@ pub struct ServerSyncRoot {
     pub id:   String,
     pub name: String,
     pub path: String,
+    /// "folder" or "device" (the root of a mobile device, ADR-0107). Not the
+    /// local `kind` column ("owned"/"mount"). Older servers omit it.
+    #[serde(default = "folder_kind")]
+    pub kind: String,
+}
+
+fn folder_kind() -> String {
+    "folder".to_string()
 }
 
 /// Embedded giver profile on a Shared Mount (ADR-0009/0011).
@@ -772,6 +780,18 @@ pub(super) fn extract_cookie_value(headers: &reqwest::header::HeaderMap, name: &
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn server_sync_root_kind_defaults_to_folder_for_older_servers() {
+        let old: ServerSyncRoot =
+            serde_json::from_value(json!({"id": "r", "name": "Docs", "path": "Docs"})).unwrap();
+        assert_eq!(old.kind, "folder");
+        let device: ServerSyncRoot = serde_json::from_value(
+            json!({"id": "r", "name": "Pixel", "path": "Pixel", "kind": "device"}),
+        )
+        .unwrap();
+        assert_eq!(device.kind, "device");
+    }
 
     #[test]
     fn upload_pieces_splits_on_the_transport_size_and_keeps_the_remainder() {

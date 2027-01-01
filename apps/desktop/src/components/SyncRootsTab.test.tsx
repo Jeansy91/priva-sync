@@ -252,3 +252,29 @@ describe('SyncRootsTab pause/resume and download-mode toggle', () => {
     await waitFor(() => expect(screen.getByText(/unsupported/)).toBeInTheDocument())
   })
 })
+
+describe('SyncRootsTab mobile devices', () => {
+  const device: ServerSyncRoot = { id: 'd1', name: 'Pixel 8', path: '/Pixel 8', kind: 'device' }
+  const addedDevice: SyncRootEntry = { ...owned, id: 'd2', name: 'Galaxy', local_path: '/Galaxy', server_root_id: 'd2' }
+
+  it('lists added and available device roots under their own heading', async () => {
+    listSyncRoots.mockResolvedValue([owned, addedDevice])
+    listServerSyncRoots.mockResolvedValue([
+      addableServerRoot, device, { id: 'd2', name: 'Galaxy', path: '/Galaxy', kind: 'device' },
+    ])
+    renderWithI18n(<SyncRootsTab />)
+
+    const heading = await screen.findByText('Mobile Geräte')
+    expect(pos(screen.getByText('Fotos'), heading)).toBe(true)
+    expect(pos(screen.getByText('Projekte'), heading)).toBe(true)
+    expect(pos(heading, screen.getByText('Galaxy'))).toBe(true)
+    expect(pos(heading, screen.getByText('Pixel 8'))).toBe(true)
+    expect(screen.getByText('Verfügbare mobile Geräte')).toBeInTheDocument()
+  })
+
+  it('has no device group when the server sends no kind', async () => {
+    renderWithI18n(<SyncRootsTab />)
+    await screen.findByText('Projekte')
+    expect(screen.queryByText('Mobile Geräte')).not.toBeInTheDocument()
+  })
+})

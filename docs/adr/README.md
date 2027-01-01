@@ -136,3 +136,4 @@ Positive + negative Folgen, Aufwand, was später anders gemacht werden müsste.
 - [ADR-0104 — Dateien nur ausliefern, wenn die Platte zur Zeile passt](0104-auslieferung-nur-passend-zur-zeile.md)
 - [ADR-0105 — Verknüpfungen werden nicht synchronisiert, ausgeschlossene Dateien bleiben liegen](0105-verknuepfungen-und-ausgeschlossene-dateien.md)
 - [ADR-0106 — Der Updater verlangt die Version in der Signatur](0106-updater-verlangt-signierte-version.md)
+- [ADR-0107 — Sync Roots mobiler Geräte tragen eine eigene Art](0107-sync-roots-mobiler-geraete.md)

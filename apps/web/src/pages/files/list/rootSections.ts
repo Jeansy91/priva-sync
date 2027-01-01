@@ -10,7 +10,7 @@ import { mountFileRowPath } from '../filesPagePrefs'
 // Collapse-State, Section-Key); der Caller mappt sie auf den
 // uebersetzten Header-Text.
 
-export type RootSectionID = 'own' | 'shared'
+export type RootSectionID = 'own' | 'devices' | 'shared'
 
 export type RootListSection = {
   id:      RootSectionID
@@ -35,17 +35,17 @@ export function buildRootSections(
   fileStats:  Record<string, MountFileStats> = {},
 ): RootListSection[] {
   const sections: RootListSection[] = []
-  if (roots.length > 0) {
-    const sortedRoots = roots.slice().sort((a, b) => a.name.localeCompare(b.name))
-    sections.push({
-      id: 'own',
-      entries: sortedRoots.map((r): DirEntry => ({
-        kind: 'dir',
-        name: r.name,
-        path: '/' + r.name,
-      })),
-    })
-  }
+  const sortedRoots = roots.slice().sort((a, b) => a.name.localeCompare(b.name))
+  const toEntry = (r: SyncRoot): DirEntry => ({
+    kind: 'dir',
+    name: r.name,
+    path: '/' + r.name,
+    ...(r.kind === 'device' && { device: true }),
+  })
+  const folders = sortedRoots.filter((r) => r.kind !== 'device')
+  if (folders.length > 0) sections.push({ id: 'own', entries: folders.map(toEntry) })
+  const devices = sortedRoots.filter((r) => r.kind === 'device')
+  if (devices.length > 0) sections.push({ id: 'devices', entries: devices.map(toEntry) })
   if (mounts.length > 0) {
     // Folders before files, alphabetical within each group — mirrors
     // buildEntries so the root list and in-root listings sort the same way.

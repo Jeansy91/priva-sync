@@ -865,6 +865,8 @@ export default function FilesPage() {
             rootID={detailRoot?.id}
             rootName={detailRoot?.name}
             mountMode={mountMode}
+            deviceRoot={detailRoot?.kind === 'device' && !effectiveSelection.mount
+              && (isListLevel || (effectiveSelection.kind === 'dir' && effectiveSelection.path === '/'))}
             owner={detailRoot?.owner ?? null}
             selection={effectiveSelection}
             multiCount={multi.selected.size}

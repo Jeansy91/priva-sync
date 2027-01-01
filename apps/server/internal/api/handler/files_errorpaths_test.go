@@ -90,7 +90,7 @@ type fakeSyncRootStore struct {
 	roots []model.SyncRoot
 }
 
-func (f fakeSyncRootStore) CreateSyncRoot(_ context.Context, _ uuid.UUID, name, _ string) (*model.SyncRoot, error) {
+func (f fakeSyncRootStore) CreateSyncRoot(_ context.Context, _ uuid.UUID, name, _ string, _ ...model.SyncRootKind) (*model.SyncRoot, error) {
 	if e := f.errOn["CreateSyncRoot"]; e != nil {
 		return nil, e
 	}
@@ -114,8 +114,8 @@ func (f fakeSyncRootStore) ListSyncRootsWithOwner(context.Context, uuid.UUID) ([
 	}
 	return nil, nil
 }
-func (f fakeSyncRootStore) UpdateSyncRootName(_ context.Context, rootID, _ uuid.UUID, name string) (*model.SyncRoot, error) {
-	if e := f.errOn["UpdateSyncRootName"]; e != nil {
+func (f fakeSyncRootStore) UpdateSyncRoot(_ context.Context, rootID, _ uuid.UUID, name string, _ model.SyncRootKind) (*model.SyncRoot, error) {
+	if e := f.errOn["UpdateSyncRoot"]; e != nil {
 		return nil, e
 	}
 	return &model.SyncRoot{ID: rootID, Name: name}, nil
@@ -317,7 +317,7 @@ func TestFileRenameSyncRoot_ErrorsAre500(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			env := fileErrEnv{syncRoots: fakeSyncRootStore{errOn: map[string]error{"UpdateSyncRootName": tc.err}}}
+			env := fileErrEnv{syncRoots: fakeSyncRootStore{errOn: map[string]error{"UpdateSyncRoot": tc.err}}}
 			r := withURLParams(rootReq(http.MethodPatch, "/sync-roots/x", `{"name":"Neu"}`), "rootID", uuid.NewString())
 			w := httptest.NewRecorder()
 			env.handler().RenameSyncRoot(w, r)

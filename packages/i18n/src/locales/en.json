@@ -498,6 +498,7 @@
     "uploadQueueTitle": "Uploads",
     "uploadQueueClose": "Close",
     "sectionOwn": "Own",
+    "sectionDevices": "Mobile devices",
     "sectionShared": "Shared with me",
     "badgeSharedWithUser": "Shared with {{username}}",
     "badgeSharedPublicLink": "Public link",
@@ -990,6 +991,7 @@
     "INVALID_ROOT_ID": "Invalid sync folder id.",
     "SYNC_ROOT_NOT_FOUND": "Sync folder not found.",
     "SYNC_ROOT_ALREADY_EXISTS": "Sync folder already exists.",
+    "INVALID_SYNC_ROOT_KIND": "Unknown kind of sync folder.",
     "SERVER_URL_REQUIRED": "Server URL required.",
     "INSECURE_SERVER_URL": "Unencrypted connection refused. Use an https:// address for remote servers.",
     "SESSION_EXPIRED": "Session expired. Please sign in again.",
@@ -1209,6 +1211,8 @@
       "syncNowTitle": "Sync now",
       "addRoot": "Add sync folder",
       "addTitle": "Add sync folder",
+      "devicesTitle": "Mobile devices",
+      "deviceNameTaken": "A mobile device already has this name. Add it under “Mobile devices” or choose another name.",
       "serverFolder": "Server folder",
       "serverPlaceholder": "Pick existing folder…",
       "newFolderTitle": "Create new server folder",
@@ -1226,6 +1230,7 @@
       "confirmAdd": "Add",
       "available": {
         "title": "Available sync folders",
+        "devicesTitle": "Available mobile devices",
         "add": "Add"
       },
       "emptyMessage": "No folders synchronised yet.",

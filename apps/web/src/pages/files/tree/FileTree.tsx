@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ChevronRight, Folder, Loader2 } from 'lucide-react'
+import { ChevronRight, Loader2 } from 'lucide-react'
 import { cn } from '@privasync/ui'
 import { useTranslation } from '@privasync/i18n'
 import type { SyncRoot, FileEntry, SharedMount } from '@privasync/api-client'
@@ -7,6 +7,7 @@ import { apiClient } from '../../../store/auth'
 import { directSubdirs } from './dirNodes'
 import type { FilesDnd } from '../filesViewTypes'
 import { entryRowContextProps } from '../list/entryRowContext'
+import { FolderIcon } from '../list/FolderIcon'
 
 // Right-click / Shift+F10 target. rootID is an own sync-root id or a mount id.
 export type TreeContextTarget = { rootID: string; path: string; name: string }
@@ -162,13 +163,16 @@ export function FileTree({ roots, mounts = [], activeRootID, activePath, onNavig
     })
   }, [ensureLoaded])
 
+  const folders = roots.filter((r) => r.kind !== 'device')
+  const devices = roots.filter((r) => r.kind === 'device')
   // Headers only appear when there is more than one section to separate —
-  // i.e. when shared mounts exist. A plain root-only tree stays flat.
-  const showSections = dirMounts.length > 0
+  // i.e. when devices or shared mounts exist. A plain folder-only tree stays flat.
+  const showSections = devices.length > 0 || dirMounts.length > 0
 
-  const node = (rootID: string, rootName: string) => (
+  const node = (rootID: string, rootName: string, device = false) => (
     <TreeNode
       key={rootID}
+      device={device}
       rootID={rootID}
       rootName={rootName}
       label={rootName}
@@ -189,15 +193,17 @@ export function FileTree({ roots, mounts = [], activeRootID, activePath, onNavig
 
   return (
     <ul role="tree" className="text-sm py-1">
-      {showSections && <SectionHeader label={t('files.sectionOwn')} />}
-      {roots.map((root) => node(root.id, root.name))}
-      {showSections && <SectionHeader label={t('files.sectionShared')} />}
+      {showSections && (folders.length > 0 || devices.length === 0) && <SectionHeader label={t('files.sectionOwn')} />}
+      {folders.map((root) => node(root.id, root.name))}
+      {devices.length > 0 && <SectionHeader label={t('files.sectionDevices')} />}
+      {devices.map((root) => node(root.id, root.name, true))}
+      {dirMounts.length > 0 && <SectionHeader label={t('files.sectionShared')} />}
       {dirMounts.map((m) => node(m.id, m.name))}
     </ul>
   )
 }
 
-// Non-interactive section divider between own roots and shared mounts.
+// Non-interactive section divider between folders, devices and shared mounts.
 // role="presentation" keeps it out of the tree's treeitem semantics.
 function SectionHeader({ label }: { label: string }) {
   return (
@@ -211,6 +217,8 @@ interface TreeNodeProps {
   rootID: string
   rootName: string
   label: string
+  // Root node of a mobile device: shown with a phone instead of a folder.
+  device?: boolean
   path: string
   depth: number
   expanded: Set<string>
@@ -227,7 +235,7 @@ interface TreeNodeProps {
 
 function TreeNode(props: TreeNodeProps) {
   const {
-    rootID, label, path, depth,
+    rootID, label, device, path, depth,
     expanded, files, loading,
     activeRootID, activePath,
     onToggle, onNavigate, expandLabel, dnd, onContextMenu,
@@ -276,7 +284,7 @@ function TreeNode(props: TreeNodeProps) {
           onClick={() => onNavigate(rootID, path)}
           className="flex items-center gap-1.5 min-w-0 flex-1 text-left"
         >
-          <Folder className="h-3.5 w-3.5 text-blue-500 shrink-0" />
+          <FolderIcon device={device} className="h-3.5 w-3.5 text-blue-500 shrink-0" />
           <span className="truncate" title={label}>{label}</span>
         </button>
       </div>
@@ -289,6 +297,7 @@ function TreeNode(props: TreeNodeProps) {
                 {...props}
                 key={childPath}
                 label={name}
+                device={false}
                 path={childPath}
                 depth={depth + 1}
                 expandLabel={t('files.treeExpand', { name })}
