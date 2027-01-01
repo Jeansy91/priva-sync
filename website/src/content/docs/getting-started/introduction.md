@@ -5,7 +5,7 @@ sidebar:
   order: 1
 ---
 
-PrivaSync mirrors your files between several devices and one central server that you run yourself. It consists of a **Go server** (REST API, WebDAV and the sync engine), a **web UI** that the server delivers itself, and **desktop clients** for Windows, macOS and Linux.
+PrivaSync mirrors your files between several devices and one central server that you run yourself. It consists of a **Go server** (REST API, WebDAV and the sync engine), a **web UI** that the server delivers itself, and **desktop clients** for Windows, macOS and Linux. There is also an [Android app](../../guide/android-app/) in an early stage of development.
 
 Its priorities are, in this order: correctness, then speed. **No data loss, not even on conflicts.**
 

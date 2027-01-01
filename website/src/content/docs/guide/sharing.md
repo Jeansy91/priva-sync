@@ -2,7 +2,7 @@
 title: Sharing files and folders
 description: Share with other PrivaSync users or create a public link with an optional password and expiry date.
 sidebar:
-  order: 3
+  order: 4
 ---
 
 You can share any file or folder in two ways, and you can combine them.

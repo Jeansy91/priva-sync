@@ -2,7 +2,7 @@
 title: Resolving conflicts
 description: What a sync conflict is, why PrivaSync never loses a version, and how to resolve conflicts in the web interface or the desktop client.
 sidebar:
-  order: 4
+  order: 5
 ---
 
 A **conflict** happens when the same file is changed in two places before the changes have met, for example when you edit a document on your laptop while you are offline and a colleague edits it on the server.

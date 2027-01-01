@@ -2,7 +2,7 @@
 title: Office-Dokumente
 description: Öffne und bearbeite Word-, Excel-, PowerPoint- und OpenDocument-Dateien im Browser, wenn dein Administrator einen Dokumentserver angebunden hat.
 sidebar:
-  order: 8
+  order: 9
 ---
 
 PrivaSync kann Office-Dokumente direkt im Browser anzeigen und bearbeiten, ohne dass du sie herunterladen musst. Das funktioniert, wenn dein Administrator einen **Office-Dokumentserver** (einen OnlyOffice-kompatiblen Server) an PrivaSync angebunden hat. Ist er nicht eingerichtet, lassen sich Office-Dateien weiterhin wie gewohnt speichern, synchronisieren und herunterladen, aber beim Öffnen erscheint **Für dieses Format ist keine Vorschau verfügbar.** Frag deinen Administrator oder lies das [Administrationshandbuch](/priva-sync/de/admin/installation/).
@@ -18,6 +18,8 @@ PrivaSync erkennt viele Formate, darunter:
 - **Präsentationen**: PPTX, PPT, ODP und ähnliche
 
 PDF-Dateien, reiner Text, CSV, Markdown und E-Books werden mit den eigenen Viewern von PrivaSync angezeigt, nicht mit dem Dokumentserver.
+
+Auch die [Android-App](/priva-sync/de/guide/android-app/) öffnet Office-Dokumente. Dafür muss das Handy den Dokumentserver erreichen können.
 
 ## Ein Dokument bearbeiten
 

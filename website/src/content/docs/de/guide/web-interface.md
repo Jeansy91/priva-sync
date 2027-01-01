@@ -47,7 +47,7 @@ Wenn du noch keinen hast, steht in der Dateiansicht **Noch kein Sync-Ordner**. W
 Die Dateiansicht teilt das, was du siehst, in Bereiche:
 
 - **Eigene** sind deine Sync-Ordner.
-- **Mobile Geräte** sind Sync-Ordner, die zu einem Smartphone oder Tablet gehören, etwa das Kamera-Backup der Android-App. Sie tragen ein Telefon-Symbol und verhalten sich sonst wie jeder andere Sync-Ordner. Der Bereich erscheint erst, wenn es ein solches Gerät gibt.
+- **Mobile Geräte** sind Sync-Ordner, die zu einem Smartphone oder Tablet gehören, etwa das Kamera-Backup der [Android-App](/priva-sync/de/guide/android-app/). Sie tragen ein Telefon-Symbol und verhalten sich sonst wie jeder andere Sync-Ordner. Der Bereich erscheint erst, wenn es ein solches Gerät gibt.
 - **Mit mir geteilt** sind Ordner, die andere Personen mit dir geteilt haben. Siehe [Teilen](/priva-sync/de/guide/sharing/).
 
 ## Dateien durchsuchen

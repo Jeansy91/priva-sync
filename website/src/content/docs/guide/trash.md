@@ -2,7 +2,7 @@
 title: Trash and storage
 description: How the PrivaSync trash works, how to restore deleted files and why deleted files still count towards your quota.
 sidebar:
-  order: 5
+  order: 6
 ---
 
 When you delete a file or folder in PrivaSync, it does not disappear. It moves to the **Trash**, where you can restore it. The same happens when a deletion on your computer is synced to the server.

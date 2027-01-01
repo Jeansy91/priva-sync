@@ -5,7 +5,7 @@ sidebar:
   order: 1
 ---
 
-PrivaSync gleicht deine Dateien zwischen mehreren Geräten und einem zentralen Server ab, den du selbst betreibst. Es besteht aus einem **Go-Server** (REST-API, WebDAV und Sync-Engine), einer **Web-Oberfläche**, die der Server selbst ausliefert, und **Desktop-Clients** für Windows, macOS und Linux.
+PrivaSync gleicht deine Dateien zwischen mehreren Geräten und einem zentralen Server ab, den du selbst betreibst. Es besteht aus einem **Go-Server** (REST-API, WebDAV und Sync-Engine), einer **Web-Oberfläche**, die der Server selbst ausliefert, und **Desktop-Clients** für Windows, macOS und Linux. Außerdem gibt es eine [Android-App](../../guide/android-app/) in einem frühen Entwicklungsstand.
 
 Die Prioritäten sind in dieser Reihenfolge: erst Korrektheit, dann Geschwindigkeit. **Kein Datenverlust, auch nicht bei Konflikten.**
 

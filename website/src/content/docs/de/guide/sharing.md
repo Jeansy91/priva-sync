@@ -2,7 +2,7 @@
 title: Dateien und Ordner teilen
 description: Teile mit anderen PrivaSync-Nutzern oder erstelle einen öffentlichen Link mit optionalem Passwort und Ablaufdatum.
 sidebar:
-  order: 3
+  order: 4
 ---
 
 Du kannst jede Datei und jeden Ordner auf zwei Arten teilen, und du kannst beide kombinieren.
