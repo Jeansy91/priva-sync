@@ -9,6 +9,7 @@ use anyhow::{anyhow, Context, Result};
 use tracing::{info, warn};
 use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Storage::Provider::StorageProviderSyncRootManager;
+use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
@@ -29,7 +30,7 @@ use crate::cloud_files::normalize_path;
 
 const NAMESPACE_CLSID: &str = "{A95133A0-8C8E-4BB3-9D25-37DC3B8F56B4}";
 const SHELL_FOLDER_INSTANCE_CLSID: &str = "{0E5AAE11-A475-4c5b-AB00-C66DE400274E}";
-const SYNC_ROOT_MANAGER_KEY: &str =
+pub(super) const SYNC_ROOT_MANAGER_KEY: &str =
     "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager";
 const PROVIDER_ID_PREFIX: &str = "PrivaSync!";
 
@@ -116,11 +117,19 @@ pub fn sync(roots: &[(String, String)]) -> Result<()> {
 fn prune_stale_sync_roots(roots: &[(String, String)]) -> Result<()> {
     let active_paths: HashSet<String> =
         roots.iter().map(|(_, path)| normalize_path(path)).collect();
+    // Also guard by id: an entry without a readable path must not unregister an active root.
+    let active_ids = roots
+        .iter()
+        .map(|(_, path)| super::registration::sync_root_id(Path::new(path)))
+        .collect::<Result<HashSet<String>>>()?;
     let current = registered_priva_sync_roots()?;
     let mut stale = Vec::new();
 
     for (id, path, clsid) in current {
-        if !active_paths.contains(&normalize_path(&path)) && !Path::new(&path).exists() {
+        if !active_ids.contains(&id)
+            && !active_paths.contains(&normalize_path(&path))
+            && !Path::new(&path).exists()
+        {
             stale.push((id, path, clsid));
         }
     }
@@ -614,15 +623,10 @@ fn shell_extension_dll() -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// Lists the roots from the registry because `GetCurrentSyncRoots` does not
+/// include those below AppData.
 fn set_sync_root_visibility(grouped: bool) -> Result<()> {
-    let current = StorageProviderSyncRootManager::GetCurrentSyncRoots()
-        .context("StorageProviderSyncRootManager::GetCurrentSyncRoots")?;
-    for index in 0..current.Size()? {
-        let root = current.GetAt(index)?;
-        let id = root.Id()?.to_string();
-        if !id.starts_with(PROVIDER_ID_PREFIX) {
-            continue;
-        }
+    for (id, _, _) in registered_priva_sync_roots()? {
         if let Err(error) = set_registered_root_pinned(&id, !grouped) {
             warn!("could not update Explorer visibility for sync root '{id}': {error:#}");
         }
@@ -645,7 +649,7 @@ fn set_registered_root_pinned(id: &str, pinned: bool) -> Result<()> {
     )
 }
 
-fn get_registry_string(hive: HKEY, subkey: &str, name: &str) -> Result<Option<String>> {
+pub(super) fn get_registry_string(hive: HKEY, subkey: &str, name: &str) -> Result<Option<String>> {
     let key_name: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
     let value_name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     let mut key = HKEY::default();
@@ -658,7 +662,7 @@ fn get_registry_string(hive: HKEY, subkey: &str, name: &str) -> Result<Option<St
     let result = (|| {
         let mut value_type = REG_SZ;
         let mut byte_count = 0u32;
-        unsafe {
+        let queried = unsafe {
             RegQueryValueExW(
                 key,
                 PCWSTR(value_name.as_ptr()),
@@ -667,9 +671,11 @@ fn get_registry_string(hive: HKEY, subkey: &str, name: &str) -> Result<Option<St
                 None,
                 Some(&mut byte_count),
             )
-            .ok()
-            .context("query registry string size")?;
+        };
+        if queried == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
         }
+        queried.ok().context("query registry string size")?;
         if byte_count == 0 {
             return Ok(None);
         }
