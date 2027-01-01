@@ -142,7 +142,34 @@ pub(super) fn rename_rows(
     Ok(())
 }
 
+/// The folder rows in `status` that are not below another one of them.
+pub(super) fn outermost_dirs(conn: &Connection, sync_root_id: &str, status: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT path FROM local_files
+          WHERE sync_root_id = ?1 AND sync_status = ?2 AND is_dir = 1"
+    )?;
+    let dirs = stmt
+        .query_map(params![sync_root_id, status], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    let covered = |dir: &str| dir.match_indices('/').any(|(i, _)| dirs.contains(&dir[..i]));
+    Ok(dirs.iter().filter(|d| !covered(d)).cloned().collect())
+}
+
 impl LocalDb {
+    /// Drop several rows in one transaction.
+    pub fn delete_file_records(&self, sync_root_id: &str, paths: &[String]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM local_files WHERE sync_root_id = ?1 AND path = ?2")?;
+            for path in paths {
+                stmt.execute(params![sync_root_id, path])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     #[expect(clippy::too_many_arguments, reason = "one parameter per local_files column it writes")]
     pub fn upsert_file(
         &self,
@@ -404,40 +431,37 @@ impl LocalDb {
     /// deletion hide an arbitrarily large subtree from the guard, so a
     /// `pending_delete` directory row additionally counts every descendant
     /// still known in the index — a `LIKE`-prefix scan, not a filesystem walk.
+    #[cfg(test)]
     pub fn count_pending_deletes(&self, sync_root_id: &str) -> Result<usize> {
         self.count_with_descendants(sync_root_id, "pending_delete")
     }
 
     /// The rows in `status` plus everything below a directory among them, each
     /// counted once.
-    fn count_with_descendants(&self, sync_root_id: &str, status: &str) -> Result<usize> {
+    pub(super) fn count_with_descendants(&self, sync_root_id: &str, status: &str) -> Result<usize> {
+        self.count_without_mark(sync_root_id, status, 0)
+    }
+
+    /// [`Self::count_with_descendants`], leaving out the rows that carry a bit
+    /// of `mark` in `delete_scope`.
+    pub(super) fn count_without_mark(&self, sync_root_id: &str, status: &str, mark: i64) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
         let mut total: i64 = conn.query_row(
             "SELECT COUNT(*) FROM local_files
-              WHERE sync_root_id = ?1 AND sync_status = ?2",
-            params![sync_root_id, status],
+              WHERE sync_root_id = ?1 AND sync_status = ?2 AND delete_scope & ?3 = 0",
+            params![sync_root_id, status, mark],
             |r| r.get(0),
         )?;
-
-        let mut stmt = conn.prepare(
-            "SELECT path FROM local_files
-              WHERE sync_root_id = ?1 AND sync_status = ?2 AND is_dir = 1"
-        )?;
-        let dirs = stmt
-            .query_map(params![sync_root_id, status], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
-        // A directory below another one is covered by it.
-        let covered = |dir: &str| dir.match_indices('/').any(|(i, _)| dirs.contains(&dir[..i]));
 
         // The rows in `status` are in the total already. The range is exact,
         // unlike a case-folding LIKE, and rides the primary key.
         let mut below = conn.prepare(
             "SELECT COUNT(*) FROM local_files
               WHERE sync_root_id = ?1 AND path > ?2 || '/' AND path < ?2 || '0'
-                AND sync_status != ?3",
+                AND sync_status != ?3 AND delete_scope & ?4 = 0",
         )?;
-        for dir in dirs.iter().filter(|d| !covered(d)) {
-            total += below.query_row(params![sync_root_id, dir, status], |r| r.get::<_, i64>(0))?;
+        for dir in outermost_dirs(&conn, sync_root_id, status)? {
+            total += below.query_row(params![sync_root_id, dir, status, mark], |r| r.get::<_, i64>(0))?;
         }
 
         Ok(total as usize)
@@ -448,6 +472,7 @@ impl LocalDb {
     /// remove — the guard's numerator before it applies a wave of
     /// server-initiated deletions. A directory row counts its descendants too:
     /// the guard must not rely on the server naming each of them.
+    #[cfg(test)]
     pub fn count_pending_incoming_deletes(&self, sync_root_id: &str) -> Result<usize> {
         self.count_with_descendants(sync_root_id, "pending_incoming_delete")
     }

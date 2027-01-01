@@ -11,7 +11,7 @@ use tracing::{info, warn};
 
 use crate::cloud_files;
 use crate::command_error::{codes, CommandError};
-use crate::db::LocalDb;
+use crate::db::{DeleteDirection, LocalDb};
 
 // ─── Add / list / set-mode ───────────────────────────────────────────────────
 
@@ -315,12 +315,11 @@ pub async fn force_sync(
 }
 
 /// User confirmed that the pending bulk-delete for this root should proceed.
-/// Sets a one-shot flag in the DB so the next sync cycle skips the guard,
-/// resumes the root (which the guard auto-paused), and triggers an immediate
+/// Confirms exactly the entries the dialog counted (ADR-0109), resumes the root (which the guard auto-paused), and triggers an immediate
 /// sync. `direction` selects which of the two independent guards
 /// this confirms — "incoming" (server-initiated deletions the client is
 /// about to apply) or anything else, treated as the original outbound guard
-/// (client-initiated deletions about to be pushed). Two separate flags on
+/// (client-initiated deletions about to be pushed). Two separate marks on
 /// purpose: both can legitimately be paused on the same root at once, and
 /// confirming one must never also wave the other's unrelated wave through.
 #[tauri::command]
@@ -330,11 +329,13 @@ pub async fn confirm_bulk_delete(
     root_id: String,
     direction: String,
 ) -> Result<(), String> {
-    if direction == "incoming" {
-        db.set_bulk_delete_confirmed_incoming(&root_id)
+    let direction = if direction == "incoming" {
+        DeleteDirection::Incoming
     } else {
-        db.set_bulk_delete_confirmed(&root_id)
-    }.map_err(|e| e.to_string())?;
+        DeleteDirection::Outgoing
+    };
+    db.confirm_shown_bulk_delete(&root_id, direction)
+        .map_err(|e| e.to_string())?;
     db.set_sync_root_paused(&root_id, false)
         .map_err(|e| e.to_string())?;
     sync_now.notify_one();
@@ -342,14 +343,15 @@ pub async fn confirm_bulk_delete(
 }
 
 /// Manually pause this sync root. The cycle will skip it until the user
-/// resumes it. Does not touch any pending state — uploads/deletes will
-/// resume from where they were.
+/// resumes it. Uploads/deletes resume from where they were; a bulk-delete
+/// confirmation is dropped (ADR-0109). Also behind "keep paused" in the
+/// bulk-delete dialog.
 #[tauri::command]
 pub async fn pause_sync_root(
     db: tauri::State<'_, Arc<LocalDb>>,
     root_id: String,
 ) -> Result<(), String> {
-    db.set_sync_root_paused(&root_id, true)
+    db.pause_sync_root_by_user(&root_id)
         .map_err(|e| e.to_string())
 }
 

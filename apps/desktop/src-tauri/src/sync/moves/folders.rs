@@ -186,12 +186,17 @@ pub(in crate::sync) async fn delete_folder(
             .await?;
         if matches!(answer, crate::api::DeleteOutcome::Deleted) {
             let _gate = db.gate();
-            // The rows of the folders below are answered with it.
+            // Everything below that is gone here is answered with it, files
+            // included: a row left over would take the feed's echo of this
+            // delete for someone else's (ADR-0109). What the watcher has just
+            // seen leaving is judged like any other disappearance.
+            let mut answered = Vec::new();
             for below in db.list_rows_under(&root.id, dir)? {
-                if below.is_dir && !row_exists(db, root, &below.path)? {
-                    db.delete_file_record(&root.id, &below.path)?;
+                if below.sync_status != SyncStatus::Disappeared && !row_exists(db, root, &below.path)? {
+                    answered.push(below.path);
                 }
             }
+            db.delete_file_records(&root.id, &answered)?;
             forget_deleted(db, root, dir, &sent)?;
             return Ok(FolderDelete::Deleted);
         }

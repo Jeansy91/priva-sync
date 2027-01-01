@@ -4,7 +4,7 @@
 //! Anything that turns server-side state into local-disk state lives here:
 //! downloads, deletions, conflict copies, and the failure-retry sweep.
 
-use crate::db::SyncStatus;
+use crate::db::{DeleteDirection, SyncStatus};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 use anyhow::Result;
@@ -28,9 +28,8 @@ use super::failure::{record_failure, materialise_conflict};
 use super::download::{stage_download, ExpectedContent};
 use super::reconcile_decide::{decide_server_change, is_own_echo, LocalState, ServerChangeAction};
 use super::transfer_decide::{probe_local, LocalPresence};
-use super::reconcile_incoming_delete::{
-    decide_incoming_bulk_delete, settle_incoming_deletes, incoming_wave_looks_suspicious, IncomingBulkDeleteDecision, Taken,
-};
+use super::reconcile_incoming_delete::{settle_incoming_deletes, Taken};
+use super::transfer::hold_bulk_delete;
 use super::retry_decide::{decide_retry_outcome, RetryOutcome};
 
 impl SyncEngine {
@@ -194,47 +193,35 @@ impl SyncEngine {
             // `mark_pending_incoming_delete` instead of applying immediately
             // — see that action's arm below), so a wave spanning more pages
             // than `BULK_DELETE_ABSOLUTE_THRESHOLD` can never sneak through
-            // in per-page instalments the way the outbound guard does for uploads. The
-            // confirm flag is read (and consumed) only when a pause is
-            // actually on the table — reading it eagerly on every harmless
-            // page would burn a real confirmation before the page that
-            // needed it ever arrives.
-            let pending = self.db.count_pending_incoming_deletes(&root.id).unwrap_or(0);
-            let confirmed = if incoming_wave_looks_suspicious(pending, total_tracked) {
-                self.db.take_bulk_delete_confirmed_incoming(&root.id).unwrap_or(false)
-            } else {
-                false
-            };
-            match decide_incoming_bulk_delete(pending, total_tracked, confirmed) {
-                IncomingBulkDeleteDecision::Pause => {
-                    warn!(
-                        "inbound bulk-delete guard triggered for '{}': {pending} of {total_tracked} files \
-                         staged for deletion — auto-pausing root, awaiting user decision",
+            // in per-page instalments the way the outbound guard does for uploads.
+            // A confirmation covers the entries its dialog counted, not what a
+            // later page adds (ADR-0109).
+            if let Some(pending) =
+                hold_bulk_delete(&self.db, &root.id, DeleteDirection::Incoming, total_tracked)?
+            {
+                warn!(
+                    "inbound bulk-delete guard triggered for '{}': {pending} of {total_tracked} files \
+                     staged for deletion — auto-pausing root, awaiting user decision",
+                    root.name,
+                );
+                self.app.emit("sync:bulk_delete_warning", serde_json::json!({
+                    "root_id":      root.id,
+                    "root_name":    root.name,
+                    "delete_count": pending,
+                    "total_count":  total_tracked,
+                    "direction":    "incoming",
+                })).ok();
+                self.os_notify(
+                    "PrivaSync — Massenlöschung erkannt",
+                    &format!(
+                        "{}: {pending} von {total_tracked} Dateien zur Löschung markiert. Sync pausiert — bitte bestätigen.",
                         root.name,
-                    );
-                    if let Err(e) = self.db.set_sync_root_paused(&root.id, true) {
-                        warn!("failed to auto-pause '{}': {e:#}", root.name);
-                    }
-                    self.app.emit("sync:bulk_delete_warning", serde_json::json!({
-                        "root_id":      root.id,
-                        "root_name":    root.name,
-                        "delete_count": pending,
-                        "total_count":  total_tracked,
-                        "direction":    "incoming",
-                    })).ok();
-                    self.os_notify(
-                        "PrivaSync — Massenlöschung erkannt",
-                        &format!(
-                            "{}: {pending} von {total_tracked} Dateien zur Löschung markiert. Sync pausiert — bitte bestätigen.",
-                            root.name,
-                        ),
-                    );
-                    // Nothing staged this cycle is applied — the rows stay
-                    // `pending_incoming_delete`, untouched on disk, exactly
-                    // like the outbound guard leaves its own batch unsent.
-                    return Ok(());
-                }
-                IncomingBulkDeleteDecision::Proceed => {}
+                    ),
+                );
+                // Nothing staged this cycle is applied — the rows stay
+                // `pending_incoming_delete`, untouched on disk, exactly
+                // like the outbound guard leaves its own batch unsent.
+                return Ok(());
             }
 
             if !should_continue {
@@ -1187,8 +1174,32 @@ pub(super) fn apply_tombstone(
         db.delete_file_record(root_id, &entry.path)?;
         return Ok(());
     }
+    // Likewise inside a folder whose deletion is ours and not yet answered:
+    // the echo of a request whose answer got lost (ADR-0109).
+    if gone_with_own_folder(db, root_id, &entry.path)? {
+        db.delete_file_record(root_id, &entry.path)?;
+        return Ok(());
+    }
     stage_tombstone(db, root_id, &entry.path)?;
     Ok(())
+}
+
+/// Whether nothing stands at `path` here and a folder above it is queued for
+/// deletion on the server, or failed at it.
+fn gone_with_own_folder(db: &crate::db::LocalDb, root_id: &str, path: &str) -> Result<bool> {
+    let Some(root) = db.get_sync_root(root_id)? else { return Ok(false) };
+    let mut above = path;
+    while let Some((parent, _)) = above.rsplit_once('/').filter(|(p, _)| !p.is_empty()) {
+        above = parent;
+        let queued = db.get_file(root_id, parent)?.is_some_and(|r| {
+            r.is_dir && matches!(r.sync_status, SyncStatus::PendingDelete | SyncStatus::PendingFailed)
+        });
+        if queued {
+            let at = resolve_row_path(db, root_id, Path::new(&root.local_path), path)?;
+            return Ok(matches!(at.try_exists(), Ok(false)));
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the rename pass already dealt with a feed entry: the tombstone at a
