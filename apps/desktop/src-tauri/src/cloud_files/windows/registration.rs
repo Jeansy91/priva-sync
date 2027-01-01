@@ -13,6 +13,7 @@ use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEDIR, SHCNF_PATHW};
 
@@ -25,6 +26,7 @@ use windows::Storage::Provider::{
 };
 use windows::Storage::StorageFolder;
 
+use super::namespace::{get_registry_string, SYNC_ROOT_MANAGER_KEY};
 use super::to_hstring;
 
 /// Identifier used as the first segment of the
@@ -218,13 +220,11 @@ pub fn register(local_path: &Path, display_name: &str) -> Result<()> {
 
 pub(super) fn unregister_namespace_root(path: &Path) -> Result<String> {
     let id = sync_root_id(path)?;
-    let current = StorageProviderSyncRootManager::GetCurrentSyncRoots()
-        .context("StorageProviderSyncRootManager::GetCurrentSyncRoots")?;
-    for index in 0..current.Size()? {
-        if current.GetAt(index)?.Id()? == id {
-            StorageProviderSyncRootManager::Unregister(&HSTRING::from(id.as_str()))
-                .context("unregister PrivaSync Explorer group root")?;
-            break;
+    // A failure must not abort the Explorer namespace sync: the caller goes
+    // on to remove the registry keys itself.
+    if is_registered(&id)? {
+        if let Err(error) = StorageProviderSyncRootManager::Unregister(&HSTRING::from(id.as_str())) {
+            warn!("could not unregister PrivaSync Explorer group root '{id}': {error:#}");
         }
     }
     Ok(id)
@@ -304,16 +304,14 @@ fn wait_for_filter(local_path: &Path) -> bool {
 /// Pause before the one retry of an `Unregister` that the filter refused.
 const UNREGISTER_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Whether Windows lists `id` as a registered sync root.
+/// Whether `id` is registered as a sync root for the current user.
+///
+/// Reads the registry because `GetCurrentSyncRoots` does not list roots below
+/// AppData, although Windows registers them.
 pub(super) fn is_registered(id: &str) -> Result<bool> {
-    let current = StorageProviderSyncRootManager::GetCurrentSyncRoots()
-        .context("StorageProviderSyncRootManager::GetCurrentSyncRoots")?;
-    for index in 0..current.Size()? {
-        if current.GetAt(index)?.Id()? == id {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let sid = current_user_sid()?;
+    let user_roots_key = format!("{SYNC_ROOT_MANAGER_KEY}\\{id}\\UserSyncRoots");
+    Ok(get_registry_string(HKEY_LOCAL_MACHINE, &user_roots_key, &sid)?.is_some())
 }
 
 pub fn unregister(local_path: &Path) -> Result<()> {
@@ -321,8 +319,8 @@ pub fn unregister(local_path: &Path) -> Result<()> {
     let id_h = HSTRING::from(id.as_str());
     let mut result = StorageProviderSyncRootManager::Unregister(&id_h);
     // The filter may still be detaching the connection that was just closed.
-    // Only for a root Windows actually lists, so that unregistering one that
-    // never existed costs no delay.
+    // Only for a root that is actually registered, so that unregistering one
+    // that never existed costs no delay.
     if result.as_ref().is_err_and(|e| super::is_filter_not_ready(e.code()))
         && is_registered(&id).unwrap_or(false)
     {
