@@ -17,6 +17,13 @@ pub enum DeleteDirection {
     Incoming,
 }
 
+/// `delete_scope` bit of an outgoing deletion that waited for its wave to end
+/// and passed the guard (ADR-0110): it goes out without waiting again.
+const RELEASED: i64 = 16;
+/// The outgoing bits that let a `pending_delete` row be sent: confirmed by the
+/// user, or released by the guard.
+pub(super) const SENDABLE: i64 = 2 | RELEASED;
+
 impl DeleteDirection {
     fn status(self) -> &'static str {
         match self {
@@ -49,12 +56,17 @@ impl LocalDb {
     /// confirmed in this direction before is void.
     pub fn mark_bulk_delete_shown(&self, root_id: &str, direction: DeleteDirection) -> Result<()> {
         let (shown, confirmed) = direction.bits();
+        // Asked about again, so not released any longer.
+        let released = match direction {
+            DeleteDirection::Outgoing => RELEASED,
+            DeleteDirection::Incoming => 0,
+        };
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         tx.execute(
             "UPDATE local_files SET delete_scope = delete_scope & ~?2
               WHERE sync_root_id = ?1 AND delete_scope & ?2 != 0",
-            params![root_id, shown | confirmed],
+            params![root_id, shown | confirmed | released],
         )?;
         tx.execute(
             "UPDATE local_files SET delete_scope = delete_scope | ?3
@@ -70,6 +82,57 @@ impl LocalDb {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// `(deletions waiting for their wave to end, rows gone from their path
+    /// and not judged yet)`.
+    pub fn count_waiting_deletes(&self, root_id: &str) -> Result<(usize, usize)> {
+        let (pending, disappeared): (i64, i64) = self.conn.lock().unwrap().query_row(
+            "SELECT COALESCE(SUM(sync_status = 'pending_delete' AND delete_scope & ?2 = 0), 0),
+                    COALESCE(SUM(sync_status = 'disappeared'), 0)
+               FROM local_files
+              WHERE sync_root_id = ?1 AND sync_status IN ('pending_delete', 'disappeared')",
+            params![root_id, SENDABLE],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((pending as usize, disappeared as usize))
+    }
+
+    /// The guard has judged every deletion recorded so far: they may go.
+    pub fn release_deletes(&self, root_id: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE local_files SET delete_scope = delete_scope | ?2
+              WHERE sync_root_id = ?1 AND sync_status = 'pending_delete'",
+            params![root_id, RELEASED],
+        )?;
+        Ok(())
+    }
+
+    /// Whether an upload to `path` has to wait for a deletion that is still
+    /// held back: of a file where the upload needs a folder, or of entries
+    /// below the path the upload puts a file at (order per path, ADR-0102).
+    pub fn upload_waits_for_delete(&self, root_id: &str, path: &str, is_dir: bool) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let mut file_above = conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM local_files
+              WHERE sync_root_id = ?1 AND path = ?2 AND is_dir = 0
+                AND sync_status = 'pending_delete' AND delete_scope & ?3 = 0)",
+        )?;
+        for (end, _) in path.match_indices('/').filter(|(i, _)| *i > 0) {
+            if file_above.query_row(params![root_id, &path[..end], SENDABLE], |r| r.get(0))? {
+                return Ok(true);
+            }
+        }
+        if is_dir {
+            return Ok(false);
+        }
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_files
+              WHERE sync_root_id = ?1 AND path > ?2 || '/' AND path < ?2 || '0'
+                AND sync_status = 'pending_delete' AND delete_scope & ?3 = 0)",
+            params![root_id, path, SENDABLE],
+            |r| r.get(0),
+        )?)
     }
 
     /// The user agreed to what the dialog showed, and to nothing else.

@@ -1,5 +1,6 @@
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
+use super::bulk_delete::SENDABLE;
 use super::{LocalDb, LocalFile, SyncStatus, LOCAL_FILE_COLUMNS, LOCAL_FILE_COLUMNS_LF};
 
 /// Upload-queue lanes, served highest first (ADR-0059): a change the live
@@ -46,8 +47,9 @@ fn pending_lane(
     now:          i64,
     limit:        usize,
     priority:     i64,
+    sendable:     bool,
 ) -> Result<Vec<LocalFile>> {
-    let mut stmt = conn.prepare_cached(&pending_lane_sql(priority))?;
+    let mut stmt = conn.prepare_cached(&pending_lane_sql(priority, sendable))?;
     let rows = stmt.query_map(
         params![sync_root_id, now, limit as i64],
         LocalFile::from_row,
@@ -55,7 +57,13 @@ fn pending_lane(
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
 
-fn pending_lane_sql(priority: i64) -> String {
+fn pending_lane_sql(priority: i64, sendable: bool) -> String {
+    // Deletions still held back must not fill the batch (ADR-0110).
+    let held = if sendable {
+        format!("AND (sync_status != 'pending_delete' OR delete_scope & {SENDABLE} != 0)")
+    } else {
+        String::new()
+    };
     // The live lane has its partial index. For the bulk lane SQLite would pick
     // the primary key and read every row of the root to find the due ones.
     let index = if priority == PRIORITY_BULK { "INDEXED BY idx_local_files_listing" } else { "" };
@@ -65,6 +73,7 @@ fn pending_lane_sql(priority: i64) -> String {
          WHERE sync_root_id = ?1
            AND priority = {priority}
            AND {DUE_PENDING}
+           {held}
          ORDER BY path
          LIMIT ?3"
     )
@@ -283,12 +292,23 @@ impl LocalDb {
     /// DESC, path` (ADR-0059): that would have to sort the whole pending set —
     /// the entire root during a first sync — while a lane query rides its
     /// partial index and the bulk query keeps its sort-free primary-key order.
+    #[cfg(test)]
     pub fn list_pending_batch(&self, sync_root_id: &str, limit: usize) -> Result<Vec<LocalFile>> {
+        self.pending_batch(sync_root_id, limit, false)
+    }
+
+    /// [`Self::list_pending_batch`] without the deletions that may not be sent
+    /// yet: what the upload path works on.
+    pub fn list_sendable_batch(&self, sync_root_id: &str, limit: usize) -> Result<Vec<LocalFile>> {
+        self.pending_batch(sync_root_id, limit, true)
+    }
+
+    fn pending_batch(&self, sync_root_id: &str, limit: usize, sendable: bool) -> Result<Vec<LocalFile>> {
         let conn = self.conn.lock().unwrap();
         let now = chrono::Utc::now().timestamp();
-        let mut out = pending_lane(&conn, sync_root_id, now, limit, PRIORITY_LIVE_CHANGE)?;
+        let mut out = pending_lane(&conn, sync_root_id, now, limit, PRIORITY_LIVE_CHANGE, sendable)?;
         if out.len() < limit {
-            out.extend(pending_lane(&conn, sync_root_id, now, limit - out.len(), PRIORITY_BULK)?);
+            out.extend(pending_lane(&conn, sync_root_id, now, limit - out.len(), PRIORITY_BULK, sendable)?);
         }
         Ok(out)
     }
@@ -1941,7 +1961,7 @@ mod tests {
         };
         let paths = plan(super::LIST_FILE_PATHS_AFTER);
         assert!(paths.contains("COVERING INDEX idx_local_files_listing"), "{paths}");
-        let lane = plan(&super::pending_lane_sql(super::PRIORITY_BULK));
+        let lane = plan(&super::pending_lane_sql(super::PRIORITY_BULK, true));
         assert!(lane.contains("INDEX idx_local_files_listing"), "{lane}");
     }
 

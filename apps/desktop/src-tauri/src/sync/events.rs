@@ -466,6 +466,13 @@ pub(super) fn stage_upload_with(
                     moves::take_identity(db, fs, &root.id, &rel, path, identity)?;
                 }
             }
+            // Back before its deletion was sent. Where files can be located,
+            // the next resolve pass judges that (ADR-0101).
+            if !fs.can_locate()
+                && matches!(known.sync_status, SyncStatus::PendingDelete | SyncStatus::Disappeared)
+            {
+                db.set_status(&root.id, &rel, SyncStatus::Synced)?;
+            }
             return Ok(None);
         }
     }

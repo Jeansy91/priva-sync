@@ -165,6 +165,8 @@ Der Client lebt im Systemtray. Sein Tooltip und die Statuszeile in der App zeige
 
 Verliert ein Sync-Ordner plötzlich einen großen Teil seiner Dateien, zum Beispiel weil ein Laufwerk getrennt wurde, spiegelt PrivaSync das nicht blind auf den Server. Es pausiert den Ordner und zeigt **Massenlöschung erkannt**. Du kannst dann wählen, die Dateien auch auf dem Server endgültig zu löschen, sie lokal wiederherzustellen, die Löschungen lokal zu übernehmen oder den Ordner mit **Pausiert lassen** erst später zu entscheiden.
 
+Damit diese Prüfung alles auf einmal sieht, gehen Löschungen nicht sofort an den Server: Der Client wartet, bis 10 Sekunden lang nichts weiter gelöscht wurde, höchstens aber zwei Minuten. Uploads laufen währenddessen weiter.
+
 ## Dateien von der Synchronisation ausschließen
 
 Manche Dateien sollten nie hochgeladen werden, etwa Systemdateien oder temporäre Dateien. Öffne die **Einstellungen** und such **Vom Sync ausschließen**. Die Liste verwendet die `.gitignore`-Syntax, ein Muster pro Zeile, und gilt für alle deine Sync-Ordner.

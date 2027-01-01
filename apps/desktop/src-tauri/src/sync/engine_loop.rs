@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use anyhow::Result;
@@ -11,6 +12,7 @@ use crate::watcher::{start_watcher, FileEvent};
 
 use super::{SyncEngine, POLL_INTERVAL, DEBOUNCE_MS, SAFETY_NET_INTERVAL};
 use super::commands::drop_dehydrated_placeholders;
+use super::delete_wave;
 
 /// Why a sync cycle is running -- decides whether the (potentially
 /// expensive, millions-of-files) local full walk runs this cycle. Every
@@ -297,6 +299,14 @@ impl SyncEngine {
                         self.emit_status(self.overall_status());
                     }
 
+                    // ── Held deletions are due for another look (ADR-0110) ───
+                    _ = delete_wave::sleep_until(self.next_delete_wake()) => {
+                        delete_wave::take_due(
+                            &mut self.delete_waves.lock().unwrap(), std::time::Instant::now(),
+                        );
+                        self.sync_now.notify_one();
+                    }
+
                     // ── File watcher events ───────────────────────────────────
                     event = event_rx.recv() => {
                         match event {
@@ -477,6 +487,10 @@ impl SyncEngine {
         Ok(pruned)
     }
 
+    fn next_delete_wake(&self) -> Option<std::time::Instant> {
+        delete_wave::next_wake(&self.delete_waves.lock().unwrap())
+    }
+
     /// `sync_all_roots`, with the watcher branch kept alive for the duration
     /// of the cycle (ADR-0059).
     ///
@@ -510,8 +524,9 @@ impl SyncEngine {
         let cycle = self.sync_all_roots(roots, reason);
         tokio::pin!(cycle);
         loop {
+            self.events_buffered.store(!event_rx.is_empty(), Ordering::Relaxed);
             tokio::select! {
-                _ = &mut cycle => return,
+                _ = &mut cycle => break,
                 event = event_rx.recv() => match event {
                     Some(ev) => {
                         self.stage_event(roots, ev);
@@ -524,10 +539,15 @@ impl SyncEngine {
                     // so selecting on it again would spin. The outer loop's
                     // own recv branch owns the restart decision — let this
                     // cycle finish and hand back to it.
-                    None => { cycle.await; return; }
+                    None => {
+                        self.events_buffered.store(false, Ordering::Relaxed);
+                        cycle.await;
+                        break;
+                    }
                 },
             }
         }
+        self.events_buffered.store(false, Ordering::Relaxed);
     }
 
     /// Runs `sync_cycle` for every root concurrently instead of one after

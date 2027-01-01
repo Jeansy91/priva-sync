@@ -165,6 +165,8 @@ The tray menu lets you **Open** the app, **Sync now**, jump to **Settings**, ope
 
 If a sync folder suddenly loses a large share of its files, for example because a drive was disconnected, PrivaSync does not blindly mirror that to the server. It pauses the folder and shows **Bulk deletion detected**. You can then choose to permanently delete the files on the server as well, to restore them locally, to apply the deletions locally, or to **Keep paused** and decide later.
 
+So that this check sees everything at once, deletions are not sent to the server immediately: the client waits until nothing else has been deleted for 10 seconds, but no longer than two minutes. Uploads continue in the meantime.
+
 ## Excluding files from sync
 
 Some files should never be uploaded, such as system files or temporary files. Open **Settings** and find **Exclude from sync**. The list uses `.gitignore` syntax, one pattern per line, and applies to all your sync folders.

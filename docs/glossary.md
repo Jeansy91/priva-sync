@@ -154,7 +154,8 @@ Löschwelle verdächtig groß ist (über 30 % der verfolgten Zeilen oder absolut
 `BULK_DELETE_ABSOLUTE_THRESHOLD`). Ordner zählen über ihre Nachfahren im lokalen Index.
 Eine Bestätigung gilt nur für die im Dialog gezählten Einträge (ADR-0109): über alle Stapel
 und Neustarts, nicht für später erfasste Löschungen. Pausieren und „Lokal wiederherstellen“
-verwerfen sie.
+verwerfen sie. Lokale Löschungen werden erst gesendet, wenn die Welle vorbei ist und der
+Guard sie als Ganzes beurteilt hat (ADR-0110).
 
 ## Web
 
