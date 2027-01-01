@@ -37,6 +37,9 @@ import (
 
 const trashRetention = 30 * 24 * time.Hour
 
+// outboxRetention is how long a done outbox row is kept for troubleshooting.
+const outboxRetention = 7 * 24 * time.Hour
+
 // WebDAV rate limit. Far looser than the login route because a real client
 // (rclone, a mounted drive) issues many requests per second legitimately;
 // tight enough that credential guessing on a port without a second factor
@@ -307,6 +310,10 @@ func run() error {
 		}, "weekly_midnight_utc", 7},
 		{"login_attempts_purge", func(ctx context.Context) (int, error) {
 			return jobs.PurgeLoginAttempts(ctx, users, cfg.Auth.LoginLockoutWindow, cfg.Auth.TwoFALockoutWindow)
+		}, "daily_midnight_utc", 1},
+		// Gentle and slow on purpose: see PurgeDone.
+		{"outbox_purge", func(ctx context.Context) (int, error) {
+			return outboxRepo.PurgeDone(ctx, outboxRetention, outbox.DefaultPurgePace)
 		}, "daily_midnight_utc", 1},
 		{"quota_recount", func(ctx context.Context) (int, error) {
 			return jobs.RecountQuotas(ctx, users, quotaSvcMain)

@@ -5,13 +5,15 @@
 //! these commands. Commands nudge the engine via `sync_now.notify_one()`
 //! whenever a change should take effect before the next 30 s poll tick.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use tracing::{info, warn};
 
 use crate::cloud_files;
 use crate::command_error::{codes, CommandError};
-use crate::db::LocalDb;
+use crate::db::{DeleteDirection, LocalDb, SyncStatus};
+use super::paths::resolve_row_path;
 
 // ─── Add / list / set-mode ───────────────────────────────────────────────────
 
@@ -315,12 +317,11 @@ pub async fn force_sync(
 }
 
 /// User confirmed that the pending bulk-delete for this root should proceed.
-/// Sets a one-shot flag in the DB so the next sync cycle skips the guard,
-/// resumes the root (which the guard auto-paused), and triggers an immediate
+/// Confirms exactly the entries the dialog counted (ADR-0109), resumes the root (which the guard auto-paused), and triggers an immediate
 /// sync. `direction` selects which of the two independent guards
 /// this confirms — "incoming" (server-initiated deletions the client is
 /// about to apply) or anything else, treated as the original outbound guard
-/// (client-initiated deletions about to be pushed). Two separate flags on
+/// (client-initiated deletions about to be pushed). Two separate marks on
 /// purpose: both can legitimately be paused on the same root at once, and
 /// confirming one must never also wave the other's unrelated wave through.
 #[tauri::command]
@@ -330,11 +331,13 @@ pub async fn confirm_bulk_delete(
     root_id: String,
     direction: String,
 ) -> Result<(), String> {
-    if direction == "incoming" {
-        db.set_bulk_delete_confirmed_incoming(&root_id)
+    let direction = if direction == "incoming" {
+        DeleteDirection::Incoming
     } else {
-        db.set_bulk_delete_confirmed(&root_id)
-    }.map_err(|e| e.to_string())?;
+        DeleteDirection::Outgoing
+    };
+    db.confirm_shown_bulk_delete(&root_id, direction)
+        .map_err(|e| e.to_string())?;
     db.set_sync_root_paused(&root_id, false)
         .map_err(|e| e.to_string())?;
     sync_now.notify_one();
@@ -342,14 +345,15 @@ pub async fn confirm_bulk_delete(
 }
 
 /// Manually pause this sync root. The cycle will skip it until the user
-/// resumes it. Does not touch any pending state — uploads/deletes will
-/// resume from where they were.
+/// resumes it. Uploads/deletes resume from where they were; a bulk-delete
+/// confirmation is dropped (ADR-0109). Also behind "keep paused" in the
+/// bulk-delete dialog.
 #[tauri::command]
 pub async fn pause_sync_root(
     db: tauri::State<'_, Arc<LocalDb>>,
     root_id: String,
 ) -> Result<(), String> {
-    db.set_sync_root_paused(&root_id, true)
+    db.pause_sync_root_by_user(&root_id)
         .map_err(|e| e.to_string())
 }
 
@@ -366,9 +370,8 @@ pub async fn resume_sync_root(
     Ok(())
 }
 
-/// Bulk-delete "restore locally" path: drop the staged pending_delete rows,
-/// reset the server change cursor so the next download cycle re-fetches the
-/// full history, then resume the root and trigger a sync. Used when the user
+/// Bulk-delete "restore locally" path: drop the staged deletions, queue what
+/// they covered to be fetched again, then resume the root and trigger a sync. Used when the user
 /// wants to undo a local mass deletion by pulling the server copies back down.
 #[tauri::command]
 pub async fn restore_local_files(
@@ -376,19 +379,86 @@ pub async fn restore_local_files(
     sync_now: tauri::State<'_, Arc<tokio::sync::Notify>>,
     root_id: String,
 ) -> Result<(), String> {
-    let cleared = db.clear_pending_deletes(&root_id)
-        .map_err(|e| e.to_string())?;
-    db.clear_last_sync(&root_id).map_err(|e| e.to_string())?;
+    let cleared = restore_deleted(&db, &root_id).map_err(|e| e.to_string())?;
     db.set_sync_root_paused(&root_id, false)
         .map_err(|e| e.to_string())?;
-    info!("restore_local_files: cleared {cleared} pending_delete rows for {root_id}");
+    info!("restore_local_files: {cleared} deleted path(s) to be fetched again for {root_id}");
     sync_now.notify_one();
     Ok(())
+}
+
+/// Forget the deletions staged for `root_id` and queue the server's copies to
+/// be fetched again: every queued row and, since a deleted folder is queued as
+/// its one row, whatever below it has no file any more. The changes cursor
+/// stays; the retry sweep asks for the current state of each path.
+pub(super) fn restore_deleted(db: &LocalDb, root_id: &str) -> anyhow::Result<usize> {
+    let Some(root) = db.get_sync_root(root_id)? else { return Ok(0) };
+    let base = Path::new(&root.local_path);
+    let _gate = db.gate();
+    // Sorted: folders are asked for before what is in them.
+    let mut paths = BTreeSet::new();
+    for row in db.list_rows_under(root_id, "")? {
+        if row.sync_status != SyncStatus::PendingDelete {
+            continue;
+        }
+        if row.is_dir {
+            for below in db.list_rows_under(root_id, &row.path)? {
+                // A file standing there may hold a local change: its row stays.
+                let at = resolve_row_path(db, root_id, base, &below.path)?;
+                if !at.try_exists()? {
+                    paths.insert(below.path);
+                }
+            }
+        }
+        paths.insert(row.path);
+    }
+    let paths: Vec<String> = paths.into_iter().collect();
+    db.requeue_deleted(root_id, &paths)?;
+    // Restoring answers the dialog: nothing stays shown or confirmed.
+    db.discard_bulk_delete_confirmations(root_id)?;
+    Ok(paths.len())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The feed's cursor is past what was deleted here, so a pull only brings
+    /// it back when it is asked for by path.
+    #[test]
+    fn restoring_asks_the_server_again_for_everything_that_was_deleted() {
+        let tmp = crate::test_support::temp_dir();
+        let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        db.upsert_sync_root("r1", "R", &root.to_string_lossy(), "srv", "eager", false, "owned").unwrap();
+        db.config_set("changes_cursor_r1", "4711").unwrap();
+        // A deleted folder: only its row is queued, those below stay `synced`.
+        db.upsert_dir("r1", "/d", SyncStatus::PendingDelete).unwrap();
+        db.upsert_dir("r1", "/d/sub", SyncStatus::Synced).unwrap();
+        for path in ["/d/a", "/d/sub/b", "/single", "/kept"] {
+            db.upsert_file("r1", path, 1, 1, b"h", SyncStatus::Synced, Some(b"h")).unwrap();
+        }
+        db.set_status("r1", "/single", SyncStatus::PendingDelete).unwrap();
+        // Written below the folder since: a local change.
+        std::fs::create_dir(root.join("d")).unwrap();
+        std::fs::write(root.join("d/new"), b"local").unwrap();
+        db.upsert_file("r1", "/d/new", 5, 1, b"h", SyncStatus::Pending, None).unwrap();
+        std::fs::write(root.join("kept"), b"x").unwrap();
+
+        restore_deleted(&db, "r1").unwrap();
+
+        let mut asked: Vec<String> = db.list_due_failed_server_changes(i64::MAX).unwrap()
+            .into_iter().map(|c| c.server_path).collect();
+        asked.sort();
+        assert_eq!(asked, ["/d", "/d/a", "/d/sub", "/d/sub/b", "/single"]);
+        let mut rows: Vec<String> = db.list_all_files("r1").unwrap().into_iter().map(|r| r.path).collect();
+        rows.sort();
+        assert_eq!(rows, ["/d/new", "/kept"], "a row left without its file would read as deleted");
+        assert_eq!(std::fs::read(root.join("d/new")).unwrap(), b"local");
+        assert_eq!(db.config_get("changes_cursor_r1").unwrap().as_deref(), Some("4711"),
+            "no blind pass over the whole feed");
+    }
 
     // A directory with only regular (non-CF-placeholder) files must be left
     // completely untouched: nothing is dehydrated, so nothing is removed.

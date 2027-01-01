@@ -71,13 +71,19 @@ export function useFilesEntryActions(input: UseFilesEntryActionsInput) {
       }
       bumpTreeReload()
     } catch {
-      // stay open on error
+      // The request may have failed half-way or after the server was done (a
+      // proxy timeout): show what is really there now.
+      setDeleteTarget(null)
+      await loadFiles(selectedRoot.id, currentPath)
+      bumpTreeReload()
+      // After the reload, which clears the error.
+      setError(t('files.deleteFailed'))
     } finally {
       setDeleteLoading(false)
     }
   }, [
     selectedRoot, deleteTarget, currentPath, mountMode,
-    loadFiles, bumpTreeReload, setDeleteTarget, setDeleteLoading, navigate,
+    loadFiles, bumpTreeReload, setDeleteTarget, setDeleteLoading, navigate, setError, t,
   ])
 
   return { handleDownload, handleDelete }

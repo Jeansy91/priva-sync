@@ -33,6 +33,29 @@ impl LocalDb {
         Ok(())
     }
 
+    /// Replace the rows at `paths` by a due retry each, in one transaction: an
+    /// abort loses neither.
+    pub fn requeue_deleted(&self, sync_root_id: &str, paths: &[String]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut queue = tx.prepare(
+                "INSERT INTO failed_server_changes
+                   (sync_root_id, server_path, last_error, attempt_count, next_retry_at)
+                 VALUES (?1, ?2, 'restoring after a local deletion', 0, 0)
+                 ON CONFLICT(sync_root_id, server_path) DO UPDATE SET
+                   last_error = excluded.last_error, attempt_count = 0, next_retry_at = 0",
+            )?;
+            let mut forget = tx.prepare("DELETE FROM local_files WHERE sync_root_id = ?1 AND path = ?2")?;
+            for path in paths {
+                queue.execute(params![sync_root_id, path])?;
+                forget.execute(params![sync_root_id, path])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_due_failed_server_changes(&self, now: i64) -> Result<Vec<FailedServerChange>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(

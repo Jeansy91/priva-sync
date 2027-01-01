@@ -60,6 +60,41 @@ func softDelete(ctx context.Context, q rowScanner, syncRootID uuid.UUID, filePat
 	return &f, nil
 }
 
+// SoftDeleteManyTx is SoftDeleteTx for many live files of one sync root, each
+// with its own trash path. It returns ID and size of the rows it trashed.
+func (r *TrashRepository) SoftDeleteManyTx(ctx context.Context, tx pgx.Tx, syncRootID uuid.UUID, ids []uuid.UUID, trashPaths []string, actor uuid.UUID) (map[uuid.UUID]int64, error) {
+	rows, err := tx.Query(ctx, `
+		UPDATE files f
+		SET is_deleted            = TRUE,
+		    trash_path            = t.trash_path,
+		    deleted_at            = NOW(),
+		    updated_at            = NOW(),
+		    server_version        = f.server_version + 1,
+		    last_modifier_user_id = $4
+		FROM unnest($2::uuid[], $3::text[]) AS t(id, trash_path)
+		WHERE f.id = t.id AND f.sync_root_id = $1 AND f.is_deleted = FALSE
+		RETURNING f.id, f.size
+	`, syncRootID, ids, trashPaths, actor)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[uuid.UUID]int64, len(ids))
+	var id uuid.UUID
+	var size int64
+	_, err = pgx.ForEachRow(rows, []any{&id, &size}, func() error {
+		out[id] = size
+		return nil
+	})
+	return out, err
+}
+
+// MarkDeletedManyTx is MarkDeletedTx for many live rows.
+func (r *TrashRepository) MarkDeletedManyTx(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) error {
+	_, err := tx.Exec(ctx,
+		`UPDATE files SET is_deleted = TRUE, updated_at = NOW() WHERE id = ANY($1) AND is_deleted = FALSE`, ids)
+	return err
+}
+
 // MarkDeleted soft-deletes a file without recording a trash path (permanent
 // delete). Used by the empty-trash pipeline for the second-pass row removal
 // and by callers that bypass the trash feature.

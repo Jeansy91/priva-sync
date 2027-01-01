@@ -4409,3 +4409,97 @@ async fn events_follow_a_file_renamed_and_replaced_by_a_link() {
         assert_eq!(owed, [("/alt.txt".to_string(), "/neu.txt".to_string(), false)]);
     }
 }
+
+// ─── The feed's echo of an own folder delete (ADR-0109) ──────────────────────
+
+/// A tree both sides have, as the feed knows it: every file carries its id.
+fn synced_tree(w: &World) -> [&'static str; 3] {
+    let files = ["/ziel/a.txt", "/ziel/b.txt", "/ziel/sub/c.txt"];
+    w.folder("/ziel", true);
+    w.folder("/ziel/sub", true);
+    for rel in files.into_iter().chain(["/other.txt"]) {
+        w.hydrated(rel);
+        w.db.set_server_file_id("root-1", rel, &format!("id of {rel}")).unwrap();
+    }
+    files
+}
+
+/// What the feed says about a deleted file, applied as a pull page does.
+fn tombstone(w: &World, rel: &str) {
+    let entry = crate::api::ServerFileEntry {
+        id: format!("id of {rel}"), path: rel.into(), size: 0, mtime: String::new(), seq: 1,
+        content_hash: None, is_deleted: true, updated_at: String::new(),
+        server_version: Some(9), is_dir: false,
+    };
+    crate::sync::reconcile::apply_tombstone(&w.db, "root-1", &entry, Some(&Default::default())).unwrap();
+}
+
+async fn lists_tree(w: &mut World, files: &[&str]) -> Mock {
+    let entries: Vec<_> = files.iter().map(|rel| serde_json::json!({
+        "path": rel, "id": format!("id of {rel}"),
+        "content_hash": blake3::hash(format!("content of {rel}").as_bytes()).to_hex().to_string(),
+    })).collect();
+    w.server.mock("GET", FILES)
+        .match_query(Matcher::Any)
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::json!({"entries": entries, "next_cursor": ""}).to_string())
+        .create_async().await
+}
+
+/// The folder goes in one DELETE; the tombstones of its files come back. They
+/// must not count as someone else's deletions, a foreign one beside them must.
+#[tokio::test]
+async fn the_echo_of_an_own_folder_delete_is_not_counted_as_incoming() {
+    let mut w = World::new().await;
+    let files = synced_tree(&w);
+    std::fs::remove_dir_all(w.abs("/ziel")).unwrap();
+    w.db.set_status("root-1", "/ziel", SyncStatus::PendingDelete).unwrap();
+    let _stat = w.stat_mock(&["/ziel"], &[]).await;
+    // The server lists one level per request; one answer with all files and no
+    // subfolder is the same to the client.
+    let _list = lists_tree(&mut w, &files).await;
+    let delete = w.delete_mock("/ziel").await;
+    let row = w.db.get_file("root-1", "/ziel").unwrap().unwrap();
+    let done = moves::delete_folder(&w.db, &w.api, &w.root, &row, &tokio::sync::Semaphore::new(8)).await.unwrap();
+    assert_eq!(done, moves::FolderDelete::Deleted);
+    delete.assert_async().await;
+
+    for rel in files.into_iter().chain(["/other.txt"]) {
+        tombstone(&w, rel);
+    }
+
+    let staged: Vec<_> = w.db.list_pending_incoming_deletes("root-1").unwrap().into_iter().map(|r| r.path).collect();
+    assert_eq!(staged, vec!["/other.txt".to_string()]);
+}
+
+/// The DELETE reached the server, the answer did not: the folder row is still
+/// queued (or failed) when the tombstones arrive.
+#[tokio::test]
+async fn the_echo_of_an_unanswered_folder_delete_is_not_counted_as_incoming() {
+    for status in [SyncStatus::PendingDelete, SyncStatus::PendingFailed] {
+        let w = World::new().await;
+        let files = synced_tree(&w);
+        std::fs::remove_dir_all(w.abs("/ziel")).unwrap();
+        w.db.set_status("root-1", "/ziel", status).unwrap();
+
+        for rel in files.into_iter().chain(["/other.txt"]) {
+            tombstone(&w, rel);
+        }
+
+        assert_eq!(w.db.count_pending_incoming_deletes("root-1").unwrap(), 1, "only the foreign one");
+        assert!(w.db.get_file("root-1", "/ziel/a.txt").unwrap().is_none());
+    }
+}
+
+/// A foreign deletion of a file that stands here still counts, even inside a
+/// folder queued for deletion.
+#[tokio::test]
+async fn a_tombstone_for_a_file_on_disk_is_staged_even_under_a_queued_folder() {
+    let w = World::new().await;
+    synced_tree(&w);
+    w.db.set_status("root-1", "/ziel", SyncStatus::PendingDelete).unwrap();
+
+    tombstone(&w, "/ziel/a.txt");
+
+    assert_eq!(w.db.count_pending_incoming_deletes("root-1").unwrap(), 1);
+}

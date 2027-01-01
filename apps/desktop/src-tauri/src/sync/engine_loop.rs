@@ -211,7 +211,7 @@ impl SyncEngine {
             }
 
             // Initial sync for all known roots (sync_cycle handles first-time
-            // initial_scan internally when last_sync is absent). The watcher
+            // initial_scan internally on its first run). The watcher
             // just (re)started, so this is the one case that always walks.
             self.emit_status("syncing");
             self.sync_all_roots_draining(&roots, TriggerReason::WatcherRestart, &mut event_rx).await;

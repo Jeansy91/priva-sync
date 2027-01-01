@@ -40,21 +40,24 @@ export function useBulkActions({ selectedRoot, currentPath, multi, refresh, moun
     if (!selectedRoot) return
     setDeleteLoading(true)
     try {
+      let failed = false
       for (const k of Array.from(multi.selected)) {
         const { path } = keyToPath(k)
         try {
           if (mountMode) await apiClient.sharedMounts.delete(selectedRoot.id, path)
           else           await apiClient.files.delete(selectedRoot.id, path)
         }
-        catch { /* keep deleting siblings; refresh shows final state */ }
+        catch { failed = true /* keep deleting siblings; refresh shows final state */ }
       }
       multi.clear()
       setDeleteOpen(false)
       await refresh()
+      // After the refresh, which clears the error.
+      if (failed) onError?.(t('files.deleteFailed'))
     } finally {
       setDeleteLoading(false)
     }
-  }, [selectedRoot, multi, refresh])
+  }, [selectedRoot, mountMode, multi, refresh, onError, t])
 
   const handleDownload = useCallback(async () => {
     if (!selectedRoot) return

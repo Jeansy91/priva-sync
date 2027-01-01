@@ -6,7 +6,7 @@
 //! single-shot PUT, chunked uploads, deletes, and the upload-side `with_retry`
 //! invocations. Read-only and paused roots are short-circuited at the top.
 
-use crate::db::SyncStatus;
+use crate::db::{DeleteDirection, LocalDb, SyncStatus};
 use anyhow::Result;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -302,55 +302,39 @@ impl SyncEngine {
         // one capped batch of the queue, so a wave of 400k deletions would show
         // up as UPLOAD_BATCH_LIMIT rows against the whole root and never reach
         // the threshold — the guard would delete the root in quiet instalments.
-        let delete_count = self.db.count_pending_deletes(&root.id).unwrap_or(0);
-
-        if delete_count >= BULK_DELETE_MIN_FILES {
-            let total_tracked = self.db.count_tracked_files(&root.id).unwrap_or(0);
-
-            if bulk_delete_should_trigger(delete_count, total_tracked) {
-                // Check if the user already confirmed this wave.
-                let confirmed = self
-                    .db
-                    .take_bulk_delete_confirmed(&root.id)
-                    .unwrap_or(false);
-
-                if !confirmed {
-                    warn!(
-                        "bulk-delete guard triggered for '{}': {} of {} files \
-                         staged for deletion — auto-pausing root, awaiting user decision",
-                        root.name, delete_count, total_tracked,
-                    );
-                    // Auto-pause so the next cycle skips entirely. Without
-                    // this the guard would re-fire every cycle as long as
-                    // pending_delete rows exist — endless dialog loop.
-                    if let Err(e) = self.db.set_sync_root_paused(&root.id, true) {
-                        warn!("failed to auto-pause '{}': {e}", root.name);
-                    }
-                    self.app
-                        .emit(
-                            "sync:bulk_delete_warning",
-                            serde_json::json!({
-                                "root_id":      root.id,
-                                "root_name":    root.name,
-                                "delete_count": delete_count,
-                                "total_count":  total_tracked,
-                                "direction":    "outgoing",
-                            }),
-                        )
-                        .ok();
-                    self.os_notify(
-                        "PrivaSync — Massenlöschung erkannt",
-                        &format!(
-                            "{}: {} von {} Dateien zur Löschung markiert. Sync pausiert — bitte bestätigen.",
-                            root.name, delete_count, total_tracked,
-                        ),
-                    );
-                    // Don't run any further work this cycle — the root is now
-                    // paused and the user owns the next decision.
-                    return Ok(());
-                }
-                info!("bulk-delete confirmed for '{}' — proceeding", root.name);
-            }
+        let total_tracked = self.db.count_tracked_files(&root.id).unwrap_or(0);
+        // A confirmation covers the entries its dialog counted (ADR-0109);
+        // the guard judges the rest.
+        if let Some(delete_count) =
+            hold_bulk_delete(&self.db, &root.id, DeleteDirection::Outgoing, total_tracked)?
+        {
+            warn!(
+                "bulk-delete guard triggered for '{}': {} of {} files \
+                 staged for deletion — auto-pausing root, awaiting user decision",
+                root.name, delete_count, total_tracked,
+            );
+            self.app
+                .emit(
+                    "sync:bulk_delete_warning",
+                    serde_json::json!({
+                        "root_id":      root.id,
+                        "root_name":    root.name,
+                        "delete_count": delete_count,
+                        "total_count":  total_tracked,
+                        "direction":    "outgoing",
+                    }),
+                )
+                .ok();
+            self.os_notify(
+                "PrivaSync — Massenlöschung erkannt",
+                &format!(
+                    "{}: {} von {} Dateien zur Löschung markiert. Sync pausiert — bitte bestätigen.",
+                    root.name, delete_count, total_tracked,
+                ),
+            );
+            // Don't run any further work this cycle — the root is now
+            // paused and the user owns the next decision.
+            return Ok(());
         }
 
         // One run for the whole batch. It checks the same arrival mark before
@@ -855,6 +839,31 @@ impl SyncEngine {
     }
 }
 
+/// The guard of both directions: when the deletions nobody has confirmed are
+/// suspicious, pause the root, note what the dialog is going to count and
+/// return that number.
+///
+/// Confirmed entries are as good as gone, so the rest is measured against the
+/// files that remain. The pause keeps the next cycle from asking again.
+pub(super) fn hold_bulk_delete(
+    db: &LocalDb, root_id: &str, direction: DeleteDirection, total_tracked: usize,
+) -> Result<Option<usize>> {
+    let (all, unconfirmed) = db.count_bulk_delete(root_id, direction)?;
+    let min = match direction {
+        DeleteDirection::Outgoing => BULK_DELETE_MIN_FILES,
+        DeleteDirection::Incoming => 1,
+    };
+    let remaining = total_tracked.saturating_sub(all - unconfirmed);
+    if unconfirmed < min || !bulk_delete_should_trigger(unconfirmed, remaining) {
+        return Ok(None);
+    }
+    if let Err(e) = db.set_sync_root_paused(root_id, true) {
+        warn!("failed to auto-pause '{root_id}': {e:#}");
+    }
+    db.mark_bulk_delete_shown(root_id, direction)?;
+    Ok(Some(all))
+}
+
 /// How many more upload tasks the sliding window may start right now
 /// (ADR-0091): fill up to `window`, never more than `remaining` files, and
 /// nothing at all once the batch has been preempted. Pure so the refill
@@ -975,5 +984,249 @@ mod tests {
     #[test]
     fn bulk_delete_ratio_handles_zero_total_tracked() {
         assert_eq!(bulk_delete_ratio(5, 0), 5.0);
+    }
+}
+
+/// What a bulk-delete confirmation covers (ADR-0109).
+#[cfg(test)]
+mod confirmation_tests {
+    use super::*;
+    use crate::db::DeleteDirection::{Incoming, Outgoing};
+    use crate::test_support::temp_dir;
+
+    const FILES: usize = 100;
+
+    struct World {
+        tmp: tempfile::TempDir,
+        db:  LocalDb,
+    }
+
+    impl World {
+        /// A root with `FILES` synced files in `/d` and its row.
+        fn new() -> Self {
+            let tmp = temp_dir();
+            let db = LocalDb::open(tmp.path().join("db.sqlite")).unwrap();
+            db.upsert_sync_root("r1", "R", "/r", "srv", "eager", false, "owned").unwrap();
+            db.upsert_dir("r1", "/d", SyncStatus::Synced).unwrap();
+            for i in 0..FILES {
+                db.upsert_file("r1", &Self::file(i), 1, 1, b"h", SyncStatus::Synced, Some(b"h")).unwrap();
+            }
+            Self { tmp, db }
+        }
+
+        fn file(i: usize) -> String {
+            format!("/d/{i:03}")
+        }
+
+        fn stage(&self, direction: DeleteDirection, files: std::ops::Range<usize>) {
+            for i in files {
+                let status = match direction {
+                    Outgoing => SyncStatus::PendingDelete,
+                    Incoming => SyncStatus::PendingIncomingDelete,
+                };
+                self.db.set_status("r1", &Self::file(i), status).unwrap();
+            }
+        }
+
+        /// One guard check; the count of the dialog if it opens.
+        fn guard(&self, direction: DeleteDirection) -> Option<usize> {
+            let total = self.db.count_tracked_files("r1").unwrap();
+            hold_bulk_delete(&self.db, "r1", direction, total).unwrap()
+        }
+
+        /// What `confirm_bulk_delete` does.
+        fn confirm(&self, direction: DeleteDirection) {
+            self.db.confirm_shown_bulk_delete("r1", direction).unwrap();
+            self.db.set_sync_root_paused("r1", false).unwrap();
+        }
+
+        fn restart(&mut self) {
+            self.db = LocalDb::open(self.tmp.path().join("db.sqlite")).unwrap();
+        }
+
+        fn paused(&self) -> bool {
+            self.db.get_sync_root("r1").unwrap().unwrap().paused
+        }
+    }
+
+    #[test]
+    fn a_confirmation_lasts_over_all_batches_and_a_restart() {
+        let mut w = World::new();
+        w.stage(Outgoing, 0..80);
+        assert_eq!(w.guard(Outgoing), Some(80));
+        assert!(w.paused());
+        w.confirm(Outgoing);
+
+        for batch in 0..8 {
+            assert_eq!(w.guard(Outgoing), None, "batch {batch}");
+            for i in batch * 10..(batch + 1) * 10 {
+                w.db.delete_file_record("r1", &World::file(i)).unwrap();
+            }
+            if batch == 3 {
+                w.restart();
+            }
+        }
+        assert!(!w.paused());
+    }
+
+    #[test]
+    fn a_later_wave_is_not_covered() {
+        let w = World::new();
+        w.stage(Outgoing, 0..60);
+        assert_eq!(w.guard(Outgoing), Some(60));
+        w.stage(Outgoing, 60..90); // noticed while the dialog was open
+        w.confirm(Outgoing);
+
+        // 30 new against 40 remaining files.
+        assert_eq!(w.guard(Outgoing), Some(90), "the dialog names all that a confirmation will cover");
+        assert!(w.paused());
+    }
+
+    #[test]
+    fn a_confirmation_does_not_cover_the_same_path_deleted_again() {
+        let w = World::new();
+        w.stage(Outgoing, 0..60);
+        w.guard(Outgoing);
+        w.confirm(Outgoing);
+
+        for i in 0..60 {
+            w.db.set_status("r1", &World::file(i), SyncStatus::Synced).unwrap();
+        }
+        w.stage(Outgoing, 0..60);
+
+        assert_eq!(w.guard(Outgoing), Some(60));
+    }
+
+    #[test]
+    fn a_confirmed_folder_covers_its_content_until_it_stands_again() {
+        let w = World::new();
+        w.db.set_status("r1", "/d", SyncStatus::Disappeared).unwrap();
+        w.db.set_status("r1", "/d", SyncStatus::PendingDelete).unwrap();
+        assert_eq!(w.guard(Outgoing), Some(FILES + 1));
+        w.confirm(Outgoing);
+        assert_eq!(w.guard(Outgoing), None);
+        // The events for the files arrive late.
+        for i in 0..40 {
+            w.db.mark_disappeared("r1", &World::file(i)).unwrap();
+            w.db.set_status("r1", &World::file(i), SyncStatus::PendingDelete).unwrap();
+        }
+        assert_eq!(w.guard(Outgoing), None);
+
+        for i in 0..40 {
+            w.db.set_status("r1", &World::file(i), SyncStatus::Synced).unwrap();
+        }
+        w.db.set_status("r1", "/d", SyncStatus::Synced).unwrap();
+        w.db.set_status("r1", "/d", SyncStatus::PendingDelete).unwrap();
+
+        assert_eq!(w.guard(Outgoing), Some(FILES + 1));
+    }
+
+    #[test]
+    fn a_dropped_or_renamed_folder_takes_the_confirmation_of_its_content_along() {
+        for rename in [false, true] {
+            let w = World::new();
+            w.db.set_status("r1", "/d", SyncStatus::PendingDelete).unwrap();
+            w.guard(Outgoing);
+            w.confirm(Outgoing);
+            if rename {
+                w.db.rename_file("r1", "/d", "/e").unwrap();
+                w.db.set_status("r1", "/e", SyncStatus::Synced).unwrap();
+                w.db.set_status("r1", "/e", SyncStatus::PendingDelete).unwrap();
+            } else {
+                w.db.delete_file_record("r1", "/d").unwrap();
+                w.db.upsert_dir("r1", "/d", SyncStatus::PendingDelete).unwrap();
+            }
+            assert_eq!(w.guard(Outgoing), Some(FILES + 1), "rename: {rename}");
+        }
+    }
+
+    #[test]
+    fn pausing_and_restoring_drop_the_confirmation() {
+        for restore in [false, true] {
+            let w = World::new();
+            w.stage(Outgoing, 0..60);
+            w.guard(Outgoing);
+            w.confirm(Outgoing);
+            if restore {
+                crate::sync::commands::restore_deleted(&w.db, "r1").unwrap();
+                // The same files, pulled back and deleted once more.
+                for i in 0..60 {
+                    w.db.upsert_file("r1", &World::file(i), 1, 1, b"h", SyncStatus::Synced, Some(b"h")).unwrap();
+                }
+                w.stage(Outgoing, 0..60);
+            } else {
+                w.db.pause_sync_root_by_user("r1").unwrap();
+                assert!(w.paused());
+            }
+            assert_eq!(w.guard(Outgoing), Some(60), "restore: {restore}");
+        }
+    }
+
+    #[test]
+    fn an_incoming_confirmation_covers_only_what_was_shown() {
+        let mut w = World::new();
+        w.stage(Incoming, 0..40);
+        assert_eq!(w.guard(Incoming), Some(40));
+        w.confirm(Incoming);
+        w.restart();
+        assert_eq!(w.guard(Incoming), None);
+
+        // The next page brings more: 30 of the 60 files not confirmed.
+        w.stage(Incoming, 40..70);
+        assert_eq!(w.guard(Incoming), Some(70));
+        assert!(w.paused());
+    }
+
+    #[test]
+    fn keep_paused_drops_an_incoming_confirmation() {
+        let w = World::new();
+        w.stage(Incoming, 0..60);
+        w.guard(Incoming);
+        w.confirm(Incoming);
+        w.db.pause_sync_root_by_user("r1").unwrap();
+        w.db.set_sync_root_paused("r1", false).unwrap();
+
+        assert_eq!(w.guard(Incoming), Some(60));
+    }
+
+    /// Neither guard releases the other's wave, nor takes its confirmation
+    /// away: two waves at once would otherwise ask for ever.
+    #[test]
+    fn the_two_directions_are_confirmed_separately() {
+        let w = World::new();
+        w.stage(Outgoing, 0..40);
+        w.stage(Incoming, 40..90);
+        assert!(w.guard(Outgoing).is_some());
+        w.confirm(Outgoing);
+        assert_eq!(w.guard(Incoming), Some(50));
+        w.confirm(Incoming);
+
+        assert_eq!(w.guard(Outgoing), None);
+        assert_eq!(w.guard(Incoming), None);
+    }
+
+    /// A flag an older version left behind has no scope: it releases nothing.
+    #[test]
+    fn an_old_confirmation_flag_releases_nothing() {
+        let mut w = World::new();
+        w.stage(Incoming, 0..60);
+        w.db.config_set("bulk_delete_confirmed_r1", "1").unwrap();
+        w.db.config_set("bulk_delete_confirmed_incoming_r1", "1").unwrap();
+        {
+            let conn = w.db.conn.lock().unwrap();
+            // Back to the schema of the version before.
+            conn.execute_batch(
+                "DROP TRIGGER delete_scope_status; DROP TRIGGER delete_scope_moved;
+                 DROP TRIGGER delete_scope_folder_stays; DROP TRIGGER delete_scope_folder_dropped;
+                 ALTER TABLE local_files DROP COLUMN delete_scope;
+                 DELETE FROM schema_migrations WHERE version >= 24;",
+            )
+            .unwrap();
+        }
+        w.restart();
+
+        assert_eq!(w.db.config_get("bulk_delete_confirmed_r1").unwrap(), None);
+        assert_eq!(w.db.config_get("bulk_delete_confirmed_incoming_r1").unwrap(), None);
+        assert_eq!(w.guard(Incoming), Some(60));
     }
 }

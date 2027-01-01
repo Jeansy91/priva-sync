@@ -306,7 +306,8 @@
         "orphan_user_dirs_prune": "Delete orphan user data folders",
         "directory_repair": "Restore missing directory entries",
         "quota_recount": "Recalculate storage counters",
-        "login_attempts_purge": "Purge old login attempts"
+        "login_attempts_purge": "Purge old login attempts",
+        "outbox_purge": "Purge done outbox entries (>7 days)"
       },
       "colStatus": "Status",
       "colItems": "Processed",
@@ -489,6 +490,7 @@
     "newRoot": "New sync folder",
     "loading": "Loading…",
     "loadFilesFailed": "Could not load files.",
+    "deleteFailed": "Delete failed. The list shows the current state.",
     "loadRootsFailed": "Could not load sync folders.",
     "downloadFailed": "Download failed.",
     "deleteRootFailed": "Could not delete sync folder.",
