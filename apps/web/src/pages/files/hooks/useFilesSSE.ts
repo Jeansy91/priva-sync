@@ -1,5 +1,5 @@
 import type { NavigateFunction } from 'react-router-dom'
-import type { SyncRoot, SharedMount, FileEntry, PathShareInfo } from '@privasync/api-client'
+import type { SyncRoot, SyncRootKind, SharedMount, FileEntry, PathShareInfo } from '@privasync/api-client'
 import { typed } from '@privasync/api-client'
 import { apiClient } from '../../../store/auth'
 import { useSSE } from '../../../hooks/useSSE'
@@ -91,10 +91,10 @@ export function useFilesSSE(input: UseFilesSSEInput): void {
       }
     },
     sync_root_renamed: (data: unknown) => {
-      const m = data as { sync_root_id?: string; name?: string }
+      const m = data as { sync_root_id?: string; name?: string; kind?: SyncRootKind }
       if (!m.sync_root_id || !m.name) return
       setSyncRoots((prev) => prev.map((r) =>
-        r.id === m.sync_root_id ? { ...r, name: m.name! } : r))
+        r.id === m.sync_root_id ? { ...r, name: m.name!, kind: m.kind ?? r.kind } : r))
       // The /files URL keys on the root name, so a rename of the root we are
       // viewing would orphan the current path — redirect to the new name.
       if (selectedRoot?.id === m.sync_root_id && selectedRoot.name !== m.name) {

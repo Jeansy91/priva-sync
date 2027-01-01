@@ -109,6 +109,19 @@ describe('FilesPage — SSE optimistic patch', () => {
     expect(queryByText('hello.txt')).not.toBeInTheDocument()
   })
 
+  it('moves a root into the devices group when its kind changes', async () => {
+    vi.spyOn(apiClient.files, 'listSyncRoots').mockResolvedValue([root])
+    const { findAllByText, queryByText } = renderFilesPage({ lang: 'de', route: '/files' })
+    await findAllByText('Photos')
+    expect(queryByText('Mobile Geräte')).not.toBeInTheDocument()
+
+    act(() => {
+      sseState.handlers.sync_root_renamed?.({ sync_root_id: root.id, name: root.name, kind: 'device' })
+    })
+    expect((await findAllByText('Mobile Geräte')).length).toBeGreaterThan(0)
+    expect(queryByText('Eigene')).not.toBeInTheDocument()
+  })
+
   it('appends sync root on sync_root_added', async () => {
     vi.spyOn(apiClient.files, 'listSyncRoots').mockResolvedValue([])
     const { findByText, queryByText } = renderFilesPage( { lang: 'de', route: '/files' })

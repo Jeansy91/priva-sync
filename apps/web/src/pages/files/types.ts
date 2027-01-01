@@ -6,7 +6,8 @@ import type { FileEntry, SharedMount } from '@privasync/api-client'
 // endpoints and to render mount-specific detail rows (giver, access,
 // expiry).
 export type DirEntry =
-  | { kind: 'dir';  name: string; path: string;       mount?: SharedMount }
+  // device: the entry is the sync root of a mobile device (root list only).
+  | { kind: 'dir';  name: string; path: string;       mount?: SharedMount; device?: boolean }
   | { kind: 'file'; name: string; file: FileEntry;    mount?: SharedMount }
 
 // ADR-0012: Mount is a Decoration on either file- or dir-selection,

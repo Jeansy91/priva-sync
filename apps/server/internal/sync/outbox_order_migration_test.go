@@ -55,6 +55,11 @@ func poolBeforeOutboxOrder(t *testing.T) *pgxpool.Pool {
 	if err := goose.UpTo(sqlDB, "../db/migrations", 45); err != nil {
 		t.Fatalf("migrate to 45: %v", err)
 	}
+	// The repositories that set up the test data read sync_roots.kind. It is
+	// dropped again before the upgrade, which adds it for real.
+	if _, err := p.Exec(ctx, `ALTER TABLE sync_roots ADD COLUMN kind TEXT NOT NULL DEFAULT 'folder'`); err != nil {
+		t.Fatalf("add kind: %v", err)
+	}
 	return p
 }
 
@@ -92,6 +97,9 @@ func TestOutboxOrderMigration_ResolvesStuckEntries(t *testing.T) {
 	everydayOps(t, f, drainOld, func() {})
 	leaveStuck(t, f, "created_at, seq")
 
+	if _, err := p.Exec(ctx, `ALTER TABLE sync_roots DROP COLUMN kind`); err != nil {
+		t.Fatalf("drop kind: %v", err)
+	}
 	if err := db.Migrate(p); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}

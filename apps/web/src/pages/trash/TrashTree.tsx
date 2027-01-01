@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Button, Checkbox, FileIcon } from '@privasync/ui'
-import { RotateCcw, Trash2, Loader2, ChevronRight, ChevronDown, Folder } from 'lucide-react'
+import { RotateCcw, Trash2, Loader2, ChevronRight, ChevronDown } from 'lucide-react'
 import type { SyncRoot } from '@privasync/api-client'
 import { TitleWrap } from '../../components/TitleWrap'
 import {
@@ -9,6 +9,7 @@ import {
   type TreeNode, type TrashEntryWithRoot, type TrashLabels,
 } from './trashHelpers'
 import { formatBytes } from '../../lib/format'
+import { FolderIcon } from '../files/list/FolderIcon'
 
 export interface TrashTreeProps {
   roots:        SyncRoot[]
@@ -185,7 +186,7 @@ function TrashTreeRow(props: TrashTreeRowProps) {
           ) : <span className="w-5 shrink-0" />}
           {isLeaf
             ? <FileIcon name={fileName(node.entry.path)} className="h-4 w-4" />
-            : <Folder className="h-4 w-4 text-blue-500 shrink-0" />}
+            : <FolderIcon device={node.kind === 'root' && node.device} className="h-4 w-4 text-blue-500 shrink-0" />}
           <div className="min-w-0">
             <p className="truncate font-medium">{label}</p>
           </div>

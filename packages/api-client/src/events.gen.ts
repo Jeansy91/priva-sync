@@ -162,6 +162,7 @@ export interface SyncRootRef {
   id: string;
   name: string;
   path: string;
+  kind: string;
   created_at: string;
 }
 /**
@@ -177,13 +178,15 @@ export interface SyncRootDeleted {
   sync_root_id: string;
 }
 /**
- * SyncRootRenamed announces a display-name change of a sync root. Only the
- * name changes; id and storage path are stable, so other tabs/clients just
- * patch the label (and fix the URL if they are viewing the renamed root).
+ * SyncRootRenamed announces a change of a sync root's display name or kind; id
+ * and storage path are stable. Both current values are sent, so other
+ * tabs/clients just patch the row (and fix the URL if they are viewing a
+ * renamed root).
  */
 export interface SyncRootRenamed {
   sync_root_id: string;
   name: string;
+  kind: string;
 }
 /**
  * TrashPurged announces that a single trash row has been permanently removed.

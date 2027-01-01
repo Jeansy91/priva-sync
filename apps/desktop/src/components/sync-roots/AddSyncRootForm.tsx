@@ -54,6 +54,12 @@ export function AddSyncRootForm(props: AddSyncRootFormProps) {
       const existing = serverRoots.find(
         (r) => r.name.toLowerCase() === newRootName.trim().toLowerCase()
       );
+      // A device root holds that device's backup: never mix a local folder into
+      // it just because the names match. It stays addable from its own list.
+      if (existing?.kind === "device") {
+        onError(t("desktop.syncRoots.deviceNameTaken"));
+        return;
+      }
       let serverRoot: ServerSyncRoot;
       if (existing) {
         serverRoot = existing;

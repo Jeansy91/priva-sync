@@ -189,6 +189,7 @@ type SyncRootRef struct {
 	ID        uuid.UUID `json:"id"`
 	Name      string    `json:"name"`
 	Path      string    `json:"path"`
+	Kind      string    `json:"kind"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -208,12 +209,14 @@ type SyncRootDeleted struct {
 // EventName implements Payload.
 func (SyncRootDeleted) EventName() string { return "sync_root_deleted" }
 
-// SyncRootRenamed announces a display-name change of a sync root. Only the
-// name changes; id and storage path are stable, so other tabs/clients just
-// patch the label (and fix the URL if they are viewing the renamed root).
+// SyncRootRenamed announces a change of a sync root's display name or kind; id
+// and storage path are stable. Both current values are sent, so other
+// tabs/clients just patch the row (and fix the URL if they are viewing a
+// renamed root).
 type SyncRootRenamed struct {
 	RootID uuid.UUID `json:"sync_root_id"`
 	Name   string    `json:"name"`
+	Kind   string    `json:"kind"`
 }
 
 // EventName implements Payload.

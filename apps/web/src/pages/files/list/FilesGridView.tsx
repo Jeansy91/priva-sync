@@ -1,10 +1,11 @@
 import { useState } from 'react'
-import { ChevronDown, ChevronRight, Folder } from 'lucide-react'
+import { ChevronDown, ChevronRight } from 'lucide-react'
 import { Checkbox, cn } from '@privasync/ui'
 import { useTranslation } from '@privasync/i18n'
 import type { SyncRoot, PathShareInfo } from '@privasync/api-client'
 import { ShareBadge } from './ShareBadge'
 import { RowThumb } from './RowThumb'
+import { FolderIcon } from './FolderIcon'
 import { entryRowContextProps, isTouchClick } from './entryRowContext'
 import type { DirEntry } from '../types'
 import { isSelectedEntry, buildDirSelection } from '../entries'
@@ -178,7 +179,7 @@ function Tile({
         {thumbHost ? (
           <RowThumb {...thumbHost} name={entry.name} size="lg" />
         ) : (
-          <Folder className="h-14 w-14 text-blue-500" />
+          <FolderIcon device={entry.kind === 'dir' && entry.device} className="h-14 w-14 text-blue-500" />
         )}
         {shares.length > 0 && (
           <span

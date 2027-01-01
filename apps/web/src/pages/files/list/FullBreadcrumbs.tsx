@@ -1,4 +1,4 @@
-import { ChevronRight, Home } from 'lucide-react'
+import { ChevronRight, Home, Smartphone } from 'lucide-react'
 import { cn } from '@privasync/ui'
 import type { SyncRoot } from '@privasync/api-client'
 import { pathSegments } from '../paths'
@@ -39,6 +39,7 @@ export function FullBreadcrumbs({
               dnd?.isDropActive('/') && 'bg-primary/15 ring-1 ring-primary/50 text-foreground',
             )}
           >
+            {root.kind === 'device' && <Smartphone className="mr-1 inline h-3.5 w-3.5 align-text-bottom" aria-hidden="true" />}
             {root.name}
           </button>
         </span>

@@ -150,6 +150,7 @@ type RootMeta struct {
 	UserID    string `json:"user_id"`
 	Name      string `json:"name"`
 	Path      string `json:"path"`
+	Kind      string `json:"kind"`
 	CreatedAt string `json:"created_at"`
 }
 
@@ -160,6 +161,7 @@ func (s *Service) WriteRootMeta(r *model.SyncRoot) error {
 		UserID:    r.UserID.String(),
 		Name:      r.Name,
 		Path:      r.Path,
+		Kind:      string(r.Kind),
 		CreatedAt: r.CreatedAt.UTC().Format(time.RFC3339),
 	})
 }

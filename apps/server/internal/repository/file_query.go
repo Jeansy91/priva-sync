@@ -77,8 +77,8 @@ func (r *FileRepository) HasChildren(ctx context.Context, syncRootID uuid.UUID, 
 func (r *FileRepository) GetSyncRootByID(ctx context.Context, id uuid.UUID) (*model.SyncRoot, error) {
 	var sr model.SyncRoot
 	err := r.db.QueryRow(ctx,
-		`SELECT id, user_id, name, path, created_at FROM sync_roots WHERE id = $1`, id,
-	).Scan(&sr.ID, &sr.UserID, &sr.Name, &sr.Path, &sr.CreatedAt)
+		`SELECT id, user_id, name, path, kind, created_at FROM sync_roots WHERE id = $1`, id,
+	).Scan(&sr.ID, &sr.UserID, &sr.Name, &sr.Path, &sr.Kind, &sr.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

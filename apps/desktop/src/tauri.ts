@@ -94,6 +94,9 @@ export interface ServerSyncRoot {
   id:   string;
   name: string;
   path: string;
+  /** "device" is the root of a mobile device; absent reads as "folder".
+   *  Unrelated to SyncRootEntry.kind. */
+  kind?: "folder" | "device";
 }
 
 /** A Shared Mount the recipient could activate but hasn't yet (ADR-0011). */

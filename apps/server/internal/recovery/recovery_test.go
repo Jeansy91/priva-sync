@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -251,6 +252,49 @@ func TestRecover_SyncRootRoundTrip(t *testing.T) {
 	}
 	if got.Name != "Docs" || got.Path != "/Docs" || got.UserID != u.ID {
 		t.Errorf("root mismatch: %+v", got)
+	}
+}
+
+// The kind survives a recovery; a snapshot without one (written before
+// ADR-0107) comes back as a folder.
+func TestRecover_SyncRootKind(t *testing.T) {
+	fx := newFixture(t)
+	ctx := context.Background()
+	u := fx.createUser(t)
+
+	device, err := fx.syncRoots.CreateSyncRoot(ctx, u.ID, "Phone", "/Phone", model.SyncRootKindDevice)
+	if err != nil {
+		t.Fatalf("create root: %v", err)
+	}
+	legacy, err := fx.syncRoots.CreateSyncRoot(ctx, u.ID, "Old", "/Old")
+	if err != nil {
+		t.Fatalf("create root: %v", err)
+	}
+	sidecar := filepath.Join(fx.dataDir, storage.DirSyncRoots, legacy.ID.String()+".json")
+	snapshot := fmt.Sprintf(`{"id":%q,"user_id":%q,"name":"Old","path":"/Old","created_at":"2026-01-01T00:00:00Z"}`,
+		legacy.ID.String(), u.ID.String())
+	if err := os.WriteFile(sidecar, []byte(snapshot), 0o600); err != nil {
+		t.Fatalf("write legacy snapshot: %v", err)
+	}
+	if _, err := fx.pool.Exec(ctx, `DELETE FROM sync_roots WHERE user_id = $1`, u.ID); err != nil {
+		t.Fatalf("wipe roots: %v", err)
+	}
+
+	if _, err := recovery.RunAll(ctx, fx.pool, fx.dataDir); err != nil {
+		t.Fatalf("recovery: %v", err)
+	}
+
+	for id, want := range map[uuid.UUID]model.SyncRootKind{
+		device.ID: model.SyncRootKindDevice,
+		legacy.ID: model.SyncRootKindFolder,
+	} {
+		got, err := fx.syncRoots.GetSyncRoot(ctx, id, u.ID)
+		if err != nil {
+			t.Fatalf("get recovered root: %v", err)
+		}
+		if got.Kind != want {
+			t.Errorf("kind of %s = %q, want %q", got.Name, got.Kind, want)
+		}
 	}
 }
 

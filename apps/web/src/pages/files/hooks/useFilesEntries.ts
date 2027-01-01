@@ -45,6 +45,12 @@ interface UseFilesEntriesInput {
   t: (key: string) => string
 }
 
+const SECTION_LABELS = {
+  own:     'files.sectionOwn',
+  devices: 'files.sectionDevices',
+  shared:  'files.sectionShared',
+} as const
+
 /**
  * Derives every list the rendering code needs from the raw inventory:
  * in-root entries (file/dir), sorted output, and the root-list section
@@ -98,7 +104,7 @@ export function useFilesEntries(input: UseFilesEntriesInput) {
   const rootTableSections = useMemo<TableSection[]>(() => {
     return rootSectionsRaw.map((s) => ({
       id:      s.id,
-      header:  s.id === 'own' ? t('files.sectionOwn') : t('files.sectionShared'),
+      header:  t(SECTION_LABELS[s.id]),
       entries: orderEntries(s.entries, filesSort.sortKey, filesSort.sortDir, fileSortComparators),
     }))
   }, [rootSectionsRaw, filesSort.sortKey, filesSort.sortDir, fileSortComparators, t])

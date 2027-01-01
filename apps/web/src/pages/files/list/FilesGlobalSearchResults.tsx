@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import { AlertCircle, Loader2, Search } from 'lucide-react'
+import { AlertCircle, Loader2, Search, Smartphone } from 'lucide-react'
 import { Button } from '@privasync/ui'
 import { useTranslation } from '@privasync/i18n'
 import type { FileEntry, SharedMount, SyncRoot } from '@privasync/api-client'
@@ -77,6 +77,7 @@ export function FilesGlobalSearchResults({
     id:      g.rootID,
     header:  (
       <>
+        {rootByID.get(g.rootID)?.kind === 'device' && <Smartphone className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
         <span className="truncate">{g.rootName}</span>
         <span className="text-xs text-muted-foreground">
           {g.files.length}{g.nextCursor ? '+' : ''}
@@ -96,7 +97,7 @@ export function FilesGlobalSearchResults({
           : t('files.searchLoadMore')}
       </Button>
     ) : null,
-  })), [groups, onLoadMore, t])
+  })), [groups, rootByID, onLoadMore, t])
 
   // Sort gibt es nicht — die Server-Reihenfolge bleibt erhalten.
   // FilesTableView braucht trotzdem ein FilesViewSort, also einen

@@ -315,3 +315,37 @@ describe('<FileTree>', () => {
     })
   })
 })
+
+describe('<FileTree> mobile devices', () => {
+  const device: SyncRoot = { id: 'r3', user_id: 'u', name: 'Pixel 8', path: '/Pixel 8', kind: 'device', created_at: '' }
+
+  it('lists device roots under their own heading after the folders, with a phone icon', () => {
+    const { getAllByRole, getByText } = renderWithI18n(
+      <FileTree roots={[device, ...roots]} activeRootID={null} activePath="/" onNavigate={() => {}} />,
+      { lang: 'de' },
+    )
+    const items = getAllByRole('tree')[0].children
+    expect(Array.from(items).map((li) => li.textContent)).toEqual(['Eigene', 'Photos', 'Docs', 'Mobile Geräte', 'Pixel 8'])
+    expect(getByText('Pixel 8').parentElement!.querySelector('.lucide-smartphone')).not.toBeNull()
+    expect(getByText('Photos').parentElement!.querySelector('.lucide-smartphone')).toBeNull()
+  })
+
+  it('shows no headings without devices or mounts', () => {
+    const { queryByText } = renderWithI18n(
+      <FileTree roots={roots} activeRootID={null} activePath="/" onNavigate={() => {}} />,
+      { lang: 'de' },
+    )
+    expect(queryByText('Mobile Geräte')).toBeNull()
+    expect(queryByText('Eigene')).toBeNull()
+  })
+
+  it('uses the folder icon below a device root', async () => {
+    vi.spyOn(apiClient.files, 'list').mockResolvedValue(listResp([dir('d1', '/Camera')]))
+    const { getByRole, findByText } = renderWithI18n(
+      <FileTree roots={[device]} activeRootID={null} activePath="/" onNavigate={() => {}} />,
+    )
+    await userEvent.setup().click(getByRole('button', { name: /Pixel 8 erweitern/ }))
+    const child = await findByText('Camera')
+    expect(child.parentElement!.querySelector('.lucide-smartphone')).toBeNull()
+  })
+})

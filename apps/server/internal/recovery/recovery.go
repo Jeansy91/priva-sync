@@ -23,6 +23,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"lukechampine.com/blake3"
 
+	"privasync/server/internal/model"
 	"privasync/server/internal/storage"
 )
 
@@ -127,6 +128,7 @@ type rootMeta struct {
 	UserID    string `json:"user_id"`
 	Name      string `json:"name"`
 	Path      string `json:"path"`
+	Kind      string `json:"kind"`
 	CreatedAt string `json:"created_at"`
 }
 
@@ -140,11 +142,16 @@ func RecoverSyncRoots(ctx context.Context, pool *pgxpool.Pool, dataPath string) 
 	inserted := 0
 	for _, m := range entries {
 		createdAt, _ := time.Parse(time.RFC3339, m.CreatedAt)
+		// Snapshots from before ADR-0107 have no kind.
+		kind := model.SyncRootKind(m.Kind)
+		if !kind.Valid() {
+			kind = model.SyncRootKindFolder
+		}
 		tag, err := pool.Exec(ctx, `
-			INSERT INTO sync_roots (id, user_id, name, path, created_at)
-			VALUES ($1,$2,$3,$4,$5)
+			INSERT INTO sync_roots (id, user_id, name, path, kind, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6)
 			ON CONFLICT (id) DO NOTHING
-		`, m.ID, m.UserID, m.Name, m.Path, createdAt)
+		`, m.ID, m.UserID, m.Name, m.Path, kind, createdAt)
 		if err != nil {
 			slog.Warn("sync root insert failed", "id", m.ID, "error", err)
 			continue

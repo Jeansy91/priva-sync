@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { FolderOpen, Check } from "lucide-react";
+import { FolderOpen, Check, Smartphone } from "lucide-react";
 import { Button } from "@privasync/ui";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "@privasync/i18n";
@@ -11,6 +11,8 @@ interface AvailableSyncRootsSectionProps {
   // locally yet. Mirrors how incoming Shared Mounts are surfaced.
   addableRoots:     ServerSyncRoot[];
   supportsOnDemand: boolean;
+  // The roots belong to mobile devices.
+  device?:          boolean;
   onAdded:          () => void;
   onError:          (msg: string) => void;
 }
@@ -22,7 +24,8 @@ interface AvailableSyncRootsSectionProps {
  * which does the same for incoming Shared Mounts.
  */
 export function AvailableSyncRootsSection(props: AvailableSyncRootsSectionProps) {
-  const { addableRoots, supportsOnDemand, onAdded, onError } = props;
+  const { addableRoots, supportsOnDemand, device, onAdded, onError } = props;
+  const RootIcon = device ? Smartphone : FolderOpen;
   const { t } = useTranslation();
   const [adding, setAdding] = useState<string | null>(null);
 
@@ -56,7 +59,7 @@ export function AvailableSyncRootsSection(props: AvailableSyncRootsSectionProps)
   return (
     <div className="space-y-2">
       <h3 className="text-xs font-medium text-muted-foreground/70">
-        {t("desktop.syncRoots.available.title")}
+        {t(device ? "desktop.syncRoots.available.devicesTitle" : "desktop.syncRoots.available.title")}
       </h3>
       <ul className="space-y-2">
         {addableRoots.map((root) => (
@@ -67,7 +70,7 @@ export function AvailableSyncRootsSection(props: AvailableSyncRootsSectionProps)
           >
             <div className="flex h-9 w-9 shrink-0 items-center justify-center
                             rounded-lg bg-muted/40">
-              <FolderOpen className="h-5 w-5 text-muted-foreground/70" />
+              <RootIcon className="h-5 w-5 text-muted-foreground/70" />
             </div>
             <div className="min-w-0 flex-1">
               <p className="truncate text-sm font-medium text-foreground">{root.name}</p>

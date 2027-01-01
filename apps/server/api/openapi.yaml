@@ -266,6 +266,89 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         default:
           $ref: '#/components/responses/Error'
+    post:
+      tags: [files]
+      operationId: createSyncRoot
+      summary: Create a sync root
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSyncRootRequest'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatedSyncRoot'
+        '400':
+          description: NAME_REQUIRED or INVALID_SYNC_ROOT_KIND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: SYNC_ROOT_ALREADY_EXISTS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /api/v1/sync-roots/{rootID}:
+    patch:
+      tags: [files]
+      operationId: updateSyncRoot
+      summary: Rename a sync root or change its kind
+      description: >
+        Send name, kind or both. What is absent stays unchanged. Servers that
+        know no kind require name and ignore kind.
+      parameters:
+        - $ref: '#/components/parameters/RootID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateSyncRootRequest'
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpdatedSyncRoot'
+        '400':
+          description: INVALID_ROOT_ID, NAME_REQUIRED or INVALID_SYNC_ROOT_KIND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: SYNC_ROOT_NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: SYNC_ROOT_ALREADY_EXISTS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        default:
+          $ref: '#/components/responses/Error'
 
   /api/v1/sync-roots/{rootID}/files:
     get:
@@ -1593,8 +1676,62 @@ components:
         path:
           type: string
           description: Internal folder name, not a file path
+        kind:
+          $ref: '#/components/schemas/SyncRootKind'
         owner:
           $ref: '#/components/schemas/UserSummary'
+    SyncRootKind:
+      type: string
+      enum: [folder, device]
+      description: >
+        Presentation only: device is the root of a mobile device, shown apart
+        from the normal sync folders. Absent on older servers, read as folder.
+    CreateSyncRootRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        kind:
+          $ref: '#/components/schemas/SyncRootKind'
+    UpdateSyncRootRequest:
+      type: object
+      minProperties: 1
+      properties:
+        name:
+          type: string
+          description: Must not be blank
+        kind:
+          $ref: '#/components/schemas/SyncRootKind'
+    CreatedSyncRoot:
+      type: object
+      required: [id, name, path, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        path:
+          type: string
+        kind:
+          $ref: '#/components/schemas/SyncRootKind'
+        created_at:
+          type: string
+          format: date-time
+    UpdatedSyncRoot:
+      type: object
+      required: [id, name, path]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        path:
+          type: string
+        kind:
+          $ref: '#/components/schemas/SyncRootKind'
     FileEntry:
       type: object
       required: [name, path, is_dir, id, size, mtime, updated_at]

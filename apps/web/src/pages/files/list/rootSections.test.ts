@@ -147,3 +147,20 @@ describe('rootSharesByPath', () => {
     expect(map).toEqual({})
   })
 })
+
+describe('buildRootSections — mobile devices', () => {
+  it('puts device roots into their own section between folders and mounts', () => {
+    const sections = buildRootSections(
+      [root({ name: 'Zeta' }), root({ name: 'Pixel 8', kind: 'device' }), root({ name: 'Alpha', kind: 'folder' })],
+      [mount()],
+    )
+    expect(sections.map((s) => s.id)).toEqual(['own', 'devices', 'shared'])
+    expect(sections[0].entries.map((e) => e.name)).toEqual(['Alpha', 'Zeta'])
+    expect(sections[1].entries).toEqual([{ kind: 'dir', name: 'Pixel 8', path: '/Pixel 8', device: true }])
+  })
+
+  it('has no folder section when there are only devices', () => {
+    const sections = buildRootSections([root({ name: 'Pixel 8', kind: 'device' })], [])
+    expect(sections.map((s) => s.id)).toEqual(['devices'])
+  })
+})

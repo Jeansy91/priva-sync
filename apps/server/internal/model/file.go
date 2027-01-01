@@ -7,11 +7,26 @@ import (
 )
 
 type SyncRoot struct {
-	ID        uuid.UUID `db:"id"`
-	UserID    uuid.UUID `db:"user_id"`
-	Name      string    `db:"name"`
-	Path      string    `db:"path"`
-	CreatedAt time.Time `db:"created_at"`
+	ID        uuid.UUID    `db:"id"`
+	UserID    uuid.UUID    `db:"user_id"`
+	Name      string       `db:"name"`
+	Path      string       `db:"path"`
+	Kind      SyncRootKind `db:"kind"`
+	CreatedAt time.Time    `db:"created_at"`
+}
+
+// SyncRootKind says how clients present a sync root. It changes nothing about
+// how the root behaves (ADR-0107).
+type SyncRootKind string
+
+const (
+	SyncRootKindFolder SyncRootKind = "folder"
+	SyncRootKindDevice SyncRootKind = "device"
+)
+
+// Valid reports whether k is a known kind.
+func (k SyncRootKind) Valid() bool {
+	return k == SyncRootKindFolder || k == SyncRootKindDevice
 }
 
 // SharedMount is the recipient-side projection of a user-share. Carries
