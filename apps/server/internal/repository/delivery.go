@@ -31,31 +31,36 @@ func (r *FileRepository) Deliverable(ctx context.Context, syncRootID uuid.UUID, 
 	below := strings.TrimSuffix(path, "/")
 
 	// Equality and range are separate subqueries so that each is an index
-	// condition (idx_outbox_delivery_*): an OR would scan every open row of the
-	// root.
+	// condition (idx_outbox_open_delivery_*): an OR would scan every open row of
+	// the root, and so can "= ANY" on the second index column. The CASE
+	// expression keeps every other index out (ADR-0108).
 	var ok bool
 	err := r.db.QueryRow(ctx, `
 		SELECT
 		  NOT EXISTS (
-		    SELECT 1 FROM outbox
-		    WHERE done_at IS NULL AND kind IN ('storage_rename', 'storage_copy', 'storage_trash', 'storage_untrash')
-		      AND payload->>'root_id' = $1::uuid::text
-		      AND lower(payload->>'to') COLLATE "C" = ANY(ARRAY(SELECT lower(p) FROM unnest($2::text[]) AS p)))
+		    SELECT 1 FROM unnest($2::text[]) AS c(p) CROSS JOIN LATERAL (
+		      SELECT 1 FROM outbox
+		      WHERE kind IN ('storage_rename', 'storage_copy', 'storage_trash', 'storage_untrash')
+		        AND (CASE WHEN done_at IS NULL THEN payload->>'root_id' END) = $1::uuid::text
+		        AND lower(payload->>'to') COLLATE "C" = lower(c.p)
+		      LIMIT 1) hit)
 		  AND NOT EXISTS (
 		    SELECT 1 FROM outbox
-		    WHERE done_at IS NULL AND kind IN ('storage_rename', 'storage_copy', 'storage_trash', 'storage_untrash')
-		      AND payload->>'root_id' = $1::uuid::text
+		    WHERE kind IN ('storage_rename', 'storage_copy', 'storage_trash', 'storage_untrash')
+		      AND (CASE WHEN done_at IS NULL THEN payload->>'root_id' END) = $1::uuid::text
 		      AND lower(payload->>'to') COLLATE "C" >= lower($3) || '/'
 		      AND lower(payload->>'to') COLLATE "C" < lower($3) || '0')
 		  AND NOT EXISTS (
-		    SELECT 1 FROM outbox
-		    WHERE done_at IS NULL AND kind IN ('storage_rename', 'storage_trash', 'storage_untrash')
-		      AND payload->>'root_id' = $1::uuid::text
-		      AND lower(payload->>'from') COLLATE "C" = ANY(ARRAY(SELECT lower(p) FROM unnest($2::text[]) AS p)))
+		    SELECT 1 FROM unnest($2::text[]) AS c(p) CROSS JOIN LATERAL (
+		      SELECT 1 FROM outbox
+		      WHERE kind IN ('storage_rename', 'storage_trash', 'storage_untrash')
+		        AND (CASE WHEN done_at IS NULL THEN payload->>'root_id' END) = $1::uuid::text
+		        AND lower(payload->>'from') COLLATE "C" = lower(c.p)
+		      LIMIT 1) hit)
 		  AND NOT EXISTS (
 		    SELECT 1 FROM outbox
-		    WHERE done_at IS NULL AND kind IN ('storage_rename', 'storage_trash', 'storage_untrash')
-		      AND payload->>'root_id' = $1::uuid::text
+		    WHERE kind IN ('storage_rename', 'storage_trash', 'storage_untrash')
+		      AND (CASE WHEN done_at IS NULL THEN payload->>'root_id' END) = $1::uuid::text
 		      AND lower(payload->>'from') COLLATE "C" >= lower($3) || '/'
 		      AND lower(payload->>'from') COLLATE "C" < lower($3) || '0')
 		  AND ($4::uuid IS NULL OR EXISTS (

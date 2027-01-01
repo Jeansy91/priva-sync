@@ -45,6 +45,26 @@ func (r *Repository) InsertAt(ctx context.Context, tx pgx.Tx, groupID uuid.UUID,
 	return err
 }
 
+// InsertGroups inserts many groups at once, each numbered from 1, in one COPY.
+// The rows are enqueued in the order given.
+func (r *Repository) InsertGroups(ctx context.Context, tx pgx.Tx, groups [][]Payload) error {
+	now := time.Now()
+	var rows [][]any
+	for _, g := range groups {
+		groupID := uuid.New()
+		for i, p := range g {
+			raw, err := json.Marshal(p)
+			if err != nil {
+				return err
+			}
+			rows = append(rows, []any{groupID, i + 1, string(p.Kind()), raw, now})
+		}
+	}
+	_, err := tx.CopyFrom(ctx, pgx.Identifier{"outbox"},
+		[]string{"group_id", "seq", "kind", "payload", "next_attempt_at"}, pgx.CopyFromRows(rows))
+	return err
+}
+
 // ClaimBatch returns up to limit due rows in execution order: the order in
 // which they were enqueued (ord). The rows named in held are left out, together
 // with the rest of their groups.
@@ -62,28 +82,33 @@ func (r *Repository) ClaimBatch(ctx context.Context, limit int, held ...uuid.UUI
 	if held == nil {
 		held = []uuid.UUID{}
 	}
+	// No condition here is "done_at IS NULL": the planner could serve it with
+	// any partial index, and picks a wrong one when the statistics say nothing
+	// is pending. The CASE expressions match only the indexes made for them
+	// (ADR-0108). The held rows are reduced once to the first seq per group.
 	rows, err := r.pool.Query(ctx, `
 		SELECT o.id, o.group_id, o.seq, o.kind, o.payload, o.attempts,
 		       o.next_attempt_at, o.last_error, o.done_at, o.created_at, prev.seq
 		FROM outbox o
 		LEFT JOIN LATERAL (
 		    SELECT p.attempts, p.next_attempt_at FROM outbox p
-		    WHERE p.group_id = o.group_id AND p.seq < o.seq AND p.done_at IS NULL
+		    WHERE (CASE WHEN p.done_at IS NULL THEN p.group_id END) = o.group_id AND p.seq < o.seq
 		    ORDER BY p.seq ASC LIMIT 1
 		) head ON TRUE
 		LEFT JOIN LATERAL (
 		    SELECT p.seq FROM outbox p
-		    WHERE p.group_id = o.group_id AND p.seq < o.seq AND p.done_at IS NULL
+		    WHERE (CASE WHEN p.done_at IS NULL THEN p.group_id END) = o.group_id AND p.seq < o.seq
 		    ORDER BY p.seq DESC LIMIT 1
 		) prev ON TRUE
-		WHERE o.done_at IS NULL
+		WHERE (CASE WHEN o.done_at IS NULL THEN o.ord END) IS NOT NULL
 		  AND o.next_attempt_at <= NOW()
 		  AND (head.attempts IS NULL
 		       OR (head.attempts = 0 AND head.next_attempt_at <= o.next_attempt_at))
-		  AND NOT EXISTS (
-		      SELECT 1 FROM outbox h
-		      WHERE h.id = ANY($2) AND h.group_id = o.group_id AND h.seq <= o.seq)
-		ORDER BY o.ord ASC, o.seq ASC
+		  AND COALESCE(o.seq < ((
+		      SELECT jsonb_object_agg(h.group_id, h.seq) FROM (
+		          SELECT group_id, MIN(seq) AS seq FROM outbox WHERE id = ANY($2) GROUP BY group_id
+		      ) h) ->> o.group_id::text)::int, TRUE)
+		ORDER BY (CASE WHEN o.done_at IS NULL THEN o.ord END) ASC, o.seq ASC
 		LIMIT $1
 	`, limit, held)
 	if err != nil {

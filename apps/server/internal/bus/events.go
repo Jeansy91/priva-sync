@@ -66,8 +66,9 @@ type FileConflictDiscarded struct {
 
 func (FileConflictDiscarded) EventName() string { return EventFileConflictDiscarded }
 
-// FileTrashed fires when a file is soft-deleted: bytes move from used into
-// trash. Total stays.
+// FileTrashed fires when files are soft-deleted: bytes move from used into
+// trash. Total stays. A folder delete publishes one for all its files, without a
+// FileID.
 type FileTrashed struct {
 	UserID uuid.UUID
 	RootID uuid.UUID

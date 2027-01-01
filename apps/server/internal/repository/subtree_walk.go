@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"privasync/server/internal/model"
 )
@@ -26,11 +27,40 @@ func (r *FileRepository) EachInSubtree(
 	dirPath string,
 	fn func(model.File) error,
 ) error {
+	return eachSubtreePage(ctx, r.db, syncRootID, dirPath, func(page []model.File) error {
+		for _, f := range page {
+			if err := fn(f); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// EachSubtreePageTx is EachInSubtree inside the caller's transaction, a page at
+// a time, so that fn can write a whole page with one statement.
+func (r *FileRepository) EachSubtreePageTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	syncRootID uuid.UUID,
+	dirPath string,
+	fn func([]model.File) error,
+) error {
+	return eachSubtreePage(ctx, tx, syncRootID, dirPath, fn)
+}
+
+func eachSubtreePage(
+	ctx context.Context,
+	q rowsQuerier,
+	syncRootID uuid.UUID,
+	dirPath string,
+	fn func([]model.File) error,
+) error {
 	self, lo, hi := subtreeRange(dirPath)
 	after := ""
 
 	for {
-		rows, err := r.db.Query(ctx, `
+		rows, err := q.Query(ctx, `
 			SELECT `+fileColumns+`
 			FROM files
 			WHERE sync_root_id = $1
@@ -48,10 +78,8 @@ func (r *FileRepository) EachInSubtree(
 		if err != nil {
 			return err
 		}
-		for _, f := range page {
-			if err := fn(f); err != nil {
-				return err
-			}
+		if err := fn(page); err != nil {
+			return err
 		}
 		if len(page) < walkPageSize {
 			return nil

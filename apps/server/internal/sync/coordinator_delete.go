@@ -2,7 +2,6 @@ package sync
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -42,8 +41,8 @@ type DeleteResult struct {
 }
 
 // DeleteSubtreeCmd describes a recursive soft-delete of every descendant at
-// or below Path. The coordinator publishes one FileTrashed per file row so
-// the quota subscriber accumulates the byte movement.
+// or below Path. The coordinator publishes one FileTrashed with the sum of
+// their bytes.
 type DeleteSubtreeCmd struct {
 	UserID      uuid.UUID
 	ActorUserID uuid.UUID // ADR-0013, same semantics as on UploadCmd
@@ -160,142 +159,97 @@ func (c *Impl) DeleteFile(ctx context.Context, cmd DeleteCmd) (DeleteResult, err
 }
 
 // DeleteSubtree cascade-trashes every descendant at or below cmd.Path. Each
-// file row goes through the same TX shape as DeleteFile (SoftDelete + outbox
-// trash + SSE + bus.FileTrashed). Directory rows are MarkDeleted with an SSE
-// notification but no quota event (no bytes). Per-row atomicity matches the
-// previous handler behaviour: a mid-loop failure may leave a partial subtree
-// soft-deleted, which the caller can re-issue idempotently.
+// file row gets what DeleteFile does to one (soft delete + outbox trash + SSE),
+// directory rows are marked deleted with an SSE notification. All of it is one
+// transaction, written a page of rows at a time: an abort leaves the folder as
+// it was (ADR-0108).
 func (c *Impl) DeleteSubtree(ctx context.Context, cmd DeleteSubtreeCmd) (DeleteSubtreeResult, error) {
 	root, err := c.syncRoots.GetSyncRoot(ctx, cmd.SyncRootID, cmd.UserID)
 	if err != nil {
 		return DeleteSubtreeResult{}, fmt.Errorf("authorize: %w", err)
 	}
-	// The shares at or below the deleted path end in the transaction of the
-	// first row that is trashed, so no failure half-way leaves a live share on a
-	// gone folder.
-	var revoked []uuid.UUID
-	ended := false
-	endShares := func(tx pgx.Tx, batch *outbox.Batch) error {
-		if ended {
-			return nil
-		}
-		var err error
-		revoked, err = c.revokeSharesTx(ctx, tx, batch, cmd.SyncRootID, cmd.Path)
-		return err
-	}
-	committed := func() {
-		if !ended {
-			ended = true
-			c.dropShareSidecars(revoked)
-		}
-	}
-	// Walked page by page rather than loaded whole: the cascade soft-deletes
-	// as it goes, so rows leave the result set behind the cursor and the
-	// memory cost stays one page however large the subtree is.
 	actor := resolveActor(cmd.ActorUserID, cmd.UserID)
 	var res DeleteSubtreeResult
-	hasDirs := false
-	err = c.files.EachInSubtree(ctx, cmd.SyncRootID, cmd.Path, func(row model.File) error {
-		hasDirs = hasDirs || row.IsDir || row.Path != cmd.Path
-		if row.IsDir {
-			if err := c.deleteSubtreeDir(ctx, root.ID, cmd.UserID, row, endShares); err != nil {
+	var revoked []uuid.UUID
+	err = c.withRootTx(ctx, root.ID, func(tx pgx.Tx, batch *outbox.Batch) error {
+		hasDirs := false
+		err := c.files.EachSubtreePageTx(ctx, tx, root.ID, cmd.Path, func(page []model.File) error {
+			var fileIDs, dirIDs []uuid.UUID
+			var trashPaths []string
+			trashPathOf := make(map[uuid.UUID]string, len(page))
+			now := time.Now()
+			for _, row := range page {
+				hasDirs = hasDirs || row.IsDir || row.Path != cmd.Path
+				if row.IsDir {
+					dirIDs = append(dirIDs, row.ID)
+					continue
+				}
+				trashPath := storage.BuildTrashPath(row.Path, now)
+				fileIDs = append(fileIDs, row.ID)
+				trashPaths = append(trashPaths, trashPath)
+				trashPathOf[row.ID] = trashPath
+			}
+			sizes, err := c.trash.SoftDeleteManyTx(ctx, tx, root.ID, fileIDs, trashPaths, actor)
+			if err != nil {
 				return err
 			}
-			committed()
-			return nil
-		}
-		deleted, err := c.deleteSubtreeFile(ctx, root.ID, cmd.UserID, actor, row, endShares)
-		// A parallel delete was faster; its request reports the file.
-		if errors.Is(err, repository.ErrNotFound) {
-			return nil
-		}
+			if err := c.trash.MarkDeletedManyTx(ctx, tx, dirIDs); err != nil {
+				return err
+			}
+			// One group per row, in path order.
+			groups := make([][]outbox.Payload, 0, len(page))
+			for _, row := range page {
+				deleted := NewTypedSSEPayload(cmd.UserID, sseevents.FileDeleted{
+					RootID: root.ID, FileID: row.ID, Path: row.Path,
+				})
+				if row.IsDir {
+					groups = append(groups, []outbox.Payload{deleted})
+					continue
+				}
+				size, ok := sizes[row.ID]
+				if !ok {
+					continue
+				}
+				res.Count++
+				res.Bytes += size
+				groups = append(groups, []outbox.Payload{
+					TrashPayload{UserID: cmd.UserID, RootID: root.ID, From: row.Path, To: trashPathOf[row.ID]},
+					deleted,
+					NewTypedSSEPayload(cmd.UserID, sseevents.TrashAdded{
+						RootID: root.ID, FileID: row.ID, Path: row.Path,
+						Size: size, TrashPath: trashPathOf[row.ID],
+					}),
+					NewTypedSSEPayload(cmd.UserID, sseevents.QuotaUpdated{}),
+				})
+			}
+			return c.outbox.InsertGroups(ctx, tx, groups)
+		})
 		if err != nil {
 			return err
 		}
-		committed()
-		res.Count++
-		res.Bytes += deleted.Size
-		return nil
+		// The files rows before the shares, the users row last (ADR-0097).
+		revoked, err = c.revokeSharesTx(ctx, tx, batch, root.ID, cmd.Path)
+		if err != nil {
+			return err
+		}
+		// Enqueued last, so it runs after the files have gone to the trash.
+		if hasDirs {
+			if err := batch.Add(PrunePayload{UserID: cmd.UserID, RootID: root.ID, From: cmd.Path}); err != nil {
+				return err
+			}
+		}
+		if res.Count == 0 {
+			return nil
+		}
+		return c.bus.PublishCritical(ctx, tx, bus.FileTrashed{
+			UserID: cmd.UserID, RootID: root.ID, Bytes: res.Bytes,
+		})
 	})
 	if err != nil {
 		return DeleteSubtreeResult{}, err
 	}
-	// Nothing was trashed: shares left over at the path still end.
-	if !ended {
-		if err := c.withRootTx(ctx, root.ID, endShares); err != nil {
-			return DeleteSubtreeResult{}, err
-		}
-		committed()
-	}
-	// Enqueued last, so it runs after the files have gone to the trash.
-	if hasDirs {
-		if err := c.withRootTx(ctx, root.ID, func(_ pgx.Tx, batch *outbox.Batch) error {
-			return batch.Add(PrunePayload{UserID: cmd.UserID, RootID: root.ID, From: cmd.Path})
-		}); err != nil {
-			return DeleteSubtreeResult{}, err
-		}
-	}
-	c.worker.Wake()
+	c.dropShareSidecars(revoked)
 	return res, nil
-}
-
-// txStep is run inside the transaction of a cascade row.
-type txStep func(tx pgx.Tx, batch *outbox.Batch) error
-
-func (c *Impl) deleteSubtreeFile(ctx context.Context, rootID, userID, actor uuid.UUID, row model.File, also txStep) (*model.File, error) {
-	trashPath := storage.BuildTrashPath(row.Path, time.Now())
-
-	var deleted *model.File
-	err := c.withRootTx(ctx, rootID, func(tx pgx.Tx, batch *outbox.Batch) error {
-		var err error
-		deleted, err = c.trash.SoftDeleteTx(ctx, tx, rootID, row.Path, trashPath, actor)
-		if err != nil {
-			return err
-		}
-		if err := also(tx, batch); err != nil {
-			return err
-		}
-		if err := batch.Add(TrashPayload{
-			UserID: userID, RootID: rootID, From: row.Path, To: trashPath,
-		}); err != nil {
-			return err
-		}
-		if err := PublishDurable(batch, userID, sseevents.FileDeleted{
-			RootID: rootID, FileID: deleted.ID, Path: deleted.Path,
-		}); err != nil {
-			return err
-		}
-		if err := PublishDurable(batch, userID, sseevents.TrashAdded{
-			RootID: rootID, FileID: deleted.ID, Path: deleted.Path,
-			Size: deleted.Size, TrashPath: trashPath,
-		}); err != nil {
-			return err
-		}
-		if err := PublishDurable(batch, userID, sseevents.QuotaUpdated{}); err != nil {
-			return err
-		}
-		return c.bus.PublishCritical(ctx, tx, bus.FileTrashed{
-			UserID: userID, RootID: rootID, FileID: deleted.ID, Bytes: deleted.Size,
-		})
-	})
-	if err != nil {
-		return nil, err
-	}
-	return deleted, nil
-}
-
-func (c *Impl) deleteSubtreeDir(ctx context.Context, rootID, userID uuid.UUID, row model.File, also txStep) error {
-	return c.withRootTx(ctx, rootID, func(tx pgx.Tx, batch *outbox.Batch) error {
-		if err := c.trash.MarkDeletedTx(ctx, tx, rootID, row.Path); err != nil {
-			return err
-		}
-		if err := also(tx, batch); err != nil {
-			return err
-		}
-		return PublishDurable(batch, userID, sseevents.FileDeleted{
-			RootID: rootID, FileID: row.ID, Path: row.Path,
-		})
-	})
 }
 
 // DeleteSyncRoot drops the whole sync root in one TX and releases its
