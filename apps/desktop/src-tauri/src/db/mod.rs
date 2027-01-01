@@ -5,6 +5,8 @@ use tracing::info;
 
 mod config;
 pub use config::DEFAULT_IGNORE_PATTERNS;
+mod bulk_delete;
+pub use bulk_delete::DeleteDirection;
 mod chunked_uploads;
 pub(crate) use chunked_uploads::ChunkedSessionMetadata;
 mod failed_changes;
@@ -290,6 +292,59 @@ const MIGRATIONS: &[Migration] = &[
                 created_at   INTEGER NOT NULL DEFAULT (unixepoch()),
                 PRIMARY KEY (sync_root_id, path, hash)
             );
+        ",
+    },
+    Migration {
+        version: 24,
+        description: "bind a bulk-delete confirmation to the entries it was given for (ADR-0109)",
+        // delete_scope: 1/2 shown/confirmed outgoing, 4/8 shown/confirmed
+        // incoming (db/bulk_delete.rs). The triggers drop the mark as soon as a
+        // row leaves the deletion it was shown for; `synced` rows counted as
+        // content of a deleted folder keep it while their own deletion is
+        // noticed. The old confirmations had no scope and release nothing.
+        sql: "
+            ALTER TABLE local_files ADD COLUMN delete_scope INTEGER NOT NULL DEFAULT 0;
+            DELETE FROM config WHERE key GLOB 'bulk_delete_confirmed_*';
+
+            CREATE TRIGGER IF NOT EXISTS delete_scope_status
+            AFTER UPDATE OF sync_status ON local_files
+            WHEN OLD.delete_scope != 0 AND OLD.sync_status != NEW.sync_status
+            BEGIN
+                UPDATE local_files SET delete_scope = delete_scope & (
+                    CASE WHEN OLD.sync_status IN ('synced', 'pending_delete', 'disappeared')
+                          AND NEW.sync_status IN ('pending_delete', 'disappeared') THEN 3 ELSE 0 END
+                  | CASE WHEN OLD.sync_status IN ('synced', 'pending_incoming_delete')
+                          AND NEW.sync_status = 'pending_incoming_delete' THEN 12 ELSE 0 END)
+                 WHERE sync_root_id = NEW.sync_root_id AND path = NEW.path;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS delete_scope_moved
+            AFTER UPDATE OF path ON local_files
+            WHEN OLD.delete_scope != 0 AND OLD.path != NEW.path
+            BEGIN
+                UPDATE local_files SET delete_scope = 0
+                 WHERE sync_root_id = NEW.sync_root_id AND path = NEW.path;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS delete_scope_folder_stays
+            AFTER UPDATE OF sync_status ON local_files
+            WHEN NEW.is_dir = 1
+             AND OLD.sync_status IN ('pending_delete', 'disappeared', 'pending_incoming_delete')
+             AND NEW.sync_status NOT IN ('pending_delete', 'disappeared', 'pending_incoming_delete')
+            BEGIN
+                UPDATE local_files SET delete_scope = 0
+                 WHERE sync_root_id = NEW.sync_root_id
+                   AND path > NEW.path || '/' AND path < NEW.path || '0' AND delete_scope != 0;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS delete_scope_folder_dropped
+            AFTER DELETE ON local_files
+            WHEN OLD.is_dir = 1
+            BEGIN
+                UPDATE local_files SET delete_scope = 0
+                 WHERE sync_root_id = OLD.sync_root_id
+                   AND path > OLD.path || '/' AND path < OLD.path || '0' AND delete_scope != 0;
+            END;
         ",
     },
 ];

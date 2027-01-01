@@ -2029,11 +2029,11 @@ func TestCoordinator_DeleteSyncRoot_PublishesAndAdjustsQuota(t *testing.T) {
 	}
 }
 
-// TestCoordinator_DeleteSubtree_PublishesFileTrashedPerFile asserts the AC:
-// cascade-trash of a directory publishes one FileTrashed per file row, the
-// quota subscriber moves bytes used→trash, and the directory row itself is
-// soft-deleted without a quota event.
-func TestCoordinator_DeleteSubtree_PublishesFileTrashedPerFile(t *testing.T) {
+// TestCoordinator_DeleteSubtree_PublishesFileTrashed asserts the AC:
+// cascade-trash of a directory publishes one FileTrashed with the bytes of all
+// file rows, the quota subscriber moves them used→trash, and the directory rows
+// are soft-deleted without a quota event.
+func TestCoordinator_DeleteSubtree_PublishesFileTrashed(t *testing.T) {
 	r := newRig(t)
 	u := r.makeUser(t)
 	root := r.makeRoot(t, u.ID)
@@ -2084,8 +2084,8 @@ func TestCoordinator_DeleteSubtree_PublishesFileTrashedPerFile(t *testing.T) {
 		t.Fatalf("DeleteSubtree: %v", err)
 	}
 
-	if len(trashed) != len(files) {
-		t.Fatalf("FileTrashed count: got %d, want %d", len(trashed), len(files))
+	if len(trashed) != 1 {
+		t.Fatalf("FileTrashed count: got %d, want 1", len(trashed))
 	}
 	var seenBytes int64
 	for _, e := range trashed {

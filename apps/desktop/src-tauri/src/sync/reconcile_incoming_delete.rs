@@ -22,40 +22,6 @@ use super::{mark_server_initiated_remove, remove_local_entry, ServerRemoves};
 use super::paths::{
     canonicalize_server_path, make_conflict_path, resolve_row_path, row_key, skip_linked_rel,
 };
-use super::transfer::bulk_delete_should_trigger;
-
-/// What a pull cycle should do about its currently-staged
-/// `pending_incoming_delete` rows, checked after every page: mirrors
-/// the outbound guard's own decision (same `bulk_delete_should_trigger`
-/// math, reused not duplicated — the guard is direction-agnostic), plus the
-/// one-shot confirmation flag that lets a paused wave through exactly once.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum IncomingBulkDeleteDecision {
-    /// Under the threshold, or the user already confirmed this wave — keep
-    /// paging/applying normally.
-    Proceed,
-    /// Over the threshold and not yet confirmed — stop paging, pause the
-    /// root, leave everything staged (nothing applied).
-    Pause,
-}
-
-/// Whether the currently-staged count alone is suspicious enough to ask —
-/// independent of whether the user has already confirmed it. Split out so
-/// the caller can check this before deciding whether it even needs to read
-/// (and thereby consume) the one-shot confirm flag.
-pub(super) fn incoming_wave_looks_suspicious(pending_count: usize, total_tracked: usize) -> bool {
-    pending_count > 0 && bulk_delete_should_trigger(pending_count, total_tracked)
-}
-
-pub(super) fn decide_incoming_bulk_delete(
-    pending_count: usize, total_tracked: usize, already_confirmed: bool,
-) -> IncomingBulkDeleteDecision {
-    if incoming_wave_looks_suspicious(pending_count, total_tracked) && !already_confirmed {
-        IncomingBulkDeleteDecision::Pause
-    } else {
-        IncomingBulkDeleteDecision::Proceed
-    }
-}
 
 /// Result of [`flush_incoming_deletes`]: every path actually removed (the
 /// caller records one transfer-history entry per path, same granularity the
@@ -460,32 +426,6 @@ mod tests {
     use crate::test_support::temp_dir;
     use crate::sync::is_server_initiated_remove;
     use crate::sync::local_fs::NoLocate;
-
-    #[test]
-    fn decide_incoming_bulk_delete_pauses_over_threshold_unconfirmed() {
-        assert_eq!(
-            decide_incoming_bulk_delete(6000, 10_000, false),
-            IncomingBulkDeleteDecision::Pause,
-        );
-    }
-
-    #[test]
-    fn decide_incoming_bulk_delete_proceeds_under_threshold() {
-        assert_eq!(
-            decide_incoming_bulk_delete(3, 10_000, false),
-            IncomingBulkDeleteDecision::Proceed,
-        );
-    }
-
-    /// The AC's confirm path: once the user has signed off, the same wave
-    /// that paused the root a moment ago must proceed.
-    #[test]
-    fn decide_incoming_bulk_delete_proceeds_over_threshold_once_confirmed() {
-        assert_eq!(
-            decide_incoming_bulk_delete(6000, 10_000, true),
-            IncomingBulkDeleteDecision::Proceed,
-        );
-    }
 
     /// The flush step is what finally removes bytes + row, and — the bug the
     /// advisor caught — suppresses the watcher right here, not back when the

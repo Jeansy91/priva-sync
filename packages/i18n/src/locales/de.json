@@ -306,7 +306,8 @@
         "orphan_user_dirs_prune": "Verwaiste User-Datenordner löschen",
         "directory_repair": "Fehlende Ordner-Einträge nachziehen",
         "quota_recount": "Speicherzähler neu berechnen",
-        "login_attempts_purge": "Alte Anmeldeversuche bereinigen"
+        "login_attempts_purge": "Alte Anmeldeversuche bereinigen",
+        "outbox_purge": "Erledigte Outbox-Einträge bereinigen (>7 Tage)"
       },
       "colStatus": "Status",
       "colItems": "Verarbeitet",
@@ -489,6 +490,7 @@
     "newRoot": "Neuer Sync-Ordner",
     "loading": "Laden…",
     "loadFilesFailed": "Dateien konnten nicht geladen werden.",
+    "deleteFailed": "Löschen fehlgeschlagen. Die Liste zeigt den aktuellen Stand.",
     "loadRootsFailed": "Sync-Ordner konnten nicht geladen werden.",
     "downloadFailed": "Download fehlgeschlagen.",
     "deleteRootFailed": "Sync-Ordner konnte nicht gelöscht werden.",

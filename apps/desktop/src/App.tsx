@@ -155,15 +155,17 @@ export default function App() {
   }
 
   async function handleKeepPaused() {
-    // Root is already auto-paused by the bulk-delete guard. Refresh the list
-    // so the SyncRootsTab badge shows up immediately, then close the modal.
+    // Root is already auto-paused by the bulk-delete guard; pausing it by hand
+    // drops any confirmation still standing (ADR-0109). Refresh the list so the
+    // SyncRootsTab badge shows up immediately, then close the modal.
     if (!bulkDeleteWarning) {
       return;
     }
     try {
+      await cmd.pauseSyncRoot(bulkDeleteWarning.root_id);
       setSyncRoots(await cmd.listSyncRoots());
     } catch (e) {
-      console.error("listSyncRoots failed:", e);
+      console.error("keep paused failed:", e);
     }
     setBulkDeleteWarning(null);
   }

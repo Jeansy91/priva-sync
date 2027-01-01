@@ -8,6 +8,7 @@ const getSyncStatus       = vi.fn()
 const listSyncRoots       = vi.fn()
 const confirmBulkDelete   = vi.fn()
 const restoreLocalFiles   = vi.fn()
+const pauseSyncRoot       = vi.fn()
 const installUpdate       = vi.fn()
 const getUpdateStage      = vi.fn()
 
@@ -39,6 +40,7 @@ vi.mock('./tauri', () => ({
     listSyncRoots:       (...a: unknown[]) => listSyncRoots(...a),
     confirmBulkDelete:   (...a: unknown[]) => confirmBulkDelete(...a),
     restoreLocalFiles:   (...a: unknown[]) => restoreLocalFiles(...a),
+    pauseSyncRoot:       (...a: unknown[]) => pauseSyncRoot(...a),
     installUpdate:       (...a: unknown[]) => installUpdate(...a),
     getUpdateStage:      (...a: unknown[]) => getUpdateStage(...a),
   },
@@ -93,6 +95,7 @@ beforeEach(() => {
   listSyncRoots.mockResolvedValue([])
   confirmBulkDelete.mockResolvedValue(undefined)
   restoreLocalFiles.mockResolvedValue(undefined)
+  pauseSyncRoot.mockResolvedValue(undefined)
   installUpdate.mockResolvedValue(undefined)
   getUpdateStage.mockResolvedValue({ stage: 'idle' })
 })
@@ -415,6 +418,7 @@ describe('App', () => {
       fireEvent.click(screen.getByText('Pausiert lassen'))
 
       await waitFor(() => expect(useAppStore.getState().syncRoots).toEqual([{ id: 'r1' }]))
+      expect(pauseSyncRoot).toHaveBeenCalledWith('r1')
       expect(confirmBulkDelete).not.toHaveBeenCalled()
       expect(restoreLocalFiles).not.toHaveBeenCalled()
       await waitFor(() => expect(screen.queryByText('Massenlöschung erkannt')).not.toBeInTheDocument())
